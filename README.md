@@ -22,6 +22,76 @@ antes de subirlas a este cerebro real.
 
 ---
 
+## 0. Puesta al día en cinco minutos
+
+Si acabas de abrir este repositorio — persona o
+inteligencia artificial — esto es el proyecto entero en
+ocho hechos:
+
+1. **Hay dos casas.** El programa local completo (con
+   interfaz, simulador y mesas de práctica) vive en el
+   repositorio hermano **Sistema_Omaha**: ahí se instala,
+   se juega y se calan las versiones nuevas. ESTE
+   repositorio es el cerebro real en forma de servidor:
+   lo que aquí está, es lo que corre en la caja rentada.
+2. **El cerebro no reparte ni mira pantallas.** Espera los
+   datos de la mesa que le manda el extractor de cada
+   jugador (un programa aparte, del lado de cada quien),
+   reconstruye la mano, decide y devuelve el consejo en la
+   misma conexión.
+3. **El equipo juega junto.** Cada pantalla ve solo las
+   cartas de su jugador; todos reportan todo, y el
+   servidor JUNTA los flujos: verifica en cruz lo público
+   y fusiona las cartas privadas de los compañeros, que
+   para el consejo son cartas conocidas.
+4. **Decide con equity Monte Carlo** sobre el estado
+   reconstruido (por board, con scoop en doble board), con
+   la capa de equipo y la doctrina de tamaños del equipo:
+   EXPRIMIR, no ahuyentar.
+5. **Tres tipos de mano**: normal, bomba (todos pagan la
+   ciega multiplicada y directo al flop) y pozo o fold
+   (pagar el pozo o retirarse, una vez; su regla es la
+   equity de equilibrio 1/(k+1) más un margen de 0.03).
+6. **Las marchas firmadas** — la política por asiento —
+   son SOLO = BASE_C1, PAREJA = SUELTO FIRMADO, TRÍO =
+   BASE. «Firmadas» quiere decir medidas en bancos
+   pareados hasta firmar mejoría: nada entra al cerebro
+   por intuición, y lo que no firma queda apagado y
+   declarado.
+7. **La caja está cerrada con llave**: una llave secreta
+   por pantalla, amarrada a su pantalla; sin ella no entra
+   ni un evento. El archivo de llaves se genera dentro de
+   la caja y NUNCA está en este repositorio.
+8. **Estado al 2026-11-30**: contrato del enchufe v2.8,
+   corte del servidor verificado por equivalencia contra
+   el programa completo, suite de 1310 pruebas (1
+   saltada). Lo que falta está declarado en §9, no
+   escondido.
+
+**Lo que necesita para funcionar (la lista completa):**
+
+- Una máquina con **Python 3.10+** y la dependencia
+  `treys` (`pip install treys`). Nada más: el servidor
+  HTTP es biblioteca estándar.
+- **La mesa del equipo creada** en su almacén (una vez,
+  con `--crear-mesa`): sin mesa no hay a dónde mandar.
+- **Las llaves generadas** (una vez, con
+  `--generar-llaves`): el archivo `feed_keys.json` que
+  nace en la caja.
+- **Datos entrando**: los eventos del contrato (§3) desde
+  el extractor de cada pantalla, cada uno firmado con su
+  `source_screen` y su llave.
+- Opcional: las variables de entorno `PLO6_*` (§5) si se
+  quieren mover las rutas de sus archivos.
+
+**Orden de lectura recomendado:** este README entero →
+`docs/conexion_emisor.md` (la especificación del emisor)
+→ `docs/ejemplo_mano.md` (una mano completa, de los
+eventos al consejo) → `docs/enchufe.md` (el contrato
+normativo) → `LEEME-SERVIDOR.md` (instalar y operar).
+
+---
+
 ## 1. Cómo está creado (arquitectura)
 
 Todo es **Python 3.10+**, con una sola dependencia externa:
@@ -406,6 +476,59 @@ está en `docs/guia_red_privada.md`.
   pagan) y su margen de 0.03 están declarados en cada
   explicación, listos para medirse y ajustarse con datos
   reales.
+
+---
+
+## Apéndice — mapa de archivos de este repositorio
+
+**En la raíz:**
+
+| Archivo | Qué es |
+|---|---|
+| `feed_server.py` | LA ENTRADA: el servidor HTTP que solo sirve el enchufe. Aquí se arranca todo. |
+| `README.md` | Este informe. |
+| `LEEME-SERVIDOR.md` | Instalación y arranque en la caja, paso a paso. |
+| `iniciar-servidor.sh` | Arranque a mano. |
+| `cerebro.service` | La unidad de systemd: arranque automático y resurrección si el proceso cae. |
+
+**`app_local/` — las piezas del enchufe:**
+
+| Archivo | Qué es |
+|---|---|
+| `feed_core.py` | El receptor del contrato: reconstruye la mano y pide el consejo. |
+| `feed_union.py` | La unión de varias pantallas sobre la misma mesa. |
+| `feed_keys.py` | La llave por pantalla y sus rechazos. |
+| `link_config.py` | El archivito de enlace de cada máquina (rol, dirección, pantalla, llave). |
+| `gear_core.py` | Las marchas por asiento. |
+| `hand_recorder.py` | El grabador de manos reales. |
+
+**`src/plo6_engine/` — el motor:** la decisión vive en
+`brain.py` (y `db_brains.py` para doble board); la equity
+en `cards.py`, `evaluator.py` y `simulator.py`; el equipo
+en `team_policy.py`, `team.py` y `trio_coord.py`; los
+tipos de rival en `opponents.py` y `brain_opponents.py`;
+la mesa y su estado en `tables.py` y `table_session.py`.
+El resto del paquete (torneo, Hold'em, Mata Ases) viaja
+porque el motor es uno solo; este servidor no lo sirve.
+
+**`data/`:** `gear_defaults.json` — las marchas firmadas
+del equipo. Los demás archivos de datos (mesas, manos,
+llaves) nacen en la caja al instalar, no en el repo.
+
+**`docs/` — el detalle:**
+
+| Documento | Qué es |
+|---|---|
+| `conexion_emisor.md` | LA especificación para quien construye el extractor. |
+| `enchufe.md` | El contrato normativo completo, versión por versión. |
+| `ejemplo_mano.md` | Una mano completa: de los eventos al consejo. |
+| `union_multialimentador.md` | El diseño de la unión de pantallas. |
+| `mapeo_campos_cerebro.md` | Campo por campo: qué dato alimenta qué parte del cerebro. |
+| `peticion_alimentador.md` | La petición original al extractor (qué se le pide y qué no). |
+| `peticion_tipos_de_mano.md` | La petición del rótulo de tipo de mano. |
+| `guia_servidor_rentado.md` | La guía de contratación e instalación del servidor. |
+| `guia_red_privada.md` | El plan B: la red privada si el proveedor falla. |
+| `auditoria_conexion_2026-11-30.md` | El acta de la auditoría de la conexión. |
 
 ---
 
