@@ -1,0 +1,16 @@
+[Unit]
+Description=Cerebro del equipo (servidor del enchufe de poker)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Ajusta estas dos rutas a donde hayas subido la carpeta:
+WorkingDirectory=/home/ubuntu/cerebro
+ExecStart=/usr/bin/python3 /home/ubuntu/cerebro/feed_server.py
+Restart=always
+RestartSec=3
+# El cerebro vuelve solo si la caja se reinicia o el proceso cae.
+
+[Install]
+WantedBy=multi-user.target

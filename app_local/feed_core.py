@@ -1,0 +1,2575 @@
+"""EL ENCHUFE DE DATOS — receptor de eventos de un alimentador externo.
+
+Contrato completo en ``docs/enchufe.md`` (ese documento ES la
+especificación para el lado del usuario). Este módulo es el lado del
+programa: recibe eventos JSON por mesa, los valida TODOS antes de
+aplicarlos y los aplica SOLO por las acciones discretas que ya
+existen (``TableSession`` vía las funciones inyectadas del servidor);
+un evento inválido NO se aplica y el estado queda como estaba.
+
+INTERRUPTOR DE FUENTE (pedido expreso del usuario, 2026-11-05): cada
+mesa tiene una fuente de datos con tres modos —
+
+- ``manual`` (DEFAULT): el enchufe está apagado; los eventos externos
+  se rechazan y el programa se comporta EXACTAMENTE como siempre.
+- ``prueba``: manda el alimentador sintético interno (feed_synth);
+  los eventos externos se rechazan (la fuente es la interna).
+- ``externa``: se aceptan los eventos del alimentador del usuario.
+
+El modo se persiste en un JSON local (``data/feed_config.json`` o la
+ruta que pase el servidor) y cambiarlo NO toca la mesa ni la mano en
+curso: solo cambia quién puede empujar eventos.
+
+Sin dependencias nuevas: solo la librería estándar, como el resto de
+``app_local``. El extractor del usuario NO vive aquí ni se construye:
+esto es únicamente el receptor y su contrato.
+
+v2 (2026-11-05, órdenes del usuario, con corrección de alcance del
+mismo día): DESCRIPTOR DE MESA en el ``snapshot`` — variante,
+boards, formato (cash|torneo) y ciegas EN FICHAS (``sb``/``bb``) —
+para mesas **PLO5** (cash y torneo), que es lo que se acabó primero.
+
+v2.1 (2026-11-05, orden del usuario de las 22:34: «hay que ir
+haciendo también el seis»): el receptor acepta también **PLO6 de
+board sencillo** (``variant: "PLO6"`` con ``boards: 1``), cash y
+torneo, con la misma disciplina de validación: la mesa registrada
+manda y el snapshot contradictorio se rechaza sin tocar el estado.
+El consejo sale del cerebro en modo 6 cartas (el cerebro deriva la
+variante del tamaño de la mano). Lo que SIGUE fuera, declarado:
+el **DOBLE board** (``boards: 2`` y las mesas ``PLO5_DB``/``PLO6_DB``)
+→ ``VARIANTE_NO_SOPORTADA`` — el PLO6 doble board existe como motor
+y banco (``docs/plo6_doble.md``) pero su integración sigue aparcada
+por orden expresa del usuario («ese todavía no»).
+
+v2.2 (2026-11-05, decisión expresa del usuario de las 23:34):
+BLINDAJE del ``hand_start`` — si algún asiento OCUPADO llega con
+el stack vivo en 0 exacto, el evento se rechaza con el código
+nuevo ``ASIENTO_SIN_FICHAS`` (409) y el estado queda intacto,
+como todo rechazo del receptor. Cierra el hallazgo declarado en
+la anomalía A-017: un alimentador que dejaba asientos en 0 y
+seguía abriendo manos producía la «mano fantasma» (calles sin
+posteos ni bote, porque la sesión nunca da el turno a un asiento
+sin fichas). La puerta es sobre el 0 EXACTO: un stack corto pero
+mayor que 0 abre normal (puede postear parcial, all-in: caso
+legal, no se bloquea). El ``snapshot`` NO se bloquea: sigue
+siendo la vía de recarga/recuperación (reinicia la sesión con
+los stacks registrados de la mesa), y el alimentador sintético
+—corregido en A-017— ya resincroniza antes de abrir mano, así
+que su flujo sigue válido con el blindaje puesto.
+
+v2.3 (2026-11-09, integración de doble board, docs/plo6_doble.md
+§12): el receptor acepta también las mesas de DOBLE BOARD
+``PLO6_DB`` y ``PLO5_DB`` con ``boards: 2`` (cash y torneo),
+siguiendo el diseño de §8 de ese documento: el evento ``board``
+trae LAS DOS listas de cartas nuevas por separado y en orden
+(``boards: [[...], [...]]``; también se acepta ``cards`` como
+lista de dos listas), la validación de duplicadas cubre las 10
+cartas de ambos boards más las manos conocidas, el consejo pasa
+ambos boards al cerebro (``double_board``) y expone equity por
+board y scoop, y la foto/snapshot llevan ambos boards. El tamaño
+de la mano del héroe sale de la variante (6 en PLO6_DB, 5 en
+PLO5_DB). ``VARIANTE_NO_SOPORTADA`` queda SOLO para variantes
+fuera del motor (p. ej. ``PLO7``) o conteos de boards que la
+mesa no sigue. Sin tocar ningún parámetro del cerebro: las
+candidatas DB medidas quedaron en 0 y así siguen.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from collections import deque
+from pathlib import Path
+
+from plo6_engine.cards import CardError, as_cards, ensure_no_duplicates
+from plo6_engine.table_session import STREET_NAMES, TableSessionError
+
+# Unión multialimentador (docs/union_multialimentador.md): las
+# piezas puras viven en feed_union.py (módulo hermano, como
+# gear_core); la integración con este receptor está en los métodos
+# «unión» de FeedHub. Un evento SIN «source_screen» no toca nada
+# de esto: sigue el camino de UN alimentador de siempre.
+from feed_union import (  # noqa: E402
+    PUBLIC_EVENT_TYPES,
+    UnionTableState,
+    public_fingerprint,
+    source_screen_of,
+)
+
+MODE_MANUAL = "manual"
+MODE_PRUEBA = "prueba"
+MODE_EXTERNA = "externa"
+MODES = (MODE_MANUAL, MODE_PRUEBA, MODE_EXTERNA)
+
+#: Variantes que el enchufe sigue: PLO5 y PLO6 de board sencillo
+#: y, desde la integración v2.3 (2026-11-09), también PLO5_DB y
+#: PLO6_DB de DOBLE board (cash y torneo en las cuatro).
+FEED_VARIANTS = ("PLO5", "PLO6", "PLO5_DB", "PLO6_DB")
+
+
+def num_boards_for_variant(variant) -> int:
+    """Nº de boards que sigue una variante (2 si es ``*_DB``)."""
+    return 2 if str(variant).endswith("_DB") else 1
+
+
+def is_double_board_variant(variant) -> bool:
+    return num_boards_for_variant(variant) == 2
+
+#: Formatos de mesa que el descriptor puede declarar (v2). El
+#: formato es declarativo: cash y torneo se siguen con las mismas
+#: reglas de la sesión (las ciegas las declaran los posteos, no
+#: suben solas); sirve para que el alimentador DIGA qué mesa es y
+#: para que la pantalla lo muestre.
+TABLE_FORMATS = ("cash", "torneo")
+
+EVENT_TYPES = ("snapshot", "hand_start", "hero_cards", "board", "action", "hand_end")
+
+#: Cartas NUEVAS que trae el evento «board» de cada calle.
+BOARD_NEW_CARDS = {"flop": 3, "turn": 1, "river": 1}
+
+#: Nombres de posición entre los asientos OCUPADOS, contando desde el
+#: botón (convención declarada del enchufe): con 6 es la fila completa;
+#: al bajar asientos se retiran primero MP y luego CO/UTG según el
+#: conteo (con 4, el cuarto asiento actúa como UTG preflop).
+_POSITION_TABLE = {
+    2: ("BTN", "BB"),
+    3: ("BTN", "SB", "BB"),
+    4: ("BTN", "SB", "BB", "UTG"),
+    5: ("BTN", "SB", "BB", "UTG", "CO"),
+    6: ("BTN", "SB", "BB", "UTG", "MP", "CO"),
+}
+
+
+class FeedError(Exception):
+    """Rechazo estructurado de un evento del enchufe.
+
+    Lleva el código del contrato (``docs/enchufe.md``, tabla de
+    errores), el estado HTTP sugerido y si el alimentador debe
+    resincronizar con un snapshot.
+    """
+
+    def __init__(self, code: str, message: str, *, status: int = 400,
+                 needs_snapshot: bool = False) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status = status
+        self.needs_snapshot = needs_snapshot
+        #: «expected_seq» propio del rechazo, cuando no es el de la
+        #: sesión de la mesa (en la unión cada flujo lleva SU seq:
+        #: el esperado es el de ese flujo, no el canónico).
+        self.expected_seq: int | None = None
+
+
+def _es_numero(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _money(value) -> float:
+    return round(float(value), 2)
+
+
+def position_name(occupied: list[int], button, seat: int):
+    """Nombre de posición del asiento entre los OCUPADOS de la mesa."""
+    if button is None or seat not in occupied:
+        return None
+    order = sorted(occupied)
+    start = order.index(button) if button in order else 0
+    rotated = order[start:] + order[:start]
+    if seat not in rotated:
+        return None
+    names = _POSITION_TABLE.get(len(rotated))
+    if names is None:
+        return None
+    return names[rotated.index(seat)]
+
+
+class _TableFeed:
+    """Seguimiento del enchufe de UNA mesa (secuencia y fase)."""
+
+    def __init__(self) -> None:
+        self.session_id = None
+        self.last_seq = 0
+        self.phase = "idle"  # idle | hand
+        self.hand_id = None
+        self.hero_cards: list[str] = []
+        # Boards de la mano: UNA lista por board, por separado y en
+        # orden (doble board, §12). ``board`` (abajo) es la vista del
+        # primer board, por compatibilidad con board sencillo.
+        self._boards: list[list[str]] = [[]]
+        self.known_cards: dict[int, list[str]] = {}
+        #: Partes del DESCRIPTOR declaradas por los snapshots de la
+        #: sesión (lo que la mesa no guarda: formato y ciega chica;
+        #: variante/boards/ciega grande se leen de la mesa misma).
+        self.declared: dict = {}
+        #: Tipo de mano EFECTIVO de la mano en curso (v2.5):
+        #: "normal" / "bomba" / "pozo_fold" — la etiqueta del
+        #: hand_start o del snapshot, con la regla declarada de la
+        #: mesa como respaldo (docs/peticion_tipos_de_mano.md).
+        #: ``hand_kind_raw`` guarda una etiqueta NO reconocida, tal
+        #: cual llegó, para que quede visible y se clasifique.
+        self.hand_kind: str | None = None
+        self.hand_kind_raw = None
+        #: Regla de manos especiales declarada por la mesa en los
+        #: snapshots (``special_hands``), tal cual llegó.
+        self.special_hands: dict = {}
+        #: Datos lentos por asiento, capturados de los snapshots
+        #: (v2.5): identidad (player_id), estadísticas CRUDAS de la
+        #: sala y estado (conectado/desconectado/sentado fuera).
+        #: Se guardan; el cerebro aún no los consume en vivo.
+        self.players: dict[int, dict] = {}
+        #: Veredicto de patrón de la ÚLTIMA mano cerrada: la
+        #: etiqueta declarada contra el patrón observado (alarma,
+        #: nunca bloqueo — petición de tipos, punto 6).
+        self.pattern_check: dict | None = None
+        self.accepted = 0
+        self.rejected = 0
+        self.duplicates = 0
+        self.log: deque = deque(maxlen=200)
+        #: Unión multialimentador: inerte (sin flujos) hasta que
+        #: llega el primer evento con «source_screen»; el camino
+        #: de un solo alimentador no la consulta.
+        self.union: UnionTableState = UnionTableState()
+
+    # -- boards: una lista por board; «board» = el primero ---------
+    @property
+    def board(self) -> list[str]:
+        return self._boards[0] if self._boards else []
+
+    @board.setter
+    def board(self, value) -> None:
+        if self._boards:
+            self._boards[0] = list(value)
+        else:
+            self._boards = [list(value)]
+
+    @property
+    def boards(self) -> list[list[str]]:
+        return self._boards
+
+    @boards.setter
+    def boards(self, value) -> None:
+        boards = [list(b) for b in value] if value else [[]]
+        self._boards = boards
+
+    def reset_boards(self, num_boards: int) -> None:
+        self._boards = [[] for _ in range(max(1, int(num_boards)))]
+
+    def reset_tracking(self) -> None:
+        """Olvida sesión/secuencia/fase (la MESA no se toca).
+
+        Los datos de MESA (``special_hands``, ``players``,
+        ``pattern_check``) NO se olvidan: son capturas de la
+        mesa, no de la sesión."""
+        self.session_id = None
+        self.last_seq = 0
+        self.phase = "idle"
+        self.hand_id = None
+        self.hero_cards = []
+        self._boards = [[]]
+        self.known_cards = {}
+        self.declared = {}
+        self.hand_kind = None
+        self.hand_kind_raw = None
+
+    def note(self, kind: str, detail: dict) -> None:
+        entry = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "kind": kind}
+        entry.update(detail)
+        self.log.append(entry)
+
+    def status(self, mode: str) -> dict:
+        boards = [list(b) for b in self._boards]
+        result = {
+            "mode": mode,
+            "session": self.session_id,
+            "last_seq": self.last_seq,
+            "expected_seq": self.last_seq + 1,
+            "phase": self.phase,
+            "hand_id": self.hand_id,
+            "hand_kind": self.hand_kind,
+            "hand_kind_raw": self.hand_kind_raw,
+            "special_hands": self.special_hands,
+            "players": {str(s): dict(p) for s, p in self.players.items()},
+            "pattern_check": self.pattern_check,
+            "hero_cards_known": bool(self.hero_cards),
+            "board": list(self.board),
+            "boards": boards,
+            "board2": list(boards[1]) if len(boards) > 1 else None,
+            "num_boards": len(boards),
+            "double_board": len(boards) == 2,
+            "accepted": self.accepted,
+            "rejected": self.rejected,
+            "duplicates": self.duplicates,
+            "log": list(self.log)[-25:],
+        }
+        # La unión solo aparece en la foto cuando está ACTIVA
+        # (llegó al menos un flujo con «source_screen»): con un
+        # solo alimentador la foto es la de siempre, bit a bit.
+        # Sus ALARMAS viven aquí: visibles en la foto del enchufe.
+        if self.union.active:
+            result["union"] = self.union.status()
+        return result
+
+
+#: Tipos de mano que el receptor reconoce (v2.5; petición de
+#: tipos de mano del Ingeniero, 2026-11-30).
+HAND_KINDS = ("normal", "bomba", "pozo_fold")
+
+#: Margen de seguridad v1 del modo pozo o fold, sobre el umbral
+#: de equilibrio: se paga solo si la equity lo supera por esto.
+#: Puerta v1, a medir — no es un default firmado.
+POZO_SAFETY_MARGIN = 0.03
+
+
+def _resolve_hand_kind(raw, special_hands):
+    """Tipo EFECTIVO de una mano: (tipo, crudo_no_reconocido).
+
+    La etiqueta manda. Una etiqueta NO reconocida no tumba la
+    mano: la mano corre como «normal» y el crudo queda visible
+    para clasificarlo (la regla de captura: reportar tal cual).
+    Sin etiqueta, suple la regla declarada de la mesa SOLO si
+    declara UN tipo y es permanente (``every`` 1 / «todas»):
+    una regla periódica no puede suplir la etiqueta de una
+    mano concreta. En cualquier otro caso, «normal».
+    """
+    if isinstance(raw, str) and raw.strip():
+        kind = raw.strip().lower()
+        if kind in HAND_KINDS:
+            return kind, None
+        return "normal", raw
+    if isinstance(special_hands, dict):
+        declared = [k for k in special_hands if k in HAND_KINDS]
+        if len(declared) == 1:
+            rule = special_hands.get(declared[0])
+            every = rule.get("every") if isinstance(rule, dict) else None
+            if every == 1 or (isinstance(every, str) and every.strip().lower()
+                              in ("todas", "all", "siempre")):
+                return declared[0], None
+    return "normal", None
+
+
+def _pattern_alerts(declared: str, log) -> list:
+    """Etiqueta declarada vs patrón observado (v2.5).
+
+    Devuelve ALERTAS — nunca bloquea: solo contradicciones
+    claras, porque una mano corta de cualquier formato puede
+    parecerse a otra (petición de tipos, punto 6: la etiqueta
+    manda; el patrón es la alarma).
+    """
+    alerts: list[str] = []
+    # El registro trae marcas de cambio de calle (seat None,
+    # kind «street»): no son acciones de nadie y no cuentan.
+    acts = [e for e in log if e.get("seat") is not None]
+    pre = [e for e in acts if e["street"] == "preflop"]
+    flop = [e for e in acts if e["street"] == "flop"]
+    later = [e for e in acts if e["street"] in ("turn", "river")]
+    voluntary_pre = [e for e in pre
+                     if e["kind"] in ("call", "check", "raise")]
+    flop_levels = {e["raise_to"] for e in flop
+                   if e.get("raise_to") is not None}
+    if declared == "pozo_fold":
+        if len(flop_levels) > 1:
+            alerts.append(
+                "Etiquetada pozo_fold pero en el flop hubo más "
+                "de un nivel de apuesta (alguien subió sobre el "
+                "pago del pozo).")
+        if later:
+            alerts.append(
+                "Etiquetada pozo_fold pero hubo acciones en "
+                "turn/river (en ese formato se abren solos).")
+    elif declared == "bomba":
+        if voluntary_pre:
+            alerts.append(
+                "Etiquetada bomba pero hubo acciones "
+                "voluntarias preflop (en bomba se va directo "
+                "al flop).")
+    elif declared == "normal" and flop:
+        pot_at_flop = sum(float(e["amount"]) for e in pre)
+        first_flop_bet = next(
+            (float(e["amount"]) for e in flop
+             if e["kind"] in ("raise", "bet")), None)
+        if (first_flop_bet is not None and pot_at_flop > 0
+                and abs(first_flop_bet - pot_at_flop) < 0.01
+                and len(flop_levels) <= 1 and not later):
+            alerts.append(
+                "Sin etiqueta especial, pero el patrón parece "
+                "pozo o fold (la apuesta del flop iguala el "
+                "bote, sin subidas ni acción posterior): si la "
+                "mesa es de ese formato, falta la etiqueta.")
+    return alerts
+
+
+class FeedHub:
+    """El receptor del enchufe: un estado de seguimiento por mesa.
+
+    El servidor inyecta cómo llegar a la mesa (``get_table``), a su
+    sesión de mano (``get_session``), cómo resetear esa sesión cuando
+    un snapshot cambia el elenco (``reset_session``), la foto completa
+    (``get_photo``) y cómo subir la versión de la mesa tras aplicar un
+    evento (``bump``). Así el receptor consume la mesa por las vías
+    que ya existen y no reimplementa nada del núcleo.
+    """
+
+    def __init__(self, *, get_table, get_session, reset_session, get_photo,
+                 bump=None, reseat=None, set_stacks=None,
+                 config_path=None, advice_sims: int = 300,
+                 log_path=None, hand_recorder=None, gear_store=None) -> None:
+        self._get_table = get_table
+        self._get_session = get_session
+        self._reset_session = reset_session
+        self._get_photo = get_photo
+        self._bump = bump
+        self._reseat_cb = reseat
+        self._set_stacks_cb = set_stacks
+        self._advice_sims = advice_sims
+        # Grabador de manos reales (observador puro, opcional):
+        # docs/manos_reales.md. Sin grabador, el enchufe es el de
+        # siempre, bit a bit.
+        self._hand_recorder = hand_recorder
+        self._recorder_errors = 0
+        # Selector de marcha por asiento (docs/selector_marchas.md):
+        # sin almacén inyectado, el consejo es el de siempre, bit a
+        # bit (ninguna marcha se resuelve ni se anota).
+        self._gear_store = gear_store
+        self._lock = threading.RLock()
+        self._feeds: dict[int, _TableFeed] = {}
+        self._config_path = Path(config_path) if config_path else None
+        self._log_path = Path(log_path) if log_path else None
+        self._modes: dict[int, str] = {}
+        if self._config_path is not None:
+            try:
+                raw = json.loads(self._config_path.read_text(encoding="utf-8"))
+                for key, value in (raw.get("tables") or {}).items():
+                    if value in MODES:
+                        self._modes[int(key)] = value
+            except (OSError, ValueError, AttributeError):
+                self._modes = {}  # config ilegible: todo manual (el default seguro)
+
+    # ------------------------------------------------------------------
+    # interruptor de fuente
+    # ------------------------------------------------------------------
+    def mode(self, table_id: int) -> str:
+        return self._modes.get(int(table_id), MODE_MANUAL)
+
+    def set_mode(self, table_id: int, mode: str) -> dict:
+        if mode not in MODES:
+            raise FeedError(
+                "MODO_INVALIDO",
+                f"Modo de fuente desconocido: {mode!r} "
+                f"(válidos: {', '.join(MODES)}).",
+            )
+        table_id = int(table_id)
+        with self._lock:
+            self._modes[table_id] = mode
+            feed = self._feed(table_id)
+            # Cambiar de fuente NO pierde la mesa: la sesión de mano
+            # queda como está; solo se olvida el seguimiento de
+            # secuencia (la fuente nueva arranca su sesión con un
+            # snapshot o un hand_start, seq desde 1).
+            feed.reset_tracking()
+            # La unión también arranca de cero con la fuente nueva
+            # (los flujos se re-registran con su snapshot); las
+            # ALARMAS se conservan: son historial visible.
+            feed.union.streams.clear()
+            feed.union.slots.clear()
+            feed.union.merged_cards.clear()
+            feed.union.snapshot_fingerprint = None
+            feed.union.last_snapshot_apply_seq = -1
+            feed.union.primary_session = None
+            feed.union.primary_hero_seat = None
+            feed.union.last_canonical_event = None
+            feed.note("mode", {"mode": mode})
+            self._save_modes()
+        return self.status(table_id)
+
+    def _save_modes(self) -> None:
+        if self._config_path is None:
+            return
+        try:
+            self._config_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"tables": {str(k): v for k, v in sorted(self._modes.items())}}
+            self._config_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=1) + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass  # la persistencia es cortesía; el modo en memoria manda
+
+    def status(self, table_id: int) -> dict:
+        table_id = int(table_id)
+        with self._lock:
+            feed = self._feed(table_id)
+            result = feed.status(self.mode(table_id))
+            result["descriptor"] = self._descriptor(table_id, feed)
+            if self._hand_recorder is not None:
+                try:
+                    rec = self._hand_recorder.status()
+                except Exception as exc:  # el estado tampoco se rompe
+                    rec = {"error": f"{type(exc).__name__}: {exc}"}
+                rec["hub_errors"] = self._recorder_errors
+                result["recorder"] = rec
+            return result
+
+    def _descriptor(self, table_id: int, feed: _TableFeed) -> dict:
+        """El descriptor de la mesa (v2): qué mesa es.
+
+        Variante, boards y ciega grande salen de la MESA creada en el
+        programa (la fuente de verdad); formato y ciega chica son los
+        que el alimentador declaró en su último snapshot aceptado
+        (``None`` si aún no los declara).
+        """
+        variant = feed.declared.get("variant")
+        boards = feed.declared.get("boards")
+        bb = feed.declared.get("bb")
+        try:
+            table = self._get_table(table_id)
+        except Exception:
+            table = None
+        if table is not None:
+            variant = table["variant"]
+            boards = num_boards_for_variant(variant)
+            bb = _money(table["big_blind"])
+        return {
+            "variant": variant,
+            "boards": boards,
+            "format": feed.declared.get("format"),
+            "sb": feed.declared.get("sb"),
+            "bb": bb,
+        }
+
+    def _feed(self, table_id: int) -> _TableFeed:
+        feed = self._feeds.get(table_id)
+        if feed is None:
+            feed = _TableFeed()
+            self._feeds[table_id] = feed
+        return feed
+
+    # ------------------------------------------------------------------
+    # bitácora persistente de rechazos (la del enchufe, en disco)
+    # ------------------------------------------------------------------
+    def _log_rejection(self, table_id: int, event, code: str, message: str) -> None:
+        if self._log_path is None:
+            return
+        try:
+            self._log_path.parent.mkdir(parents=True, exist_ok=True)
+            entry = {
+                "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "table": table_id,
+                "code": code,
+                "message": message,
+                "event_type": event.get("type") if isinstance(event, dict) else None,
+                "seq": event.get("seq") if isinstance(event, dict) else None,
+            }
+            with self._log_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        except OSError:
+            pass
+
+    # ------------------------------------------------------------------
+    # entrada de eventos
+    # ------------------------------------------------------------------
+    def apply_event(self, event, *, internal: bool = False) -> tuple[int, dict]:
+        """Aplica UN evento del contrato. Devuelve (status, payload).
+
+        ``internal=True`` es la vía del alimentador sintético (modo
+        prueba): salta la puerta de modo pero pasa por TODA la misma
+        validación y aplicación que un evento externo.
+        """
+        if not isinstance(event, dict):
+            return 400, {"ok": False, "error": {
+                "code": "JSON_INVALIDO",
+                "message": "El evento debe ser un objeto JSON."}}
+        # Alias del emisor (v2.4, 2026-11-30, pedido del Ingeniero
+        # para que su emisor entre sin traducir nombres):
+        # «session_id» vale por «session» y «table_id» por «table»
+        # cuando el campo canónico NO viene; si vienen los dos, el
+        # canónico manda. La normalización es aquí, a la entrada,
+        # para que todo lo demás (validación, bitácora, grabador)
+        # vea siempre los nombres del contrato.
+        if "session" not in event and isinstance(
+                event.get("session_id"), str):
+            event["session"] = event["session_id"]
+        if "table" not in event and isinstance(
+                event.get("table_id"), int) and not isinstance(
+                event.get("table_id"), bool):
+            event["table"] = event["table_id"]
+        table_id = event.get("table")
+        if isinstance(table_id, bool) or not isinstance(table_id, int):
+            return 400, {"ok": False, "error": {
+                "code": "JSON_INVALIDO",
+                "message": "Falta «table» (el nº de mesa del programa, entero)."}}
+        # Unión multialimentador: un evento con «source_screen»
+        # pertenece a UN flujo de la unión (cada pantalla, su
+        # emisor); sin ese campo, el camino es el de siempre.
+        screen = None if internal else source_screen_of(event)
+        with self._lock:
+            try:
+                if screen is not None:
+                    result = self._apply_union_locked(
+                        table_id, event, screen)
+                else:
+                    result = self._apply_locked(table_id, event,
+                                                internal=internal)
+            except FeedError as exc:
+                feed = self._feed(table_id)
+                feed.rejected += 1
+                feed.note("rejected", {
+                    "code": exc.code, "message": exc.message,
+                    "type": event.get("type"), "seq": event.get("seq")})
+                self._log_rejection(table_id, event, exc.code, exc.message)
+                payload = {
+                    "ok": False,
+                    "table": table_id,
+                    "state_unchanged": True,
+                    "error": {"code": exc.code, "message": exc.message},
+                }
+                if exc.needs_snapshot:
+                    payload["error"]["needs_snapshot"] = True
+                    payload["error"]["expected_seq"] = (
+                        exc.expected_seq if exc.expected_seq is not None
+                        else feed.last_seq + 1)
+                try:
+                    payload["state"] = self._get_photo(table_id)
+                except Exception:
+                    payload["state"] = None
+                return exc.status, payload
+        # El evento se aplicó: el grabador de manos reales observa
+        # (docs/manos_reales.md). Fuera del lock y envuelto entero:
+        # el registro es secundario y NUNCA puede romper la mano.
+        # En la unión, lo que el grabador observa es el evento
+        # CANÓNICO aplicado (una sola vez por dato, sin los
+        # reportes duplicados de las demás pantallas).
+        if screen is not None:
+            canonical = self._feed(table_id).union.last_canonical_event
+            if result[1].get("applied") and canonical is not None:
+                self._notify_recorder(table_id, canonical, result[1])
+        else:
+            self._notify_recorder(table_id, event, result[1])
+        return result
+
+    def _notify_recorder(self, table_id: int, event: dict,
+                         payload: dict) -> None:
+        recorder = self._hand_recorder
+        if recorder is None:
+            return
+        try:
+            recorder.observe(table_id, event, payload)
+        except Exception as exc:
+            self._recorder_errors += 1
+            try:
+                with self._lock:
+                    self._feed(table_id).note("recorder_error", {
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "type": event.get("type"),
+                        "seq": event.get("seq")})
+            except Exception:
+                pass
+
+    def _apply_locked(self, table_id: int, event: dict, *, internal: bool):
+        mode = self.mode(table_id)
+        if not internal:
+            if mode == MODE_MANUAL:
+                raise FeedError(
+                    "FUENTE_NO_ACTIVA",
+                    "El enchufe de esta mesa está APAGADO (fuente: manual). "
+                    "Activa la fuente «externa» en la sección Mesas del "
+                    "programa para aceptar eventos.",
+                    status=409)
+            if mode == MODE_PRUEBA:
+                raise FeedError(
+                    "FUENTE_EN_PRUEBA",
+                    "La fuente de esta mesa es la de PRUEBA (alimentador "
+                    "sintético interno): los eventos externos no se "
+                    "aceptan en este modo.",
+                    status=409)
+        elif mode != MODE_PRUEBA:
+            raise FeedError(
+                "FUENTE_NO_ACTIVA",
+                "El alimentador sintético solo corre con la fuente en "
+                "modo «prueba».",
+                status=409)
+
+        table = self._get_table(table_id)
+        if table is None:
+            raise FeedError("MESA_NO_EXISTE",
+                            f"No existe la mesa nº {table_id} en el programa.",
+                            status=404)
+        feed = self._feed(table_id)
+
+        etype = event.get("type")
+        if etype not in EVENT_TYPES:
+            raise FeedError(
+                "TIPO_DESCONOCIDO",
+                f"Tipo de evento desconocido: {etype!r} "
+                f"(válidos: {', '.join(EVENT_TYPES)}).")
+        session_id = event.get("session")
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise FeedError(
+                "JSON_INVALIDO",
+                "Falta «session» (el identificador de tu sesión de "
+                "alimentación, texto no vacío).")
+        seq = event.get("seq")
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+            raise FeedError(
+                "JSON_INVALIDO",
+                "Falta «seq» válido: entero desde 1, +1 por evento, "
+                "sin saltos, dentro de la misma sesión.")
+
+        # Sesión y secuencia: la sesión nueva solo entra con snapshot
+        # y seq=1 (resincronización completa); dentro de la sesión,
+        # seq repetido = duplicado idempotente (ack sin reaplicar) y
+        # seq saltado = fuera de orden (hay que resincronizar).
+        fresh_session = False
+        if feed.session_id is None or session_id != feed.session_id:
+            if etype == "snapshot" and seq == 1:
+                feed.reset_tracking()
+                feed.session_id = session_id
+                fresh_session = True
+            else:
+                raise FeedError(
+                    "SESION_DISTINTA",
+                    "La sesión del evento no es la sesión activa de la "
+                    "mesa (o aún no hay ninguna): una sesión nueva solo "
+                    "puede abrirse con un evento «snapshot» con seq=1.",
+                    status=409, needs_snapshot=True)
+        if not fresh_session:
+            if seq <= feed.last_seq:
+                feed.duplicates += 1
+                feed.note("duplicate", {"type": etype, "seq": seq})
+                return 200, {
+                    "ok": True, "applied": False, "duplicate": True,
+                    "table": table_id, "session": feed.session_id,
+                    "seq": seq, "last_seq": feed.last_seq,
+                    "state": self._get_photo(table_id),
+                    "advice": self._advice_if_hero_turn(table_id),
+                }
+            if seq != feed.last_seq + 1:
+                raise FeedError(
+                    "SEQ_FUERA_DE_ORDEN",
+                    f"Se esperaba seq={feed.last_seq + 1} y llegó "
+                    f"seq={seq}: faltan eventos o la sesión se desfasó. "
+                    "Resincroniza con un «snapshot».",
+                    status=409, needs_snapshot=True)
+
+        handler = {
+            "snapshot": self._ev_snapshot,
+            "hand_start": self._ev_hand_start,
+            "hero_cards": self._ev_hero_cards,
+            "board": self._ev_board,
+            "action": self._ev_action,
+            "hand_end": self._ev_hand_end,
+        }[etype]
+        detail = handler(table_id, table, feed, event)
+
+        feed.last_seq = seq
+        feed.accepted += 1
+        feed.note("accepted", {"type": etype, "seq": seq})
+        if self._bump is not None:
+            self._bump(table_id)
+        payload = {
+            "ok": True, "applied": True, "table": table_id,
+            "session": feed.session_id, "seq": seq, "last_seq": feed.last_seq,
+            "detail": detail,
+            "state": self._get_photo(table_id),
+            "advice": self._advice_if_hero_turn(table_id),
+        }
+        return 200, payload
+
+    # ------------------------------------------------------------------
+    # UNIÓN MULTIALIMENTADOR (docs/union_multialimentador.md)
+    #
+    # Un evento con «source_screen» pertenece a UN flujo de la
+    # unión: cada pantalla trae su sesión y su seq PROPIOS, su
+    # snapshot con SU «yo» y sus eventos públicos duplicados. La
+    # unión verifica en cruz lo público, fusiona lo privado y
+    # habla con el receptor de siempre por UNA sesión canónica
+    # (la de la primera pantalla) con eventos ya depurados: cada
+    # dato público entra UNA sola vez. Las decisiones de la v1
+    # están documentadas en feed_union.py y en el apéndice del
+    # documento de diseño.
+    # ------------------------------------------------------------------
+    def _apply_union_locked(self, table_id: int, event: dict,
+                            screen: str):
+        mode = self.mode(table_id)
+        if mode == MODE_MANUAL:
+            raise FeedError(
+                "FUENTE_NO_ACTIVA",
+                "El enchufe de esta mesa está APAGADO (fuente: manual). "
+                "Activa la fuente «externa» en la sección Mesas del "
+                "programa para aceptar eventos.",
+                status=409)
+        if mode == MODE_PRUEBA:
+            raise FeedError(
+                "FUENTE_EN_PRUEBA",
+                "La fuente de esta mesa es la de PRUEBA (alimentador "
+                "sintético interno): los eventos externos no se "
+                "aceptan en este modo.",
+                status=409)
+        table = self._get_table(table_id)
+        if table is None:
+            raise FeedError("MESA_NO_EXISTE",
+                            f"No existe la mesa nº {table_id} en el programa.",
+                            status=404)
+        feed = self._feed(table_id)
+        union = feed.union
+        union.last_canonical_event = None
+        etype = event.get("type")
+        if etype not in EVENT_TYPES:
+            raise FeedError(
+                "TIPO_DESCONOCIDO",
+                f"Tipo de evento desconocido: {etype!r} "
+                f"(válidos: {', '.join(EVENT_TYPES)}).")
+        session_id = event.get("session")
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise FeedError(
+                "JSON_INVALIDO",
+                "Falta «session» (el identificador de tu sesión de "
+                "alimentación, texto no vacío).")
+        seq = event.get("seq")
+        if isinstance(seq, bool) or not isinstance(seq, int) or seq < 1:
+            raise FeedError(
+                "JSON_INVALIDO",
+                "Falta «seq» válido: entero desde 1, +1 por evento, "
+                "sin saltos, dentro de la misma sesión.")
+        stream = union.stream(session_id, screen)
+        # Secuencia POR FLUJO: cada pantalla lleva la suya; un seq
+        # repetido de ESE flujo es duplicado idempotente y uno
+        # saltado pide SU resincronización, sin tocar a los demás.
+        if stream.last_seq == 0:
+            if not (etype == "snapshot" and seq == 1):
+                exc = FeedError(
+                    "SESION_DISTINTA",
+                    "El flujo de esta pantalla aún no tiene sesión en "
+                    "la unión: un flujo nuevo solo puede abrirse con "
+                    "un evento «snapshot» con seq=1.",
+                    status=409, needs_snapshot=True)
+                exc.expected_seq = 1
+                raise exc
+        else:
+            if seq <= stream.last_seq:
+                stream.duplicates += 1
+                feed.note("union_duplicate", {
+                    "stream": stream.key, "type": etype, "seq": seq})
+                return 200, {
+                    "ok": True, "applied": False, "duplicate": True,
+                    "table": table_id, "session": session_id,
+                    "source_screen": screen, "seq": seq,
+                    "last_seq": stream.last_seq,
+                    "union": union.status(),
+                    "state": self._get_photo(table_id),
+                    "advice": self._advice_for_stream(table_id, stream),
+                }
+            if seq != stream.last_seq + 1:
+                exc = FeedError(
+                    "SEQ_FUERA_DE_ORDEN",
+                    f"Al flujo {stream.key} le toca seq="
+                    f"{stream.last_seq + 1} y llegó seq={seq}: "
+                    "resincroniza ESTA pantalla con un «snapshot».",
+                    status=409, needs_snapshot=True)
+                exc.expected_seq = stream.last_seq + 1
+                raise exc
+        if etype == "snapshot":
+            extra = self._union_snapshot(table_id, table, feed,
+                                         stream, event)
+        elif etype == "hero_cards":
+            extra = self._union_hero_cards(table_id, table, feed,
+                                           stream, event)
+        else:
+            extra = self._union_public(table_id, table, feed,
+                                       stream, event)
+        stream.last_seq = seq
+        stream.accepted += 1
+        feed.note("union_accepted", {
+            "stream": stream.key, "type": etype, "seq": seq,
+            "applied": bool(extra.get("applied"))})
+        payload = {
+            "ok": True, "table": table_id, "session": session_id,
+            "source_screen": screen, "seq": seq,
+            "last_seq": stream.last_seq,
+            "union": union.status(),
+            "state": self._get_photo(table_id),
+            "advice": self._advice_for_stream(table_id, stream),
+        }
+        payload.update(extra)
+        return 200, payload
+
+    def _apply_canonical(self, table_id: int, feed: _TableFeed,
+                         canonical: dict) -> dict:
+        """Aplica UN evento canónico (ya depurado por la unión) por
+        el receptor de siempre y devuelve su payload.
+
+        El evento canónico habla con la sesión primaria y con el
+        seq que le toca en la sesión de la mesa. Si el receptor lo
+        rechaza, el rechazo sube como FeedError con su código: la
+        unión no aplica nada a medias, como manda el contrato.
+        """
+        canonical = dict(canonical)
+        canonical.pop("source_screen", None)
+        if canonical.get("type") == "snapshot" \
+                and feed.session_id is not None \
+                and feed.session_id != canonical.get("session"):
+            # La unión toma la mesa: la sesión anterior (de un solo
+            # alimentador, o de una unión anterior) se olvida y el
+            # snapshot canónico abre la suya con seq=1.
+            feed.reset_tracking()
+        canonical["seq"] = feed.last_seq + 1
+        _status, payload = self._apply_locked(table_id, canonical,
+                                              internal=False)
+        if not payload.get("ok"):
+            err = payload.get("error") or {}
+            raise FeedError(err.get("code", "ERROR_UNION"),
+                            err.get("message", ""),
+                            status=_status,
+                            needs_snapshot=bool(err.get("needs_snapshot")))
+        feed.union.last_canonical_event = dict(canonical)
+        return payload
+
+    def _union_alarm(self, feed: _TableFeed, kind: str, stream,
+                     event: dict, detail: dict) -> dict:
+        entry = feed.union.note_alarm(kind, {
+            "stream": stream.key,
+            "source_screen": stream.source_screen,
+            "hero_seat": stream.hero_seat,
+            "type": event.get("type"),
+            "hand_id": event.get("hand_id"),
+            **detail,
+        })
+        feed.note("union_alarma", {
+            "kind": kind, "stream": stream.key,
+            "type": event.get("type"),
+            "hand_id": event.get("hand_id")})
+        return entry
+
+    def _canonical_snapshot(self, feed: _TableFeed, stream,
+                            event: dict, merged_cards: dict) -> dict:
+        """El snapshot CANÓNICO de la mesa unida, desde el snapshot
+        de una pantalla: el héroe primario es el «yo»; los demás
+        héroes de pantalla son «compañero»; el resto, lo declarado
+        (un «yo» ajeno no primario se degrada a compañero: en la
+        mesa del programa solo hay UN «yo»). Las cartas conocidas
+        son la FUSIÓN de las privadas de todas las pantallas."""
+        union = feed.union
+        team = set(union.team_seats())
+        if stream.hero_seat is not None:
+            team.add(stream.hero_seat)
+        seats = []
+        cast_seats = set()
+        for row in event.get("seats") or []:
+            seat = row.get("seat")
+            cast_seats.add(seat)
+            declared = row.get("kind")
+            if seat == union.primary_hero_seat:
+                kind = "yo"
+            elif seat in team:
+                kind = "compañero"
+            elif declared == "yo":
+                kind = "compañero"
+            else:
+                kind = declared
+            entry = {"seat": seat, "kind": kind,
+                     "name": row.get("name"), "stack": row.get("stack")}
+            for extra_key in ("player_id", "stats", "status"):
+                if row.get(extra_key) is not None:
+                    entry[extra_key] = row[extra_key]
+            seats.append(entry)
+        canonical = {
+            "table": event.get("table"),
+            "session": union.primary_session,
+            "type": "snapshot",
+            "seats": seats,
+            "hand": None,
+        }
+        for field in ("variant", "boards", "format", "sb", "bb",
+                      "big_blind", "special_hands"):
+            if event.get(field) is not None:
+                canonical[field] = event[field]
+        hand = event.get("hand")
+        if isinstance(hand, dict):
+            chand = dict(hand)
+            chand["known_cards"] = {
+                str(seat): list(cards)
+                for seat, cards in sorted(merged_cards.items())
+                if seat in cast_seats
+            }
+            canonical["hand"] = chand
+        return canonical
+
+    def _merge_cards_into_feed(self, feed: _TableFeed, seat: int,
+                               cards: list[str]) -> None:
+        """Inyecta las cartas fusionadas de un asiento en el
+        seguimiento en curso (cuando el snapshot que las trajo no
+        se reaplica, para no rebobinar la mano)."""
+        if feed.phase != "hand":
+            return
+        groups: dict[str, list[str]] = {}
+        for j, b in enumerate(feed.boards):
+            groups[f"board {j + 1}"] = list(b)
+        for other, known in feed.known_cards.items():
+            if other != seat:
+                groups[f"asiento {other}"] = known
+        groups[f"asiento {seat}"] = list(cards)
+        self._check_no_duplicates(groups)
+        if seat == feed.union.primary_hero_seat:
+            if feed.hero_cards and sorted(feed.hero_cards) != sorted(cards):
+                raise FeedError(
+                    "CARTAS_YA_DECLARADAS",
+                    "El héroe primario ya tenía cartas declaradas en "
+                    "esta mano y las fusionadas no coinciden.",
+                    status=409)
+            feed.hero_cards = list(cards)
+        feed.known_cards[seat] = list(cards)
+
+    def _union_snapshot(self, table_id: int, table: dict,
+                        feed: _TableFeed, stream, event: dict) -> dict:
+        union = feed.union
+        seats_raw = event.get("seats")
+        heroes = [row.get("seat") for row in seats_raw or []
+                  if isinstance(row, dict) and row.get("kind") == "yo"]
+        if len(heroes) != 1:
+            raise FeedError(
+                "MESA_SIN_HEROE",
+                "El snapshot de una pantalla debe traer EXACTAMENTE "
+                f"un asiento «yo» (el suyo); trae {len(heroes)}.")
+        stream.hero_seat = heroes[0]
+        if union.primary_hero_seat is None:
+            union.primary_hero_seat = stream.hero_seat
+        # Cartas privadas que ESTA pantalla declara de su héroe en
+        # la mano del snapshot: se fusionan (son su verdad privada).
+        merged_new: dict[int, list[str]] = {}
+        hand = event.get("hand")
+        if isinstance(hand, dict):
+            known_raw = hand.get("known_cards") or {}
+            if isinstance(known_raw, dict):
+                for key, raw in known_raw.items():
+                    try:
+                        seat = int(key)
+                    except (TypeError, ValueError):
+                        continue
+                    if seat == stream.hero_seat:
+                        merged_new[seat] = self._parse_cards(
+                            raw, context=f"cartas del asiento {seat} "
+                                         "del snapshot de la unión")
+        fp = public_fingerprint(event)
+        hand_present = isinstance(hand, dict)
+        pending_merged = (dict(union.merged_cards) if hand_present
+                          else {})
+        pending_merged.update(merged_new)
+        # ¿Se aplica el snapshot canónico? La primera vez, siempre.
+        # Con la misma huella pública, solo si reaplicarlo no
+        # rebobina la mano (nada entró desde el último snapshot, o
+        # no hay mano en curso). Con huella distinta: NO se aplica
+        # (alarma) — la parte pública ya aplicada manda.
+        apply_it = False
+        discrepancy = False
+        if union.snapshot_fingerprint is None:
+            apply_it = True
+        elif fp == union.snapshot_fingerprint:
+            if feed.phase != "hand" \
+                    or feed.last_seq == union.last_snapshot_apply_seq:
+                apply_it = True
+        else:
+            discrepancy = True
+        if apply_it:
+            canonical = self._canonical_snapshot(
+                feed, stream, event, pending_merged)
+            payload = self._apply_canonical(table_id, feed, canonical)
+            union.snapshot_fingerprint = fp
+            union.last_snapshot_apply_seq = feed.last_seq
+            union.merged_cards = pending_merged
+            return {"applied": True,
+                    "detail": {"snapshot": "applied",
+                               "union_snapshot": True,
+                               "canonical_detail": payload.get("detail")}}
+        union.merged_cards.update(merged_new)
+        for seat, cards in merged_new.items():
+            self._merge_cards_into_feed(feed, seat, cards)
+        extra = {"applied": False,
+                 "detail": {"snapshot": "merged_only",
+                            "union_snapshot": True}}
+        if discrepancy:
+            alarm = self._union_alarm(
+                feed, "snapshot_publico_discrepa", stream, event,
+                {"message": "La parte pública del snapshot de esta "
+                            "pantalla no coincide con la ya aplicada "
+                            "a la mesa unida: su versión NO se "
+                            "aplicó; sus cartas privadas sí se "
+                            "fusionaron."})
+            extra["union_discrepancy"] = True
+            extra["union_alarm"] = alarm
+        else:
+            extra["union_confirmed"] = True
+        return extra
+
+    def _union_hero_cards(self, table_id: int, table: dict,
+                          feed: _TableFeed, stream,
+                          event: dict) -> dict:
+        union = feed.union
+        if stream.hero_seat is None:
+            exc = FeedError(
+                "SESION_DISTINTA",
+                "Esta pantalla aún no abrió su flujo con un "
+                "«snapshot»: la unión no sabe cuál es su asiento.",
+                status=409, needs_snapshot=True)
+            exc.expected_seq = stream.last_seq + 1
+            raise exc
+        _variant, hand_size, _nb = self._table_variant(table)
+        self._require_hand(feed, event)
+        seat = stream.hero_seat
+        cards = self._parse_cards(event.get("cards"),
+                                  context="cartas del héroe de la "
+                                          "pantalla")
+        if len(cards) != hand_size:
+            raise FeedError(
+                "NUMERO_CARTAS",
+                f"La mano del asiento {seat} en {table['variant']} "
+                f"lleva {hand_size} cartas; llegaron {len(cards)}.")
+        known = union.merged_cards.get(seat)
+        if known is not None:
+            if sorted(known) == sorted(cards):
+                return {"applied": False, "union_confirmed": True,
+                        "detail": {"hero_cards": "already_known",
+                                   "seat": seat}}
+            raise FeedError(
+                "CARTAS_YA_DECLARADAS",
+                f"El asiento {seat} ya tenía cartas fusionadas en "
+                "esta mano y las nuevas no coinciden: si la lectura "
+                "era errónea, resincroniza con un «snapshot».",
+                status=409)
+        self._merge_cards_into_feed(feed, seat, cards)
+        union.merged_cards[seat] = cards
+        if seat == union.primary_hero_seat:
+            canonical = {
+                "table": table_id, "session": union.primary_session,
+                "type": "hero_cards", "hand_id": event.get("hand_id"),
+                "cards": cards,
+            }
+            self._apply_canonical(table_id, feed, canonical)
+        elif self._bump is not None:
+            self._bump(table_id)
+        return {"applied": True,
+                "detail": {"hero_cards": "registered", "seat": seat,
+                           "union_merged": True}}
+
+    def _union_public(self, table_id: int, table: dict,
+                      feed: _TableFeed, stream, event: dict) -> dict:
+        union = feed.union
+        etype = event["type"]
+        # Guardas de cierre ya consumado: el dato ya entró a la
+        # mesa por el voto de otra pantalla y esta llega tarde.
+        if etype == "hand_end" and feed.phase != "hand":
+            return {"applied": False, "union_confirmed": True,
+                    "detail": {"union": "already_closed",
+                               "type": etype}}
+        if etype == "hand_start" and feed.phase == "hand" \
+                and feed.hand_id == event.get("hand_id"):
+            stream.public_index += 1
+            stream.hand_id = event.get("hand_id")
+            return {"applied": False, "union_confirmed": True,
+                    "detail": {"union": "already_open", "type": etype}}
+        hand_key = event.get("hand_id") or feed.hand_id \
+            or stream.hand_id
+        if etype == "hand_start":
+            stream.hand_id = event.get("hand_id")
+            hand_key = event.get("hand_id")
+        slot = union.slot(hand_key, stream.public_index)
+        fp = public_fingerprint(event)
+        slot.add_vote(fp, dict(event), stream.key)
+        n_streams = len(union.streams)
+        applied_now = False
+        outcome = None
+        canonical_payload = None
+
+        def _apply_version(win_fp):
+            nonlocal applied_now, canonical_payload
+            win_event = slot.versions[win_fp]["event"]
+            canonical = dict(win_event)
+            canonical["session"] = union.primary_session
+            canonical["table"] = table_id
+            canonical_payload = self._apply_canonical(
+                table_id, feed, canonical)
+            slot.applied_fingerprint = win_fp
+            applied_now = True
+            # Las versiones perdedoras quedan como ALARMA (una por
+            # versión), nunca como fusión silenciosa.
+            for other_fp in slot.arrival:
+                if other_fp != win_fp \
+                        and other_fp not in slot.alarmed_fingerprints:
+                    slot.alarmed_fingerprints.add(other_fp)
+                    voters = slot.versions[other_fp]["voters"]
+                    for s in union.streams.values():
+                        if s.key in voters:
+                            self._union_alarm(
+                                feed, "dato_publico_discrepa", s,
+                                slot.versions[other_fp]["event"],
+                                {"message": "La versión de este "
+                                            "flujo de un dato público "
+                                            "no coincide con la "
+                                            "aplicada a la mesa "
+                                            "unida: NO se aplicó.",
+                                 "voters": voters})
+                            break
+
+        if slot.applied_fingerprint is not None:
+            if fp == slot.applied_fingerprint:
+                outcome = "confirmed"
+            else:
+                outcome = "discrepancy"
+                if fp not in slot.alarmed_fingerprints:
+                    slot.alarmed_fingerprints.add(fp)
+                    self._union_alarm(
+                        feed, "dato_publico_discrepa", stream, event,
+                        {"message": "Este flujo reportó una versión "
+                                    "distinta de un dato público ya "
+                                    "aplicado: su versión NO se "
+                                    "aplicó."})
+        elif n_streams <= 2:
+            # Con 1–2 flujos no hay mayoría posible: manda la
+            # PRIMERA versión recibida (decisión documentada); la
+            # segunda, si discrepa, cae en la rama de arriba como
+            # alarma sin aplicarse.
+            _apply_version(fp)
+            outcome = "applied"
+        else:
+            majority = slot.majority_fingerprint()
+            total_voters = sum(len(v["voters"])
+                               for v in slot.versions.values())
+            if majority is not None:
+                _apply_version(majority)
+                outcome = "applied" if fp == majority else "discrepancy"
+            elif total_voters >= n_streams:
+                # Todos votaron y nadie llegó a dos: se aplica la
+                # primera recibida y las demás quedan como alarma.
+                _apply_version(slot.arrival[0])
+                outcome = "applied" if fp == slot.arrival[0] \
+                    else "discrepancy"
+            else:
+                outcome = "pending"
+        stream.public_index += 1
+        if etype == "hand_end" and slot.applied_fingerprint is not None:
+            union.reset_hand_votes()
+            union.merged_cards.clear()
+        if etype == "hand_start" and applied_now:
+            union.merged_cards.clear()
+        extra = {"applied": applied_now,
+                 "detail": {"union": outcome, "type": etype,
+                            "hand_id": hand_key}}
+        if canonical_payload is not None:
+            extra["detail"]["canonical_detail"] = \
+                canonical_payload.get("detail")
+        if outcome == "confirmed":
+            extra["union_confirmed"] = True
+        elif outcome == "pending":
+            extra["union_pending"] = True
+        elif outcome == "discrepancy":
+            extra["union_discrepancy"] = True
+        return extra
+
+    def _advice_for_stream(self, table_id: int, stream):
+        """El consejo del héroe de UNA pantalla de la unión (el de
+        SU asiento), o None si no es su turno o no hay consejo."""
+        if stream is None or stream.hero_seat is None:
+            return None
+        try:
+            result = self.advice(table_id,
+                                 hero_seat=stream.hero_seat)
+        except Exception:
+            return None
+        return result if result.get("available") else None
+
+    # ------------------------------------------------------------------
+    # validaciones comunes
+    # ------------------------------------------------------------------
+    def _table_variant(self, table: dict) -> tuple[str, int, int]:
+        """(variante, tamaño de mano, nº de boards) de la mesa.
+
+        El tamaño de mano y el nº de boards salen de la variante
+        registrada (HAND_SIZE_BY_VARIANT): PLO6_DB da 6 cartas y 2
+        boards de forma natural. VARIANTE_NO_SOPORTADA queda solo
+        para variantes fuera del motor.
+        """
+        variant = table["variant"]
+        if variant not in FEED_VARIANTS:
+            raise FeedError(
+                "VARIANTE_NO_SOPORTADA",
+                f"La mesa es {variant} y el enchufe solo sigue mesas "
+                "PLO5, PLO6, PLO5_DB y PLO6_DB (board sencillo y "
+                "doble board; cash y torneo).")
+        from plo6_engine.tables import HAND_SIZE_BY_VARIANT
+        return variant, HAND_SIZE_BY_VARIANT[variant], \
+            num_boards_for_variant(variant)
+
+    def _hero_seat(self, table: dict) -> int:
+        heroes = [s["seat"] for s in table["seats"] if s["kind"] == "yo"]
+        if len(heroes) != 1:
+            raise FeedError(
+                "MESA_SIN_HEROE",
+                "La mesa debe tener EXACTAMENTE un asiento «yo» para "
+                "que el enchufe siga la mano y dé consejo; hay "
+                f"{len(heroes)}.")
+        return heroes[0]
+
+    def _parse_cards(self, raw, *, context: str) -> list[str]:
+        if not isinstance(raw, list) or any(not isinstance(c, str) for c in raw):
+            raise FeedError(
+                "CARTAS_INVALIDAS",
+                f"{context}: se esperaba una lista de cartas en texto "
+                "(p. ej. [\"As\", \"Kd\"]).")
+        try:
+            cards = as_cards(raw)
+        except CardError as exc:
+            raise FeedError("CARTAS_INVALIDAS", f"{context}: {exc}") from exc
+        return [str(c) for c in cards]
+
+    def _check_no_duplicates(self, groups: dict[str, list[str]]) -> None:
+        """Ninguna carta repetida entre héroe, board y compañeros."""
+        all_cards: list = []
+        parsed: dict[str, list] = {}
+        for label, raw in groups.items():
+            cards = as_cards(raw)
+            parsed[label] = cards
+            all_cards.extend(cards)
+        try:
+            ensure_no_duplicates(all_cards, "las cartas conocidas de la mesa")
+        except CardError as exc:
+            raise FeedError("CARTA_DUPLICADA", str(exc)) from exc
+
+    def _require_hand(self, feed: _TableFeed, event: dict) -> None:
+        if feed.phase != "hand":
+            raise FeedError(
+                "SIN_MANO",
+                "Este evento necesita una mano en curso: manda antes "
+                "«hand_start» (o un «snapshot» con la mano).",
+                status=409)
+        hand_id = event.get("hand_id")
+        if hand_id is not None and feed.hand_id is not None \
+                and hand_id != feed.hand_id:
+            raise FeedError(
+                "MANO_DISTINTA",
+                f"El evento trae hand_id={hand_id!r} pero la mano en "
+                f"curso es {feed.hand_id!r}.",
+                status=409)
+
+    # ------------------------------------------------------------------
+    # snapshot — resincronización completa
+    # ------------------------------------------------------------------
+    def _validate_descriptor(self, table: dict, variant: str,
+                               event: dict) -> dict:
+        """Valida el DESCRIPTOR DE MESA del snapshot (v2) y devuelve
+        las partes declaradas (para el estado del enchufe y la UI).
+
+        REGLA (documentada en docs/enchufe.md §5.1): la mesa se crea
+        en el programa y su variante y su ciega grande MANDAN — el
+        descriptor los DECLARA y debe coincidir con ellos; si
+        contradice la mesa, el snapshot se rechaza
+        (SNAPSHOT_INVALIDO) sin tocar el estado. El formato y la
+        ciega chica no viven en la mesa: los declara el alimentador
+        y quedan registrados tal cual. ``boards`` debe coincidir con
+        el nº de boards de la variante de la mesa (2 en PLO5_DB /
+        PLO6_DB, 1 en el resto): un conteo distinto es un descriptor
+        que declara otra mesa → VARIANTE_NO_SOPORTADA. Los montos
+        son fichas de la mesa.
+        """
+        declared: dict = {}
+        expected_boards = num_boards_for_variant(variant)
+        declared_variant = event.get("variant")
+        if declared_variant is not None:
+            if declared_variant not in FEED_VARIANTS:
+                raise FeedError(
+                    "VARIANTE_NO_SOPORTADA",
+                    f"El descriptor declara variante "
+                    f"{declared_variant!r} y el enchufe solo sigue "
+                    "PLO5, PLO6, PLO5_DB y PLO6_DB (board sencillo y "
+                    "doble board; cash y torneo).")
+            if declared_variant != variant:
+                raise FeedError(
+                    "SNAPSHOT_INVALIDO",
+                    f"El snapshot declara variante {declared_variant!r} "
+                    f"pero la mesa es {variant}: crea la mesa con la "
+                    "variante de tu partida.")
+            declared["variant"] = variant
+        boards = event.get("boards")
+        if boards is not None:
+            if isinstance(boards, bool) or boards not in (1, 2):
+                raise FeedError(
+                    "DESCRIPTOR_INVALIDO",
+                    f"«boards» del descriptor debe ser 1 o 2; llegó "
+                    f"{boards!r}.")
+            if boards != expected_boards:
+                raise FeedError(
+                    "VARIANTE_NO_SOPORTADA",
+                    f"El descriptor declara boards={boards} pero la "
+                    f"mesa es {variant} y sigue {expected_boards} "
+                    "board(s): declara el conteo de la mesa creada.")
+            declared["boards"] = expected_boards
+        fmt = event.get("format")
+        if fmt is not None:
+            if fmt not in TABLE_FORMATS:
+                raise FeedError(
+                    "DESCRIPTOR_INVALIDO",
+                    f"«format» del descriptor debe ser "
+                    f"{' o '.join(TABLE_FORMATS)}; llegó {fmt!r}.")
+            declared["format"] = fmt
+        # Ciegas EN FICHAS: «bb» es el nombre del descriptor v2 y
+        # «big_blind» el alias v1; si vienen los dos, deben coincidir.
+        bb_new = event.get("bb")
+        bb_old = event.get("big_blind")
+        if bb_new is not None and bb_old is not None:
+            if not _es_numero(bb_new) or not _es_numero(bb_old) \
+                    or _money(bb_new) != _money(bb_old):
+                raise FeedError(
+                    "DESCRIPTOR_INVALIDO",
+                    f"El descriptor trae «bb»={bb_new!r} y "
+                    f"«big_blind»={bb_old!r} y no coinciden: manda UNA "
+                    "ciega grande, en fichas.")
+        declared_bb = bb_new if bb_new is not None else bb_old
+        if declared_bb is not None:
+            if not _es_numero(declared_bb) \
+                    or _money(declared_bb) != _money(table["big_blind"]):
+                raise FeedError(
+                    "SNAPSHOT_INVALIDO",
+                    f"El snapshot declara ciega grande "
+                    f"{declared_bb!r} pero la mesa tiene "
+                    f"{table['big_blind']}: la ciega de la mesa "
+                    "manda; créala con la ciega de tu partida.")
+            declared["bb"] = _money(declared_bb)
+        sb = event.get("sb")
+        if sb is not None:
+            table_bb = _money(table["big_blind"])
+            if not _es_numero(sb) or float(sb) <= 0 \
+                    or _money(sb) >= table_bb:
+                raise FeedError(
+                    "DESCRIPTOR_INVALIDO",
+                    f"«sb» del descriptor debe ser un monto en fichas "
+                    f"mayor que 0 y menor que la ciega grande "
+                    f"({table_bb}); llegó {sb!r}. No se exige que sea "
+                    "exactamente la mitad: se exige que sea una ciega "
+                    "chica de verdad.")
+            declared["sb"] = _money(sb)
+        return declared
+
+    def _ev_snapshot(self, table_id: int, table: dict, feed: _TableFeed,
+                     event: dict) -> dict:
+        variant, hand_size, num_boards = self._table_variant(table)
+        declared = self._validate_descriptor(table, variant, event)
+
+        seats_raw = event.get("seats")
+        if not isinstance(seats_raw, list) or not seats_raw:
+            raise FeedError(
+                "SNAPSHOT_INVALIDO",
+                "El snapshot necesita «seats»: la lista completa de "
+                "asientos ocupados (asiento, tipo, nombre, stack).")
+        cast: dict[int, dict] = {}
+        players_capture: dict[int, dict] = {}
+        for entry in seats_raw:
+            if not isinstance(entry, dict):
+                raise FeedError("SNAPSHOT_INVALIDO",
+                                f"Asiento inválido en el snapshot: {entry!r}")
+            seat = entry.get("seat")
+            kind = entry.get("kind")
+            name = entry.get("name")
+            stack = entry.get("stack")
+            if isinstance(seat, bool) or not isinstance(seat, int) \
+                    or not 1 <= seat <= 6:
+                raise FeedError("SNAPSHOT_INVALIDO",
+                                f"Asiento inválido en el snapshot: {seat!r}")
+            if seat in cast:
+                raise FeedError("SNAPSHOT_INVALIDO",
+                                f"El asiento {seat} viene dos veces.")
+            if kind not in ("yo", "compañero", "rival"):
+                raise FeedError(
+                    "SNAPSHOT_INVALIDO",
+                    f"Tipo de ocupante inválido en el asiento {seat}: "
+                    f"{kind!r} (yo/compañero/rival).")
+            if not isinstance(name, str) or not name.strip():
+                raise FeedError("SNAPSHOT_INVALIDO",
+                                f"El asiento {seat} necesita nombre.")
+            if not _es_numero(stack) or float(stack) < 0:
+                raise FeedError("SNAPSHOT_INVALIDO",
+                                f"Stack inválido en el asiento {seat}: {stack!r}")
+            cast[seat] = {"kind": kind, "name": name.strip(),
+                          "stack": _money(stack)}
+            # Datos lentos del jugador (v2.5): identidad,
+            # estadísticas CRUDAS de la sala y estado del
+            # asiento. Se capturan tal cual; un dato mal
+            # formado no tumba el snapshot (se guarda crudo).
+            extra: dict = {}
+            if entry.get("player_id") is not None:
+                extra["player_id"] = entry.get("player_id")
+            if isinstance(entry.get("stats"), dict):
+                extra["stats"] = dict(entry["stats"])
+            elif entry.get("stats") is not None:
+                extra["stats_raw"] = entry.get("stats")
+            if isinstance(entry.get("status"), str) \
+                    and entry["status"].strip():
+                extra["status"] = entry["status"].strip().lower()
+            if extra:
+                extra["name"] = name.strip()
+                players_capture[seat] = extra
+        if len(cast) < 2:
+            raise FeedError("SNAPSHOT_INVALIDO",
+                            "Una mesa necesita al menos 2 asientos ocupados.")
+        heroes = [s for s, c in cast.items() if c["kind"] == "yo"]
+        if len(heroes) != 1:
+            raise FeedError(
+                "MESA_SIN_HEROE",
+                "El snapshot debe traer EXACTAMENTE un asiento «yo»; "
+                f"trae {len(heroes)}.")
+
+        hand = event.get("hand")
+        hand_detail = None
+        if hand is not None:
+            hand_detail = self._validate_snapshot_hand(
+                table, cast, hand, hand_size, num_boards)
+
+        # ---- todo validado: se aplica ----
+        current = {s["seat"]: s for s in table["seats"] if s["kind"] != "empty"}
+        cast_differs = (
+            set(current) != set(cast)
+            or any(current[s]["kind"] != cast[s]["kind"]
+                   or current[s]["name"] != cast[s]["name"] for s in cast)
+        )
+        if cast_differs:
+            self._reseat(table_id, cast)
+        else:
+            self._sync_stacks(table_id, table, cast)
+        # Regla de manos especiales declarada por la mesa y
+        # datos lentos de los jugadores (v2.5): capturas de la
+        # MESA — sobreviven a sesiones y a manos.
+        special = event.get("special_hands")
+        if isinstance(special, dict):
+            feed.special_hands = dict(special)
+        feed.players.update(players_capture)
+        feed.known_cards = {}
+        feed.hero_cards = []
+        feed.reset_boards(num_boards)
+        if hand_detail is None:
+            self._reset_session(table_id)
+            feed.phase = "idle"
+            feed.hand_id = None
+            feed.hand_kind = None
+            feed.hand_kind_raw = None
+            feed.declared.update(declared)
+            return {"snapshot": "applied", "hand": None,
+                    "descriptor": self._descriptor(table_id, feed)}
+        session = self._get_session(self._get_table(table_id))
+        session.restore_hand_state(**hand_detail["restore"])
+        feed.phase = "hand"
+        feed.hand_id = hand_detail["hand_id"]
+        kind, raw_unknown = _resolve_hand_kind(
+            hand.get("hand_kind"), feed.special_hands)
+        feed.hand_kind = kind
+        feed.hand_kind_raw = raw_unknown
+        if raw_unknown is not None:
+            feed.note("hand_kind_desconocido", {
+                "hand_id": feed.hand_id, "hand_kind_raw": raw_unknown,
+                "tratada_como": kind})
+        feed.boards = hand_detail["boards"]
+        feed.known_cards = hand_detail["known_cards"]
+        hero = heroes[0]
+        feed.hero_cards = list(feed.known_cards.get(hero, []))
+        feed.declared.update(declared)
+        return {"snapshot": "applied", "hand": feed.hand_id,
+                "street": hand_detail["restore"]["street_index"],
+                "descriptor": self._descriptor(table_id, feed)}
+
+    def _parse_snapshot_boards(self, hand: dict, num_boards: int,
+                                 street: str,
+                                 expected_board: int) -> list[list[str]]:
+        """Los boards COMPLETOS de la mano del snapshot (§12).
+
+        Forma canónica: ``boards`` — una lista por board, por
+        separado y en orden. En doble board también se acepta el
+        par ``board`` + ``board2``. En board sencillo, ``board``
+        (plano) sigue siendo la forma histórica y ``boards`` con
+        una sola lista equivale. Cada board debe llevar el nº de
+        cartas de la calle; un board plano en una mesa de doble
+        board es ambiguo y se rechaza.
+        """
+        raw_boards = hand.get("boards")
+        if raw_boards is not None:
+            if not isinstance(raw_boards, list) \
+                    or len(raw_boards) != num_boards:
+                raise FeedError(
+                    "SNAPSHOT_INVALIDO",
+                    f"«boards» de la mano debe traer {num_boards} "
+                    f"lista(s) (una por board); llegó {raw_boards!r}.")
+            boards = [self._parse_cards(b, context=f"board {j + 1} del snapshot")
+                      for j, b in enumerate(raw_boards)]
+        elif num_boards == 2:
+            if hand.get("board2") is None:
+                raise FeedError(
+                    "SNAPSHOT_INVALIDO",
+                    "La mano de doble board debe traer «boards» (una "
+                    "lista por board) o el par «board» + «board2»: un "
+                    "board plano solo no dice cuál es cuál.")
+            boards = [
+                self._parse_cards(hand.get("board") or [],
+                                  context="board 1 del snapshot"),
+                self._parse_cards(hand.get("board2") or [],
+                                  context="board 2 del snapshot"),
+            ]
+        else:
+            boards = [self._parse_cards(hand.get("board") or [],
+                                        context="board del snapshot")]
+        for j, b in enumerate(boards):
+            if len(b) != expected_board:
+                raise FeedError(
+                    "SNAPSHOT_INVALIDO",
+                    f"En {street} cada board lleva {expected_board} "
+                    f"cartas; el board {j + 1} del snapshot trae "
+                    f"{len(b)}.")
+        return boards
+
+    def _validate_snapshot_hand(self, table: dict, cast: dict, hand,
+                                hand_size: int, num_boards: int = 1) -> dict:
+        if not isinstance(hand, dict):
+            raise FeedError("SNAPSHOT_INVALIDO",
+                            "«hand» debe ser un objeto o null.")
+        hand_id = hand.get("hand_id")
+        if hand_id is None:
+            raise FeedError("SNAPSHOT_INVALIDO",
+                            "La mano del snapshot necesita «hand_id».")
+        button = hand.get("button")
+        if isinstance(button, bool) or not isinstance(button, int) \
+                or button not in cast:
+            raise FeedError("SNAPSHOT_INVALIDO",
+                            f"Botón inválido en el snapshot: {button!r}")
+        street = hand.get("street")
+        if street not in STREET_NAMES:
+            raise FeedError("SNAPSHOT_INVALIDO",
+                            f"Calle inválida en el snapshot: {street!r}")
+        street_index = STREET_NAMES.index(street)
+        expected_board = (0, 3, 4, 5)[street_index]
+        boards = self._parse_snapshot_boards(
+            hand, num_boards, street, expected_board)
+        board = boards[0]
+        known_cards: dict[int, list[str]] = {}
+        known_raw = hand.get("known_cards") or {}
+        if not isinstance(known_raw, dict):
+            raise FeedError("SNAPSHOT_INVALIDO",
+                            "«known_cards» debe ser {asiento: [cartas]}.")
+        for key, raw in known_raw.items():
+            try:
+                seat = int(key)
+            except (TypeError, ValueError):
+                raise FeedError("SNAPSHOT_INVALIDO",
+                                f"Asiento inválido en known_cards: {key!r}")
+            if seat not in cast:
+                raise FeedError("SNAPSHOT_INVALIDO",
+                                f"known_cards del asiento {seat}, que no "
+                                "está ocupado.")
+            cards = self._parse_cards(raw, context=f"cartas del asiento {seat}")
+            if len(cards) != hand_size:
+                raise FeedError(
+                    "NUMERO_CARTAS",
+                    f"Las cartas conocidas del asiento {seat} deben ser "
+                    f"{hand_size} en {table['variant']}; llegaron {len(cards)}.")
+            known_cards[seat] = cards
+        # Duplicadas sobre AMBOS boards completos + las manos
+        # conocidas (en mesa llena de doble board, 10 + manos).
+        groups = {f"board {j + 1}": b for j, b in enumerate(boards)}
+        for seat, cards in known_cards.items():
+            groups[f"asiento {seat}"] = cards
+        self._check_no_duplicates(groups)
+
+        seats_state_raw = hand.get("seats_state")
+        if not isinstance(seats_state_raw, list):
+            raise FeedError(
+                "SNAPSHOT_INVALIDO",
+                "La mano del snapshot necesita «seats_state»: el estado "
+                "de cada asiento ocupado (stack, street_bet, folded).")
+        seats_state: dict[int, dict] = {}
+        for entry in seats_state_raw:
+            if not isinstance(entry, dict):
+                raise FeedError("SNAPSHOT_INVALIDO",
+                                f"seats_state inválido: {entry!r}")
+            seat = entry.get("seat")
+            if isinstance(seat, bool) or not isinstance(seat, int) \
+                    or seat not in cast:
+                raise FeedError("SNAPSHOT_INVALIDO",
+                                f"seats_state de asiento no ocupado: {seat!r}")
+            row = {}
+            for field in ("stack", "street_bet"):
+                value = entry.get(field)
+                if not _es_numero(value) or float(value) < 0:
+                    raise FeedError(
+                        "SNAPSHOT_INVALIDO",
+                        f"«{field}» del asiento {seat} inválido: {value!r}")
+                row[field] = _money(value)
+            row["hand_bet"] = _money(entry.get("hand_bet", row["street_bet"]))
+            if not _es_numero(entry.get("hand_bet", row["hand_bet"])):
+                raise FeedError("SNAPSHOT_INVALIDO",
+                                f"«hand_bet» del asiento {seat} inválido.")
+            row["folded"] = bool(entry.get("folded", False))
+            seats_state[seat] = row
+        if set(seats_state) != set(cast):
+            raise FeedError(
+                "SNAPSHOT_INVALIDO",
+                "seats_state debe cubrir TODOS los asientos ocupados "
+                f"({sorted(cast)}); llegaron {sorted(seats_state)}.")
+        pot_carried = hand.get("pot_carried")
+        current_bet = hand.get("current_bet")
+        turn_seat = hand.get("turn_seat")
+        last_raise_size = hand.get("last_raise_size")
+        for label, value in (("pot_carried", pot_carried),
+                             ("current_bet", current_bet)):
+            if not _es_numero(value) or float(value) < 0:
+                raise FeedError("SNAPSHOT_INVALIDO",
+                                f"«{label}» de la mano inválido: {value!r}")
+        if turn_seat is not None and (
+                isinstance(turn_seat, bool) or not isinstance(turn_seat, int)
+                or turn_seat not in cast):
+            raise FeedError("SNAPSHOT_INVALIDO",
+                            f"turn_seat inválido: {turn_seat!r}")
+        if last_raise_size is not None and (
+                not _es_numero(last_raise_size) or float(last_raise_size) <= 0):
+            raise FeedError("SNAPSHOT_INVALIDO",
+                            f"last_raise_size inválido: {last_raise_size!r}")
+        hand_number = hand.get("hand_number", 1)
+        if isinstance(hand_number, bool) or not isinstance(hand_number, int) \
+                or hand_number < 1:
+            raise FeedError("SNAPSHOT_INVALIDO",
+                            f"hand_number inválido: {hand_number!r}")
+        restore = {
+            "hand_number": hand_number,
+            "button": button,
+            "street_index": street_index,
+            "pot_carried": _money(pot_carried),
+            "current_bet": _money(current_bet),
+            "last_raise_size": (
+                _money(last_raise_size) if last_raise_size is not None else None),
+            "turn_seat": turn_seat,
+            "seats_state": seats_state,
+            "boards": boards,
+        }
+        return {"hand_id": hand_id, "board": board, "boards": boards,
+                "known_cards": known_cards, "restore": restore}
+
+    def _reseat(self, table_id: int, cast: dict) -> None:
+        """Reconstruye el elenco de la mesa desde el snapshot, por las
+        vías del almacén de mesas que inyecta el servidor (la sesión
+        se resetea: cambió el elenco, como al sentar/levantar a
+        mano). El receptor nunca abre bases por su cuenta."""
+        if self._reseat_cb is None:
+            raise FeedError(
+                "SNAPSHOT_INVALIDO",
+                "El elenco del snapshot difiere del de la mesa y este "
+                "receptor no puede re-sentar mesas: sienta el elenco "
+                "en el programa o manda un snapshot con el mismo "
+                "elenco.")
+        self._reseat_cb(table_id, cast)
+        self._reset_session(table_id)
+
+    def _sync_stacks(self, table_id: int, table: dict, cast: dict) -> None:
+        """Elenco igual, stacks distintos: se ajusta lo registrado
+        por la vía que inyecta el servidor."""
+        current = {s["seat"]: s for s in table["seats"]}
+        changed = {s: cast[s]["stack"] for s in cast
+                   if _money(current[s]["stack_bb"]) != cast[s]["stack"]}
+        if not changed:
+            return
+        if self._set_stacks_cb is None:
+            raise FeedError(
+                "SNAPSHOT_INVALIDO",
+                "Los stacks del snapshot difieren de los de la mesa y "
+                "este receptor no puede ajustarlos.")
+        self._set_stacks_cb(table_id, changed)
+
+    # ------------------------------------------------------------------
+    # hand_start / hero_cards / board / action / hand_end
+    # ------------------------------------------------------------------
+    def _ev_hand_start(self, table_id: int, table: dict, feed: _TableFeed,
+                       event: dict) -> dict:
+        _variant, _hand_size, num_boards = self._table_variant(table)
+        self._hero_seat(table)
+        if feed.phase == "hand":
+            raise FeedError(
+                "MANO_ACTIVA",
+                "Ya hay una mano en curso: ciérrala con «hand_end» o "
+                "resincroniza con un «snapshot» antes de abrir otra.",
+                status=409)
+        hand_id = event.get("hand_id")
+        if hand_id is None:
+            raise FeedError("JSON_INVALIDO",
+                            "«hand_start» necesita «hand_id».")
+        button = event.get("button")
+        occupied = [s["seat"] for s in table["seats"] if s["kind"] != "empty"]
+        if isinstance(button, bool) or not isinstance(button, int) \
+                or button not in occupied:
+            raise FeedError(
+                "ASIENTO_INVALIDO",
+                f"Botón inválido: {button!r} (asientos ocupados: {occupied}).")
+        session = self._get_session(table)
+        # Mano sin cerrar = mano ACTIVA con bote o acciones dentro.
+        # Tras un hand_end correcto la mano queda inactiva (su
+        # registro histórico sobrevive hasta la mano siguiente y NO
+        # bloquea: begin_hand lo limpia al repartir).
+        if session.hand_active and (session.pot_total > 0 or session.action_log):
+            raise FeedError(
+                "MANO_ACTIVA",
+                "La sesión aún guarda una mano sin cerrar (bote o "
+                "acciones pendientes): resincroniza con un «snapshot».",
+                status=409)
+        # Blindaje del hand_start (v2.2; decisión expresa del
+        # usuario, 2026-11-05 — cierra el hallazgo de A-017): un
+        # asiento OCUPADO con el stack VIVO en 0 no puede actuar en
+        # absoluto — la sesión nunca le da el turno, su ciega jamás
+        # se postea y la «mano» sería una farsa sin bote (la mano
+        # fantasma). Se rechaza ANTES de abrir, con el estado
+        # intacto; la vía de recarga es el snapshot (que reinicia
+        # la sesión con los stacks registrados de la mesa) o
+        # levantar al quebrado en el programa. La puerta es sobre
+        # el 0 EXACTO: un stack corto pero mayor que 0 SÍ abre
+        # (puede postear parcial, all-in: caso legal).
+        sin_fichas = [
+            row["seat"] for row in session.snapshot()["seats"]
+            if row["kind"] != "empty" and _money(row["stack"]) == 0
+        ]
+        if sin_fichas:
+            raise FeedError(
+                "ASIENTO_SIN_FICHAS",
+                "No se puede abrir la mano: el/los asientos "
+                f"{', '.join(str(s) for s in sin_fichas)} están "
+                "ocupados pero sin fichas (stack vivo en 0) y un "
+                "asiento en 0 no puede actuar ni postear ciegas. "
+                "Recarga su stack antes de «hand_start» (un "
+                "«snapshot» reinicia la sesión con los stacks "
+                "registrados de la mesa) o levántalo de la mesa.",
+                status=409)
+        # La sesión abre con la lista de boards de la variante:
+        # una lista vacía por board, por separado (§12, punto 7).
+        empty_boards = [[] for _ in range(num_boards)]
+        try:
+            result = session.begin_hand(button=button, boards=empty_boards)
+        except TableSessionError as exc:
+            raise FeedError("MANO_ACTIVA", str(exc), status=409) from exc
+        feed.phase = "hand"
+        feed.hand_id = hand_id
+        feed.hero_cards = []
+        feed.reset_boards(num_boards)
+        feed.known_cards = {}
+        # Tipo de mano (v2.5): la etiqueta del hand_start manda;
+        # sin ella, la regla permanente declarada de la mesa.
+        kind, raw_unknown = _resolve_hand_kind(
+            event.get("hand_kind"), feed.special_hands)
+        feed.hand_kind = kind
+        feed.hand_kind_raw = raw_unknown
+        if raw_unknown is not None:
+            feed.note("hand_kind_desconocido", {
+                "hand_id": hand_id, "hand_kind_raw": raw_unknown,
+                "tratada_como": kind})
+        return {"hand_started": hand_id, "button": result["button"],
+                "boards": empty_boards, "hand_kind": kind}
+
+    def _ev_hero_cards(self, table_id: int, table: dict, feed: _TableFeed,
+                       event: dict) -> dict:
+        _variant, hand_size, _num_boards = self._table_variant(table)
+        hero = self._hero_seat(table)
+        self._require_hand(feed, event)
+        cards = self._parse_cards(event.get("cards"),
+                                  context="cartas del héroe")
+        if len(cards) != hand_size:
+            raise FeedError(
+                "NUMERO_CARTAS",
+                f"La mano del héroe en {table['variant']} lleva "
+                f"{hand_size} cartas; llegaron {len(cards)}.")
+        if feed.hero_cards:
+            if sorted(feed.hero_cards) == sorted(cards):
+                return {"hero_cards": "already_known"}
+            raise FeedError(
+                "CARTAS_YA_DECLARADAS",
+                "El héroe ya tenía cartas declaradas en esta mano y "
+                "las nuevas no coinciden: si la lectura era errónea, "
+                "resincroniza con un «snapshot».",
+                status=409)
+        # Duplicadas contra AMBOS boards + las demás manos conocidas.
+        groups = {"héroe": cards}
+        for j, b in enumerate(feed.boards):
+            groups[f"board {j + 1}"] = list(b)
+        for seat, known in feed.known_cards.items():
+            if seat != hero:
+                groups[f"asiento {seat}"] = known
+        self._check_no_duplicates(groups)
+        feed.hero_cards = cards
+        feed.known_cards[hero] = cards
+        return {"hero_cards": "registered", "seat": hero}
+
+    def _parse_board_event(self, event: dict, num_boards: int,
+                           street: str) -> list[list[str]]:
+        """Las cartas NUEVAS de la calle, una lista POR board (§12).
+
+        Board sencillo: la forma histórica — ``cards`` plano (o
+        ``boards`` con una lista). Doble board: ``boards`` con las
+        DOS listas por separado y en el mismo orden de la mesa
+        (también se acepta ``cards`` como lista de dos listas). Un
+        ``cards`` plano en doble board es ambiguo: no dice qué
+        cartas van a cada board → NUMERO_CARTAS.
+        """
+        expected = BOARD_NEW_CARDS[street]
+        raw_boards = event.get("boards")
+        raw_cards = event.get("cards")
+        if raw_boards is None and isinstance(raw_cards, list) \
+                and raw_cards and all(isinstance(c, list) for c in raw_cards):
+            raw_boards = raw_cards
+            raw_cards = None
+        if raw_boards is not None:
+            if not isinstance(raw_boards, list) \
+                    or len(raw_boards) != num_boards:
+                raise FeedError(
+                    "NUMERO_CARTAS",
+                    f"El evento «board» de esta mesa trae "
+                    f"{num_boards} lista(s) de cartas nuevas (una por "
+                    f"board); llegó {raw_boards!r}.")
+            new_boards = []
+            for j, raw in enumerate(raw_boards):
+                cards = self._parse_cards(
+                    raw, context=f"cartas nuevas del board {j + 1} "
+                                 f"({street})")
+                if len(cards) != expected:
+                    raise FeedError(
+                        "NUMERO_CARTAS",
+                        f"El {street} trae {expected} carta(s) NUEVAS "
+                        f"por board; el board {j + 1} trae {len(cards)}.")
+                new_boards.append(cards)
+            return new_boards
+        if num_boards == 2:
+            raise FeedError(
+                "NUMERO_CARTAS",
+                "En doble board el evento «board» debe traer las "
+                "cartas nuevas de AMBOS boards por separado: "
+                "«boards»: [[...], [...]] (una lista por board, en "
+                "el mismo orden); un «cards» plano no dice qué va "
+                "a cada board.")
+        cards = self._parse_cards(raw_cards,
+                                  context=f"cartas del {street}")
+        if len(cards) != expected:
+            raise FeedError(
+                "NUMERO_CARTAS",
+                f"El {street} trae {expected} carta(s) "
+                f"NUEVAS; llegaron {len(cards)}.")
+        return [cards]
+
+    def _ev_board(self, table_id: int, table: dict, feed: _TableFeed,
+                  event: dict) -> dict:
+        _variant, _hand_size, num_boards = self._table_variant(table)
+        self._require_hand(feed, event)
+        session = self._get_session(table)
+        street = event.get("street")
+        if street not in BOARD_NEW_CARDS:
+            raise FeedError(
+                "CALLE_INCORRECTA",
+                f"Calle de board inválida: {street!r} (flop/turn/river).",
+                status=409)
+        current = STREET_NAMES[session.street_index]
+        expected_next = {"preflop": "flop", "flop": "turn",
+                         "turn": "river"}.get(current)
+        if street != expected_next:
+            raise FeedError(
+                "CALLE_INCORRECTA",
+                f"La mesa está en {current} y el evento trae el "
+                f"{street}: el board avanza flop → turn → river, una "
+                "calle por evento.",
+                status=409)
+        new_boards = self._parse_board_event(event, num_boards, street)
+        # Duplicadas sobre las 10 cartas de AMBOS boards (acumulados
+        # + nuevos) + las manos conocidas. Las cartas conocidas YA
+        # incluyen las del héroe (hero_cards y el snapshot las
+        # guardan en known_cards por asiento).
+        groups: dict[str, list[str]] = {}
+        for j, b in enumerate(feed.boards):
+            groups[f"board {j + 1}"] = list(b)
+        for j, cards in enumerate(new_boards):
+            groups[f"board nuevo {j + 1}"] = cards
+        for seat, known in feed.known_cards.items():
+            groups[f"asiento {seat}"] = known
+        self._check_no_duplicates(groups)
+        try:
+            result = session.apply_board(new_boards)
+        except TableSessionError as exc:
+            raise FeedError("CALLE_INCORRECTA", str(exc), status=409) from exc
+        feed.boards = [list(b) for b in result["boards"]]
+        detail = {"board": result["street"], "cards": new_boards[0],
+                  "board_so_far": list(feed.board),
+                  "boards": [list(b) for b in feed.boards]}
+        if num_boards == 2:
+            detail["cards_boards"] = new_boards
+            detail["board2_so_far"] = list(feed.boards[1])
+        return detail
+
+    def _ev_action(self, table_id: int, table: dict, feed: _TableFeed,
+                   event: dict) -> dict:
+        self._require_hand(feed, event)
+        hero = self._hero_seat(table)
+        session = self._get_session(table)
+        if not session.hand_active:
+            raise FeedError(
+                "SIN_MANO",
+                "La mano de la sesión ya se cerró: manda «hand_end» o "
+                "resincroniza con un «snapshot».",
+                status=409)
+        seat = event.get("seat")
+        occupied = [s["seat"] for s in table["seats"] if s["kind"] != "empty"]
+        if isinstance(seat, bool) or not isinstance(seat, int) \
+                or seat not in occupied:
+            raise FeedError(
+                "ASIENTO_INVALIDO",
+                f"Asiento de la acción inválido: {seat!r} "
+                f"(ocupados: {occupied}).")
+        action = event.get("action")
+        if action not in ("fold", "check", "call", "bet", "raise", "post"):
+            raise FeedError(
+                "ACCION_DESCONOCIDA",
+                f"Acción desconocida: {action!r} (fold/check/call/"
+                "bet/raise/post).")
+        snap_seat = next(s for s in session.snapshot()["seats"]
+                         if s["seat"] == seat)
+        if snap_seat["folded"]:
+            raise FeedError(
+                "ASIENTO_FOLDEADO",
+                f"El asiento {seat} ya se retiró en esta mano.")
+        if session.turn_seat is not None and seat != session.turn_seat:
+            raise FeedError(
+                "FUERA_DE_TURNO",
+                f"Actúa el asiento {session.turn_seat} y el evento "
+                f"trae al {seat}: las acciones llegan en el orden de "
+                "la mesa, una por turno (las ciegas también, en su "
+                "turno de posteo).",
+                status=409)
+        if seat == hero and not feed.hero_cards:
+            raise FeedError(
+                "CARTAS_HEROE_AUSENTES",
+                "Es acción del héroe y el programa no conoce sus "
+                "cartas: manda «hero_cards» antes de su primera "
+                "acción (sin cartas no hay consejo posible).",
+                status=409)
+
+        amount = event.get("amount")
+        try:
+            if action == "fold":
+                result = session.fold(seat)
+            elif action == "post":
+                if not _es_numero(amount) or float(amount) <= 0:
+                    raise FeedError(
+                        "MONTO_INVALIDO",
+                        "«post» necesita «amount» positivo (las fichas "
+                        f"que pone el asiento); llegó {amount!r}.")
+                if _money(amount) > _money(snap_seat["stack"]):
+                    raise FeedError(
+                        "MONTO_EXCEDE_STACK",
+                        f"El asiento {seat} pone {float(amount):.2f} pero "
+                        f"su stack es {snap_seat['stack']:.2f}.")
+                result = session.post(seat, float(amount))
+            elif action == "check":
+                limits = session.legal_limits(seat)
+                if limits["to_call"] > 0:
+                    raise FeedError(
+                        "ACCION_NO_COINCIDE",
+                        f"El asiento {seat} enfrenta {limits['to_call']:.2f} "
+                        "por igualar: no puede pasar (check); la acción "
+                        "es call o fold.")
+                result = session.call(seat)
+            elif action == "call":
+                limits = session.legal_limits(seat)
+                if limits["to_call"] <= 0:
+                    raise FeedError(
+                        "ACCION_NO_COINCIDE",
+                        "No hay nada que igualar: la acción es check, "
+                        "no call.")
+                if amount is not None:
+                    if not _es_numero(amount):
+                        raise FeedError(
+                            "MONTO_INVALIDO",
+                            f"«amount» de call debe ser número; llegó {amount!r}.")
+                    if _money(amount) != _money(limits["call_amount"]):
+                        raise FeedError(
+                            "MONTO_NO_COINCIDE",
+                            "En «call», amount es lo que el asiento AÑADE "
+                            f"y debe ser exactamente {limits['call_amount']:.2f} "
+                            f"(lo que falta por igualar, o su resto si es "
+                            f"all-in); llegó {float(amount):.2f}.")
+                result = session.call(seat)
+            else:  # bet / raise: amount = TOTAL de la calle tras la acción
+                if not _es_numero(amount) or float(amount) <= 0:
+                    raise FeedError(
+                        "MONTO_INVALIDO",
+                        "«bet»/«raise» necesitan «amount»: el TOTAL de "
+                        "la aportación de la calle del asiento tras la "
+                        f"acción; llegó {amount!r}.")
+                total = _money(amount)
+                limits = session.legal_limits(seat)
+                stack_total = _money(snap_seat["street_bet"] + snap_seat["stack"])
+                if total > stack_total:
+                    raise FeedError(
+                        "MONTO_EXCEDE_STACK",
+                        f"Subir a {total:.2f} supera lo que el asiento "
+                        f"{seat} puede poner: lleva {snap_seat['street_bet']:.2f} "
+                        f"en la calle y su stack es {snap_seat['stack']:.2f} "
+                        f"(máximo posible {stack_total:.2f}).")
+                if limits["max_raise_to"] is not None \
+                        and total > _money(limits["max_raise_to"]):
+                    raise FeedError(
+                        "SUBIDA_ILEGAL",
+                        f"Subir a {total:.2f} supera el máximo pot-limit "
+                        f"del spot ({limits['max_raise_to']:.2f}): bote "
+                        f"{session.pot_total:.2f}, por igualar "
+                        f"{limits['to_call']:.2f}.")
+                if total <= _money(session.current_bet):
+                    raise FeedError(
+                        "SUBIDA_ILEGAL",
+                        f"Subir a {total:.2f} no supera la apuesta "
+                        f"vigente ({session.current_bet:.2f}): eso es "
+                        "igualar (call), no subir.")
+                result = session.raise_to(seat, total)
+        except TableSessionError as exc:
+            raise FeedError("SUBIDA_ILEGAL", str(exc)) from exc
+        return {"action": result["action"], "seat": seat,
+                "amount": result.get("amount")}
+
+    def _ev_hand_end(self, table_id: int, table: dict, feed: _TableFeed,
+                     event: dict) -> dict:
+        self._require_hand(feed, event)
+        session = self._get_session(table)
+        winners = event.get("winners")
+        if not isinstance(winners, list) or not winners \
+                or any(isinstance(w, bool) or not isinstance(w, int)
+                       for w in winners):
+            raise FeedError(
+                "GANADORES_INVALIDOS",
+                "«hand_end» necesita «winners»: lista de asientos "
+                "ganadores (uno o varios; el bote se reparte).")
+        occupied = [s["seat"] for s in table["seats"] if s["kind"] != "empty"]
+        for w in winners:
+            if w not in occupied:
+                raise FeedError(
+                    "GANADORES_INVALIDOS",
+                    f"El ganador {w} no está sentado en la mesa.")
+        snap = {s["seat"]: s for s in session.snapshot()["seats"]}
+        for w in winners:
+            if snap[w]["folded"]:
+                raise FeedError(
+                    "GANADORES_INVALIDOS",
+                    f"El asiento {w} está foldeado: no puede ganar el bote.")
+        if session.pot_total <= 0:
+            raise FeedError(
+                "GANADORES_INVALIDOS",
+                "No hay bote que otorgar (el bote es 0): revisa los "
+                "posteos de la mano o resincroniza con un snapshot.")
+        # Verificación por patrón (v2.5): la etiqueta contra el
+        # patrón observado de la mano que cierra — alarma
+        # visible en la foto y en la bitácora, nunca bloqueo.
+        alerts = _pattern_alerts(feed.hand_kind or "normal",
+                                 session.action_log)
+        feed.pattern_check = {
+            "hand_id": feed.hand_id,
+            "declared": feed.hand_kind or "normal",
+            "alerts": alerts,
+            "ok": not alerts,
+        }
+        if alerts:
+            feed.note("patron_sospechoso", {
+                "hand_id": feed.hand_id,
+                "declared": feed.hand_kind or "normal",
+                "alerts": alerts})
+        try:
+            result = session.award_pot(winners)
+        except TableSessionError as exc:
+            raise FeedError("GANADORES_INVALIDOS", str(exc)) from exc
+        _v, _hs, num_boards_end = self._table_variant(table)
+        feed.phase = "idle"
+        feed.hand_id = None
+        feed.hand_kind = None
+        feed.hand_kind_raw = None
+        feed.hero_cards = []
+        feed.reset_boards(num_boards_end)
+        feed.known_cards = {}
+        return {"hand_end": result["awards"], "total": result["total"]}
+
+    # ------------------------------------------------------------------
+    # consejo (cuando es turno del héroe)
+    # ------------------------------------------------------------------
+    def advice(self, table_id: int, *, sims=None, hero_seat=None) -> dict:
+        """Consejo del cerebro para el héroe si es SU turno ahora.
+
+        Devuelve siempre un dict: ``available`` dice si hay consejo y
+        ``note`` explica por qué no, cuando no lo hay. Nunca finge:
+        sin cartas del héroe o fuera de su turno, no hay consejo.
+
+        ``hero_seat`` (unión multialimentador): el asiento para el
+        que se pide el consejo cuando la mesa la alimentan varias
+        pantallas — cada pantalla recibe el consejo de SU héroe.
+        Sin ese parámetro, el consejo es el del «yo» de la mesa,
+        exactamente como siempre.
+        """
+        table = self._get_table(int(table_id))
+        if table is None:
+            return {"available": False, "note": "La mesa no existe."}
+        feed = self._feed(int(table_id))
+        try:
+            hero = self._hero_seat(table)
+        except FeedError as exc:
+            return {"available": False, "note": exc.message}
+        target = hero if hero_seat is None else int(hero_seat)
+        target_cards = list(feed.hero_cards) if target == hero \
+            else list(feed.known_cards.get(target, []))
+        session = self._get_session(table)
+        snap = session.snapshot()
+        if not snap["hand_active"]:
+            return {"available": False,
+                    "note": "No hay mano activa en la sesión."}
+        if snap["turn_seat"] != target:
+            return {"available": False,
+                    "note": f"Es el turno del asiento {snap['turn_seat']}, "
+                            "no el del héroe."}
+        if feed.phase != "hand" or not target_cards:
+            return {"available": False,
+                    "note": "El programa no conoce las cartas del héroe "
+                            "en esta mano (falta «hero_cards»)."}
+        from plo6_engine.brain import DecisionState, decide
+
+        hero_row = next(s for s in snap["seats"] if s["seat"] == target)
+        limits = hero_row["limits"] or session.legal_limits(target)
+        occupied = [s["seat"] for s in snap["seats"] if s["kind"] != "empty"]
+        num_opponents = sum(
+            1 for s in snap["seats"]
+            if s["kind"] != "empty" and s["seat"] != target and not s["folded"])
+        ctx = session.decision_context(target)
+        # Boards al cerebro (§12, punto 4): en doble board viajan
+        # AMBOS boards por separado — (board1, board2) — y el
+        # cerebro decide con double_board=True, exponiendo equity
+        # por board y scoop; en sencillo, la lista plana de siempre.
+        _variant, _hand_size, num_boards = self._table_variant(table)
+        if num_boards == 2:
+            boards_state = (
+                list(feed.boards[0]),
+                list(feed.boards[1]) if len(feed.boards) > 1 else [],
+            )
+        else:
+            boards_state = list(feed.board)
+        # Manos de los compañeros conocidos (si el snapshot las
+        # declaró): viajan en el estado (las leen la protección
+        # DB §10/§15, el techo y las puertas de equipo) Y entran
+        # como manos CONOCIDAS en la simulación de equity del
+        # consejo — la misma inyección de la mesa de banco
+        # (table.py, pareja) y del espectador: sus cartas quedan
+        # MUERTAS para las manos rivales y las completaciones de
+        # board, y cada compañero que sigue vivo descuenta un
+        # rival desconocido. Sin esta envoltura el consejo
+        # simulaba con las cartas del compañero vivas en el mazo
+        # (auditoría de equity en equipo 2026-11-09, anomalía
+        # A-048).
+        # Plomería D1 (2026-11-10, cierra A-049): se recogen
+        # TODOS los compañeros con cartas conocidas, en orden de
+        # asiento — antes el bucle se detenía en el primero y el
+        # segundo compañero quedaba VIVO en el mazo del consejo.
+        partner_hands_list: list[list] = []
+        partner_actives_list: list[bool] = []
+        for s in sorted(snap["seats"], key=lambda r: r["seat"]):
+            # Para el «yo» de siempre: los compañeros de siempre.
+            # Para otro asiento de la unión: TODOS los demás
+            # asientos del equipo con cartas conocidas (el «yo»
+            # incluido) son sus compañeros a efectos del consejo.
+            if target == hero:
+                is_partner = s["kind"] == "compañero"
+            else:
+                is_partner = s["kind"] in ("yo", "compañero") \
+                    and s["seat"] != target
+            if is_partner and s["seat"] in feed.known_cards:
+                partner_hands_list.append(
+                    list(feed.known_cards[s["seat"]])
+                )
+                partner_actives_list.append(not s["folded"])
+        partner_hand = partner_hands_list[0] if partner_hands_list else None
+        n_active_partners = sum(1 for a in partner_actives_list if a)
+        # Modo pozo o fold (v2.5): la mano etiquetada tiene UNA
+        # sola decisión — pagar el pozo o foldear en el flop — y
+        # el cerebro normal podría decir RAISE o CHECK, que esa
+        # mesa no permite. Va por su propio camino, con la
+        # cuenta del formato explicada en el propio consejo.
+        if feed.hand_kind == "pozo_fold":
+            return self._pozo_advice(
+                feed=feed, snap=snap, hero=target, hero_row=hero_row,
+                limits=limits, boards_state=boards_state,
+                num_boards=num_boards,
+                partner_hands_list=partner_hands_list,
+                partner_actives_list=partner_actives_list,
+                sims=sims,
+                hero_cards=(None if target == hero else target_cards))
+        state = DecisionState(
+            hand=list(target_cards),
+            boards=boards_state,
+            num_opponents=max(1, num_opponents),
+            pot=snap["pot_total"],
+            to_call=limits["to_call"],
+            hero_stack=hero_row["stack"],
+            hero_committed=hero_row["street_bet"],
+            last_raise_size=snap["last_raise_size"],
+            big_blind=snap["big_blind"],
+            position=position_name(occupied, snap["button"], target),
+            raises_faced_street=ctx["raises_faced_street"],
+            raises_faced_hand=ctx["raises_faced_hand"],
+            hero_last_action=ctx["hero_last_action"],
+            raises_since_hero_action=ctx["raises_since_hero_action"],
+            still_to_act=ctx["still_to_act"],
+            total_invested_pct=ctx["total_invested_pct"],
+            partner_hand=partner_hand,
+            partner_hands=tuple(
+                tuple(h) for h in partner_hands_list
+            ),
+            partner_actives=tuple(partner_actives_list),
+        )
+        n_sims = sims if sims else self._advice_sims
+        seed = snap["hand_number"] * 100000 + len(snap["action_log"])
+        # La MARCHA del asiento del héroe (selector por asiento,
+        # docs/selector_marchas.md): su foto manda en el consejo.
+        # Sin almacén, o con la marcha en Base (C1) — cuya policy
+        # resuelta es None — la llamada a decide es EXACTAMENTE la
+        # histórica (sin policy): identidad bit a bit.
+        gear_id = None
+        gear_policy = None
+        if self._gear_store is not None:
+            gear_id, gear_policy = self._gear_store.policy_for_seat(
+                int(table_id), target, table["seats"])
+        decide_kwargs = (
+            {"policy": gear_policy} if gear_policy is not None else {})
+        if partner_hands_list:
+            import threading
+
+            import plo6_engine.brain as brain_module
+
+            original = brain_module.simulate_equity
+            owner = threading.get_ident()
+
+            def _wrapped(hands, **kwargs):  # noqa: ANN001, ANN202
+                if threading.get_ident() != owner:
+                    return original(hands, **kwargs)
+                if n_active_partners:
+                    kwargs["unknown_opponents"] = max(
+                        0,
+                        kwargs.get("unknown_opponents", 0)
+                        - n_active_partners,
+                    )
+                if brain_module.get_profile(
+                    "EQUILIBRADO"
+                ).folded_partner_dead_only:
+                    # D3: el compañero foldeado está FUERA —
+                    # sus cartas solo son muertas del mazo del
+                    # consejo; contienden los que siguen vivos.
+                    live = [
+                        list(h)
+                        for h, a in zip(
+                            partner_hands_list, partner_actives_list
+                        )
+                        if a
+                    ]
+                    dead = tuple(
+                        c
+                        for h, a in zip(
+                            partner_hands_list, partner_actives_list
+                        )
+                        if not a
+                        for c in h
+                    )
+                    if dead:
+                        kwargs["dead_cards"] = dead
+                    return original([hands[0]] + live, **kwargs)
+                return original(
+                    [hands[0]]
+                    + [list(h) for h in partner_hands_list],
+                    **kwargs,
+                )
+
+            brain_module.simulate_equity = _wrapped
+            try:
+                decision = decide(state, num_simulations=n_sims, seed=seed,
+                                  **decide_kwargs)
+            finally:
+                brain_module.simulate_equity = original
+        else:
+            decision = decide(state, num_simulations=n_sims, seed=seed,
+                              **decide_kwargs)
+        ex = decision.explanation
+        result = {
+            "available": True,
+            "seat": target,
+            "street": ex["street"],
+            "variant": ex["variant"],
+            "equity": ex["equity"],
+            "equity_ci": ex["equity_ci"],
+            "adjusted_equity": ex["adjusted_equity"],
+            "num_simulations": ex["num_simulations"],
+            # Doble board (§12): equity POR BOARD y scoop arriba
+            # del todo — en doble board la combinada sola engaña.
+            "double_board": num_boards == 2,
+            "boards": [list(b) for b in feed.boards],
+            "equity_board1": ex.get("equity_board1"),
+            "equity_board2": ex.get("equity_board2"),
+            "scoop_rate": ex.get("scoop_rate"),
+            "decision": {
+                "action": decision.action.value,
+                "amount": decision.amount,
+                "explanation": ex,
+            },
+        }
+        if self._gear_store is not None:
+            from gear_core import gear_label
+            result["gear"] = gear_id
+            result["gear_label"] = gear_label(gear_id)
+        return result
+
+    def _pozo_advice(self, *, feed, snap, hero, hero_row, limits,
+                     boards_state, num_boards, partner_hands_list,
+                     partner_actives_list, sims, hero_cards=None) -> dict:
+        """Consejo del modo pozo o fold (v2.5).
+
+        La mano tiene UNA decisión: en el flop, pagar el pozo o
+        foldear. La cuenta: pagar P con k pagadores en total
+        deja el bote final en (k+1)·P — el equilibrio es equity
+        ≥ 1/(k+1). Los que ya pagaron cuentan seguros; de los
+        que faltan por decidir se supone que paga la mitad (v1,
+        a medir). La equity se simula contra TODOS los rivales
+        vivos: quien foldee detrás no contienden, así que la
+        lectura es conservadora. Fuera del flop no hay
+        decisión: el preflop es posteo forzado y el turn y el
+        river se abren solos.
+        """
+        street = snap["street"]
+        base = {"hand_kind": "pozo_fold", "street": street,
+                "double_board": num_boards == 2,
+                "boards": [list(b) for b in feed.boards]}
+        if street != "flop":
+            note = (
+                "Mano pozo o fold: el preflop es posteo forzado, "
+                "sin decisión; la única decisión de la mano es "
+                "en el flop."
+                if street == "preflop" else
+                "Mano pozo o fold: pagado el flop, el turn y el "
+                "river se abren solos; no hay decisión en esta "
+                "calle.")
+            return {"available": False, "note": note, **base}
+        from plo6_engine.simulator import simulate_equity
+
+        to_call = float(limits["to_call"])
+        pot_now = float(snap["pot_total"])
+        bet_level = float(snap["current_bet"])
+        price = to_call if to_call > 0 else pot_now
+        if price <= 0:
+            return {"available": False,
+                    "note": "Mano pozo o fold: no hay bote que "
+                            "pagar en el flop (el bote está en 0).",
+                    **base}
+        hero_stack = float(hero_row["stack"])
+        pay_amount = min(price, hero_stack)
+        live_rivals = [
+            s for s in snap["seats"]
+            if s["kind"] != "empty" and s["seat"] != hero
+            and not s["folded"]
+        ]
+        paid_before = sum(
+            1 for s in live_rivals
+            if bet_level > 0 and float(s["street_bet"]) >= bet_level)
+        if bet_level > 0:
+            behind = sum(1 for s in live_rivals
+                         if float(s["street_bet"]) < bet_level)
+        else:
+            behind = len(live_rivals)
+        k_eff = paid_before + 1 + behind // 2
+        threshold = 1.0 / (k_eff + 1)
+        # Equity: el héroe y los socios vivos conocidos entran
+        # como manos conocidas; los socios foldeados son cartas
+        # muertas; el resto de rivales vivos, desconocidos.
+        # «hero_cards» solo lo pasa la unión, cuando el consejo es
+        # para un héroe que no es el «yo» de la mesa; sin él, la
+        # mano es la del héroe de siempre (feed.hero_cards).
+        hero_hand = list(hero_cards) if hero_cards is not None \
+            else list(feed.hero_cards)
+        hands = [hero_hand]
+        dead: list = []
+        n_active_partners = 0
+        for hand, active in zip(partner_hands_list,
+                                partner_actives_list):
+            if active:
+                hands.append(list(hand))
+                n_active_partners += 1
+            else:
+                dead.extend(hand)
+        unknown = max(0, len(live_rivals) - n_active_partners)
+        n_sims = sims if sims else self._advice_sims
+        seed = snap["hand_number"] * 100000 + len(snap["action_log"])
+        sim_kwargs = dict(
+            num_simulations=n_sims, seed=seed,
+            unknown_opponents=unknown,
+            unknown_hand_size=len(hero_hand),
+            dead_cards=tuple(dead))
+        if num_boards == 2:
+            res = simulate_equity(
+                hands,
+                boards=(list(boards_state[0]), list(boards_state[1])),
+                **sim_kwargs)
+        else:
+            res = simulate_equity(hands, board=list(boards_state),
+                                  **sim_kwargs)
+        me = res.players[0]
+        equity = float(me.equity)
+        margin = POZO_SAFETY_MARGIN
+        pays = equity >= threshold + margin
+        if pays:
+            action = "CALL" if to_call > 0 else "BET"
+            amount = pay_amount
+        else:
+            action = "FOLD"
+            amount = 0.0
+        explanation = {
+            "modo": "pozo_fold",
+            "regla": "Pagar el pozo o foldear: la única "
+                     "decisión de la mano es esta, en el flop.",
+            "precio": price,
+            "pagas": pay_amount,
+            "todo_in": pay_amount < price,
+            "ya_pagaron": paid_before,
+            "por_decidir": behind,
+            "pagadores_supuestos": k_eff,
+            "supuesto": "De los que faltan por decidir se "
+                        "supone que paga la mitad (v1, a "
+                        "medir); la equity se simula contra "
+                        "todos los rivales vivos.",
+            "umbral_equilibrio": threshold,
+            "margen_seguridad": margin,
+            "umbral_con_margen": threshold + margin,
+            "equity": equity,
+            "cuenta": (
+                f"Pagar {pay_amount:g} con {k_eff} pagador(es) "
+                f"en total deja el bote en "
+                f"{(k_eff + 1) * price:g}; el equilibrio es "
+                f"equity ≥ {threshold:.3f} y la tuya es "
+                f"{equity:.3f}."),
+        }
+        return {
+            "available": True,
+            "seat": hero,
+            "street": "flop",
+            "variant": snap["variant"],
+            "equity": equity,
+            "equity_ci": [float(me.equity_ci_low),
+                          float(me.equity_ci_high)],
+            "num_simulations": res.simulations,
+            "equity_board1": (float(me.equity_board1)
+                              if num_boards == 2 else None),
+            "equity_board2": (float(me.equity_board2)
+                              if num_boards == 2 else None),
+            "scoop_rate": (float(me.scoop_rate)
+                           if num_boards == 2 else None),
+            "decision": {
+                "action": action,
+                "amount": amount,
+                "explanation": explanation,
+            },
+            **base,
+        }
+
+    def _advice_if_hero_turn(self, table_id: int):
+        try:
+            result = self.advice(table_id)
+        except Exception:
+            return None
+        return result if result.get("available") else None
