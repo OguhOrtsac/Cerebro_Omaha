@@ -387,7 +387,7 @@ está en `docs/guia_red_privada.md`.
   contra el programa completo: la misma corriente de
   eventos produce en los dos el mismo consejo (acción,
   monto y equity) y la misma foto final de la mano.
-- Suite completa del proyecto: 1308 pruebas, 1 saltada —
+- Suite completa del proyecto: 1310 pruebas, 1 saltada —
   incluye las del receptor, la unión, el enlace y este
   servidor.
 - Auditorías HTTP reales contra el servidor: 9/9 en el
