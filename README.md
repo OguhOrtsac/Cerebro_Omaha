@@ -672,6 +672,7 @@ llaves) nacen en la caja al instalar, no en el repo.
 | `guia_red_privada.md` | El plan B: la red privada si el proveedor falla. |
 | `auditoria_conexion_2026-11-30.md` | El acta de la auditoría de la conexión. |
 | `panel_administrador.md` | La especificación del Super Panel: cómo funciona. |
+| `puente_cc.md` | El puente CC: del consejo del cerebro a la mesa como SCAction. |
 | `panel_super_reporte.md` | El reporte de construcción del Super Panel v1: activación, flujo en dos direcciones, pruebas con números y límites declarados. |
 
 ---
