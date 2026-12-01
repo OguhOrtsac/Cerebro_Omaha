@@ -26,7 +26,7 @@ antes de subirlas a este cerebro real.
 
 Si acabas de abrir este repositorio — persona o
 inteligencia artificial — esto es el proyecto entero en
-ocho hechos:
+nueve hechos:
 
 1. **Hay dos casas.** El programa local completo (con
    interfaz, simulador y mesas de práctica) vive en el
@@ -62,12 +62,24 @@ ocho hechos:
    por pantalla, amarrada a su pantalla; sin ella no entra
    ni un evento. El archivo de llaves se genera dentro de
    la caja y NUNCA está en este repositorio.
-8. **Estado al 2026-11-30**: contrato del enchufe v2.10
-   (Hold'em integrado desde v2.9 y, desde v2.10, la capa
-   de estrategia de torneo — ICM y burbuja — en el
-   consejo, §3.8),
+8. **El Super Panel vive aquí mismo** (desde v2.11):
+   la web app del superadministrador servida por este
+   mismo servidor en `/panel` — usuarios y contraseñas
+   (solo hash), login de jugador que el cerebro recibe y
+   el panel ve al momento, letra A/B/C automática por
+   orden de conexión (el admin puede cambiarla y lo
+   manual manda), modelo por pantalla filtrado por
+   juego, y estadísticas por jugador con ciegas por
+   cada 100 manos. Lo que el panel asigna, el cerebro
+   lo aplica al aconsejar. El panel no existe hasta
+   sembrar la cuenta del admin al instalar
+   (`--panel-crear-admin`); sin esa siembra, `/panel`
+   es 404. Detalle: `docs/panel_super_reporte.md`.
+9. **Estado al 2026-12-01**: contrato del enchufe
+   v2.11 (Hold'em desde v2.9, capa de torneo ICM y
+   burbuja desde v2.10, Super Panel desde v2.11),
    corte del servidor verificado por equivalencia contra
-   el programa completo, suite de 1329 pruebas (1
+   el programa completo, suite de 1349 pruebas (1
    saltada). Lo que falta está declarado en §9, no
    escondido.
 
@@ -589,6 +601,7 @@ está en `docs/guia_red_privada.md`.
 | Archivo | Qué es |
 |---|---|
 | `feed_server.py` | LA ENTRADA: el servidor HTTP que solo sirve el enchufe. Aquí se arranca todo. |
+| `panel.html` | La página del Super Panel (una sola, vanilla): login del admin, conectados, usuarios, mesa, estadísticas y Mi perfil, con barra inferior siempre visible. |
 | `README.md` | Este informe. |
 | `LEEME-SERVIDOR.md` | Instalación y arranque en la caja, paso a paso. |
 | `iniciar-servidor.sh` | Arranque a mano. |
@@ -602,6 +615,7 @@ está en `docs/guia_red_privada.md`.
 | `feed_union.py` | La unión de varias pantallas sobre la misma mesa. |
 | `feed_keys.py` | La llave por pantalla y sus rechazos. |
 | `feed_icm.py` | La plomería de la capa ICM/burbuja en el enchufe (§3.8). |
+| `panel_core.py` | El Super Panel sin HTTP: usuarios con hash, sesiones de jugador, presencia, asignaciones (automática por conexión y manual del admin), atribución de manos y estadísticas bb/100. Su base (`panel.sqlite`) y su configuración nacen en la caja, nunca en el repo. |
 | `link_config.py` | El archivito de enlace de cada máquina (rol, dirección, pantalla, llave). |
 | `gear_core.py` | Las marchas por asiento. |
 | `hand_recorder.py` | El grabador de manos reales. |
@@ -635,6 +649,8 @@ llaves) nacen en la caja al instalar, no en el repo.
 | `guia_servidor_rentado.md` | La guía de contratación e instalación del servidor. |
 | `guia_red_privada.md` | El plan B: la red privada si el proveedor falla. |
 | `auditoria_conexion_2026-11-30.md` | El acta de la auditoría de la conexión. |
+| `panel_administrador.md` | La especificación del Super Panel: cómo funciona. |
+| `panel_super_reporte.md` | El reporte de construcción del Super Panel v1: activación, flujo en dos direcciones, pruebas con números y límites declarados. |
 
 ---
 

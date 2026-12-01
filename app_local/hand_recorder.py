@@ -247,6 +247,25 @@ class HandRecorder:
     # ------------------------------------------------------------------
     # entrada del hub (NUNCA lanza)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _unwrap_union_detail(payload: dict) -> dict:
+        """Desenvuelve el detalle de la UNIÓN: cuando varias
+        pantallas alimentan la mesa, el ack trae el detalle
+        verdadero dentro de ``detail.canonical_detail`` (el
+        de fuera solo dice «union: applied»). Sin desenvolver,
+        los premios del hand_end y los montos de las acciones
+        se leían como vacíos y la mano quedaba grabada con
+        premio 0 para todos (neto = −aportado)."""
+        detail = payload.get("detail")
+        if isinstance(detail, dict):
+            canonical = detail.get("canonical_detail")
+            if isinstance(canonical, dict):
+                merged = dict(detail)
+                merged.update(canonical)
+                payload = dict(payload)
+                payload["detail"] = merged
+        return payload
+
     def observe(self, table_id: int, event: dict, payload: dict) -> None:
         try:
             if self.broken or self._conn is None:
@@ -255,6 +274,7 @@ class HandRecorder:
             if not isinstance(payload, dict) or not payload.get("ok") \
                     or not payload.get("applied"):
                 return  # rechazado o duplicado: no ocurrió (otra vez)
+            payload = self._unwrap_union_detail(payload)
             etype = event.get("type")
             handler = {
                 "snapshot": self._on_snapshot,

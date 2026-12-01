@@ -19,6 +19,17 @@ Rutas (las únicas que existen en esta caja):
     GET  /api/feed/source   el interruptor (con llave)
     GET  /salud             «estoy vivo» (sin llave, no dice nada más)
 
+Y SOLO si el Super Panel está configurado (cuenta del
+superadministrador creada con ``--panel-crear-admin`` o la
+variable ``PLO6_PANEL_ADMIN_PASSWORD_HASH``):
+
+    GET  /panel             la página del Super Panel
+    *    /panel/api/*       su API (admin con su contraseña y
+                            cookie; jugadores con su token)
+
+Sin esa configuración, ``/panel`` es 404 como todo lo demás:
+en esta caja solo vive lo que se enciende a propósito.
+
 La llave: una por pantalla, en ``feed_keys.json`` junto a
 los datos (ver ``feed_keys.py``). Sin ese archivo no hay
 candado, igual que en el programa local — pero en el
@@ -34,7 +45,16 @@ Uso en la caja:
 
     python feed_server.py --crear-mesa "Mesa del equipo"
     python feed_server.py --generar-llaves A B C
+    PLO6_PANEL_ADMIN_PASSWORD=... python feed_server.py \
+        --panel-crear-admin <usuario-del-admin>
     python feed_server.py            # a escuchar
+
+La cuenta del superadministrador se crea SOLO en la caja:
+la contraseña llega por el entorno o por la consola, se
+guarda como hash en los datos locales del servidor
+(``panel_config.json`` + ``panel.sqlite``, que no se
+versionan) y NUNCA viaja en el código ni en el repositorio.
+Después, el admin la cambia desde «Mi Perfil» en el panel.
 """
 
 from __future__ import annotations
@@ -80,6 +100,18 @@ from feed_keys import (  # noqa: E402
 from gear_core import GearStore  # noqa: E402
 from hand_recorder import HandRecorder  # noqa: E402
 from link_config import detect_center_ip, load_link_config  # noqa: E402
+from panel_core import (  # noqa: E402
+    PanelError,
+    PanelStore,
+    default_panel_config_path,
+    default_panel_db_path,
+    gear_for_model,
+    hash_password,
+    load_panel_config,
+    model_for_gear,
+    models_for_variant,
+    write_panel_config,
+)
 from plo6_engine.table_session import TableSession  # noqa: E402
 from plo6_engine.tables import (  # noqa: E402
     TableNotFoundError,
@@ -233,14 +265,220 @@ def _photo(table_id):
 
 
 # ---------------------------------------------------------------------
+# El Super Panel (SOLO si está configurado; si no, no existe)
+# ---------------------------------------------------------------------
+
+_PANEL_CFG, _PANEL_ERROR = load_panel_config()
+
+
+def _hands_db_path():
+    raw = os.environ.get("PLO6_HANDS_DB")
+    if raw is not None and raw.strip().lower() in ("", "off", "none"):
+        return None
+    return raw or (DATA_DIR / "manos_reales.sqlite")
+
+
+def _build_panel():
+    if _PANEL_CFG is None:
+        return None
+    try:
+        store = PanelStore(default_panel_db_path(),
+                           hands_db_path=_hands_db_path())
+    except Exception:
+        return None
+    # La cuenta inicial del superadministrador (creada al
+    # instalar con --panel-crear-admin, con la contraseña
+    # leída del entorno/consola de la caja, NUNCA del repo)
+    # se siembra en la base local del panel: desde ahí la
+    # base manda y «Mi Perfil» la puede cambiar.
+    try:
+        store.seed_admin_account(_PANEL_CFG["admin_usuario"],
+                                 _PANEL_CFG["admin_password_hash"])
+    except Exception:
+        pass
+    return store
+
+
+_PANEL = _build_panel()
+
+
+def _admin_usuario():
+    """El usuario vigente del superadministrador: el de la
+    base del panel si ya se sembró/cambió; si no, el de la
+    configuración."""
+    if _PANEL is not None:
+        cuenta = _PANEL.admin_account()
+        if cuenta:
+            return cuenta["admin_usuario"]
+    return _PANEL_CFG["admin_usuario"] if _PANEL_CFG else None
+
+_PANEL_PAGE = Path(__file__).resolve().parent / "panel.html"
+
+
+def _screen_seats(table_id):
+    """{pantalla: asiento} según la unión: lo que cada pantalla
+    declaró como SU héroe en su propio snapshot. Sin unión
+    activa, {} (la mesa de una sola pantalla se resuelve en
+    ``_panel_sync_gears`` con el asiento «yo» de la mesa)."""
+    try:
+        status = _FEED.status(table_id)
+    except Exception:
+        return {}
+    out = {}
+    for stream in (status.get("union") or {}).get("streams") or []:
+        screen = stream.get("source_screen")
+        seat = stream.get("hero_seat")
+        if screen and seat is not None:
+            out[str(screen)] = int(seat)
+    return out
+
+
+def _panel_sync_gears(table_id):
+    """Escribe las asignaciones del panel donde el enchufe ya
+    las respeta: la selección de marcha POR ASIENTO del
+    GearStore (la misma que el consejo de Omaha y el de
+    Hold'em consultan vía ``policy_for_seat``).
+
+    El puente es pantalla → asiento: la unión sabe qué
+    asiento declaró cada pantalla como suyo. Sin unión (una
+    sola pantalla) y con UNA sola asignación en la mesa, la
+    asignación cae en el asiento «yo». Devuelve
+    {letra: asiento} con lo efectivamente aplicado.
+    """
+    applied = {}
+    if _PANEL is None:
+        return applied
+    table = _get_table(table_id)
+    if table is None:
+        return applied
+    assignments = _PANEL.assignments(table_id)
+    if not assignments:
+        return applied
+    screen_seat = _screen_seats(table_id)
+    if not screen_seat and len(assignments) == 1:
+        for row in table["seats"]:
+            if row.get("kind") == "yo":
+                screen_seat[assignments[0]["letra"]] = int(
+                    row["seat"])
+                break
+    for a in assignments:
+        if not a["modelo"]:
+            continue
+        gear = gear_for_model(table["variant"], a["modelo"])
+        seat = screen_seat.get(a["letra"])
+        if gear is None or seat is None:
+            continue
+        try:
+            _GEARS.set_selection(int(table_id), seat, gear)
+            applied[a["letra"]] = seat
+        except Exception:
+            pass
+    return applied
+
+
+def _panel_try_auto_assign(user, table_id):
+    """La asignación AUTOMÁTICA por orden de conexión: si el
+    usuario del token aún no tiene letra en esta mesa, recibe
+    la primera libre (con el modelo por defecto de la
+    variante) y la marcha se aplica al momento. Devuelve su
+    asignación vigente en la mesa, o None (las tres letras
+    ocupadas: queda conectado, en espera)."""
+    if _PANEL is None or user is None or table_id is None:
+        return None
+    try:
+        asign = _PANEL.assignment_for_user_on(user["id"],
+                                              int(table_id))
+        if asign is None:
+            table = _get_table(int(table_id))
+            if table is None:
+                return None
+            asign = _PANEL.auto_assign(user["id"], int(table_id),
+                                       variant=table["variant"])
+        if asign is not None:
+            _panel_sync_gears(int(table_id))
+        return asign
+    except Exception:
+        return None
+
+
+def _panel_assignment_view(table, assignment):
+    """La asignación con su estado de aplicación: a qué
+    asiento cayó (si la pantalla ya declaró el suyo) y qué
+    marcha quedó puesta en el selector."""
+    variant = table["variant"]
+    screen_seat = _screen_seats(table["id"])
+    seat = screen_seat.get(assignment["letra"])
+    if seat is None and len(_PANEL.assignments(table["id"])) == 1:
+        for row in table["seats"]:
+            if row.get("kind") == "yo":
+                seat = int(row["seat"])
+                break
+    gear = gear_for_model(variant, assignment["modelo"]) \
+        if assignment["modelo"] else None
+    aplicada = False
+    if seat is not None and gear is not None:
+        aplicada = _GEARS.selection(
+            table["id"], seat, table["seats"]) == gear
+    view = dict(assignment)
+    view.update({
+        "seat": seat,
+        "gear": gear,
+        "modelo_desde_marcha": model_for_gear(
+            variant, _GEARS.selection(table["id"], seat,
+                                      table["seats"]))
+        if seat is not None else None,
+        "aplicada": aplicada,
+    })
+    return view
+
+
+# ---------------------------------------------------------------------
 # El candado (las mismas reglas que en el programa local)
 # ---------------------------------------------------------------------
 
 _KEYS, _KEYS_ERROR = load_feed_keys()
 
 
+def _screen_of_key(headers, body=None):
+    """La pantalla de la llave presentada (si es una llave
+    válida del archivo), o None."""
+    provided = headers.get("X-Feed-Key") if headers is not None \
+        else None
+    if not provided and isinstance(body, dict):
+        provided = body.get("feed_key")
+    if not provided:
+        return None
+    return _KEYS.get(str(provided))
+
+
+def _panel_token_user(headers, body=None):
+    """El usuario del panel dueño del token presentado
+    (``X-Panel-Token`` o el campo ``panel_token``), o None.
+    El token es el de la sesión del login del jugador: la
+    credencial con la que SU pantalla habla con el cerebro
+    cuando el panel está activo."""
+    if _PANEL is None:
+        return None
+    token = headers.get("X-Panel-Token") if headers is not None \
+        else None
+    if not token and isinstance(body, dict):
+        token = body.get("panel_token")
+    if not token:
+        return None
+    try:
+        return _PANEL.user_for_token(str(token))
+    except Exception:
+        return None
+
+
 def _guard(headers, body=None, is_event=False):
-    """(status, payload) si el candado rechaza; None si pasa."""
+    """(status, payload) si el candado rechaza; None si pasa.
+
+    Pasan: la llave de la pantalla (el candado de siempre,
+    intacto) o — con el panel activo — el token de sesión
+    del login del jugador, SOLO si ese usuario tiene letra
+    asignada en la mesa del evento y firma como su pantalla.
+    """
     if _KEYS_ERROR:
         return 503, {
             "ok": False, "code": "LLAVES_ROTAS",
@@ -258,7 +496,106 @@ def _guard(headers, body=None, is_event=False):
                           require_screen=is_event)
     if code is None:
         return None
+    user = _panel_token_user(headers, body)
+    if user is not None:
+        if not is_event:
+            return None
+        table_raw = body.get("table") or body.get("table_id") \
+            if isinstance(body, dict) else None
+        try:
+            table_id = int(table_raw) if table_raw else None
+        except (TypeError, ValueError):
+            table_id = None
+        asign = _PANEL.assignment_for_user_on(
+            user["id"], table_id) if table_id else None
+        if asign is None and table_id is not None:
+            # Entró con su login y aún no tiene letra: la
+            # automática por orden de conexión se la da aquí
+            # mismo, sin esperar al administrador.
+            asign = _panel_try_auto_assign(user, table_id)
+        if asign is not None and screen is not None \
+                and asign["letra"] == screen:
+            return None
     return rejection_payload(code)
+
+
+#: El consejo cuando la pantalla no tiene letra en el panel:
+#: conectada sí, en la mesa del equipo no. Con la asignación
+#: automática eso solo pasa si las tres letras están ocupadas
+#: o si el administrador dejó a ese jugador sin letra.
+_SIN_LETRA_ADVICE = {
+    "available": False,
+    "blocked": "sin_letra",
+    "note": "Esta pantalla no tiene letra en esta mesa: las "
+            "tres letras (A, B, C) están ocupadas o el "
+            "administrador la dejó sin letra. En cuanto una "
+            "letra quede libre, la asignación automática se "
+            "la da al entrar.",
+}
+
+
+def _panel_screen_of(headers, body, table_id):
+    """La pantalla que firma esta petición: la declarada en
+    el evento, la de su llave, o la letra del usuario de su
+    token en esta mesa."""
+    if isinstance(body, dict) and body.get("source_screen"):
+        return str(body["source_screen"])
+    screen = _screen_of_key(headers, body)
+    if screen:
+        return screen
+    user = _panel_token_user(headers, body)
+    if user is not None and table_id is not None:
+        asign = _PANEL.assignment_for_user_on(user["id"], table_id)
+        if asign is not None:
+            return asign["letra"]
+    return None
+
+
+def _panel_block_advice(payload, table_id, screen):
+    """Sin letra asignada en el panel no hay consejo en la
+    mesa del equipo: se sustituye el consejo del payload."""
+    if _PANEL is None or not screen:
+        return payload
+    try:
+        if _PANEL.assignment_for_letter(
+                int(table_id), str(screen)) is None:
+            if payload.get("advice") is not None:
+                payload = dict(payload)
+                payload["advice"] = dict(_SIN_LETRA_ADVICE)
+    except Exception:
+        pass
+    return payload
+
+
+def _panel_attribute(table_id):
+    """Apunta las manos cerradas de la mesa al usuario de
+    cada pantalla (la atribución de las estadísticas)."""
+    if _PANEL is None:
+        return
+    try:
+        assignments = _PANEL.assignments(table_id)
+        if not assignments:
+            return
+        screen_seat = _screen_seats(table_id)
+        if not screen_seat and len(assignments) == 1:
+            table = _get_table(table_id)
+            if table is not None:
+                for row in table["seats"]:
+                    if row.get("kind") == "yo":
+                        screen_seat[assignments[0]["letra"]] = int(
+                            row["seat"])
+                        break
+        seat_to_user = {}
+        for a in assignments:
+            seat = screen_seat.get(a["letra"])
+            if seat is not None:
+                seat_to_user[seat] = (a["user_id"], a["letra"],
+                                      a["modelo"])
+        if seat_to_user:
+            _PANEL.attribute_pending_hands(int(table_id),
+                                           seat_to_user)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------------
@@ -280,10 +617,318 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    # ------------------------------------------------------------------
+    # El Super Panel (solo existe si está configurado)
+    # ------------------------------------------------------------------
+    def _send_html(self, status, text):
+        raw = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type",
+                         "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_body(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length) or b"{}")
+            if not isinstance(body, dict):
+                raise ValueError("El cuerpo debe ser un objeto JSON.")
+            return body
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise PanelError("JSON_INVALIDO",
+                             f"JSON inválido: {exc}")
+
+    def _admin_token(self):
+        from http.cookies import SimpleCookie
+        try:
+            cookie = SimpleCookie(self.headers.get("Cookie") or "")
+        except Exception:
+            return None
+        morsel = cookie.get("panel_admin")
+        return morsel.value if morsel is not None else None
+
+    def _require_admin(self):
+        if _PANEL is None or not _PANEL.admin_session_valid(
+                self._admin_token()):
+            raise PanelError(
+                "ADMIN_SESION",
+                "Sesión de administrador inválida o expirada.",
+                401)
+
+    def _panel_404(self):
+        self._send_json(404, {"error": "Servidor del equipo: "
+                                       "aquí solo vive el enchufe."})
+
+    def _panel_get(self, path):
+        if _PANEL is None:
+            self._panel_404()
+            return
+        try:
+            if path == "/panel":
+                try:
+                    self._send_html(
+                        200, _PANEL_PAGE.read_text(encoding="utf-8"))
+                except OSError:
+                    self._send_json(
+                        500, {"error": "Falta panel.html junto al "
+                                       "servidor."})
+                return
+            if path == "/panel/manifest.webmanifest":
+                self._send_json(200, {
+                    "name": "Super Panel — Cerebro del equipo",
+                    "short_name": "Super Panel",
+                    "start_url": "/panel",
+                    "display": "standalone",
+                    "background_color": "#07231a",
+                    "theme_color": "#0b3d2e",
+                    "icons": [],
+                })
+                return
+            query = urllib.parse.parse_qs(self.path.partition("?")[2])
+            if path == "/panel/api/admin/yo":
+                self._require_admin()
+                self._send_json(200, {"usuario": _admin_usuario()})
+                return
+            if path == "/panel/api/admin/perfil":
+                self._require_admin()
+                self._send_json(200, {"usuario": _admin_usuario()})
+                return
+            if path == "/panel/api/admin/usuarios":
+                self._require_admin()
+                self._send_json(
+                    200, {"usuarios": _PANEL.list_users()})
+                return
+            if path == "/panel/api/admin/conectados":
+                self._require_admin()
+                mesas = []
+                store = _open_store()
+                try:
+                    tables = store.list_tables()
+                finally:
+                    store.close()
+                for table in tables:
+                    asign = [_panel_assignment_view(table, a)
+                             for a in _PANEL.assignments(table["id"])]
+                    if asign:
+                        mesas.append({
+                            "table_id": table["id"],
+                            "variant": table["variant"],
+                            "asignaciones": asign})
+                self._send_json(200, {
+                    "conectados": _PANEL.connected(),
+                    "mesas": mesas})
+                return
+            if path == "/panel/api/admin/mesas":
+                self._require_admin()
+                store = _open_store()
+                try:
+                    tables = store.list_tables()
+                finally:
+                    store.close()
+                self._send_json(200, {"mesas": [
+                    {"id": t["id"], "name": t["name"],
+                     "variant": t["variant"],
+                     "big_blind": t["big_blind"]} for t in tables]})
+                return
+            if path == "/panel/api/admin/mesa":
+                self._require_admin()
+                try:
+                    table_id = int(query.get("table", ["0"])[0])
+                except (TypeError, ValueError):
+                    table_id = 0
+                table = _get_table(table_id)
+                if table is None:
+                    self._send_json(
+                        404, {"error": f"No existe la mesa nº "
+                                       f"{table_id}."})
+                    return
+                _panel_sync_gears(table_id)
+                screens = [{"pantalla": s, "hero_seat": seat}
+                           for s, seat in sorted(
+                               _screen_seats(table_id).items())]
+                self._send_json(200, {
+                    "mesa": {"id": table["id"], "name": table["name"],
+                             "variant": table["variant"],
+                             "big_blind": table["big_blind"]},
+                    "modelos": models_for_variant(table["variant"]),
+                    "pantallas": screens,
+                    "asignaciones": [
+                        _panel_assignment_view(table, a)
+                        for a in _PANEL.assignments(table_id)],
+                })
+                return
+            if path == "/panel/api/admin/estadisticas":
+                self._require_admin()
+                user_raw = query.get("user_id", [None])[0]
+                if user_raw:
+                    self._send_json(200, _PANEL.user_stats(
+                        int(user_raw)))
+                    return
+                self._send_json(200, {
+                    "usuarios": [_PANEL.user_stats(u["id"])
+                                 for u in _PANEL.list_users()],
+                    "equipo": _PANEL.team_stats(),
+                    "limites": PanelStore.stats_limits()})
+                return
+            self._panel_404()
+        except PanelError as exc:
+            self._send_json(exc.status, {
+                "ok": False, "code": exc.code, "error": exc.message})
+
+    def _panel_post(self, path):
+        if _PANEL is None:
+            self._panel_404()
+            return
+        try:
+            body = self._read_body()
+            if path == "/panel/api/login":
+                result = _PANEL.player_login(
+                    str(body.get("usuario") or ""),
+                    str(body.get("password") or ""))
+                mesa = body.get("table") \
+                    if body.get("table") is not None \
+                    else body.get("table_id")
+                if mesa is not None:
+                    # Entró directo a una mesa: su letra
+                    # automática le llega en esta misma
+                    # respuesta, sin esperar al admin.
+                    try:
+                        _panel_try_auto_assign(
+                            result["usuario"], int(mesa))
+                    except (TypeError, ValueError):
+                        pass
+                    result["asignaciones"] = \
+                        _PANEL.assignments_for_user(
+                            result["usuario"]["id"])
+                self._send_json(200, dict(result, ok=True))
+                return
+            if path == "/panel/api/heartbeat":
+                token = body.get("token") or ""
+                auth = self.headers.get("Authorization") or ""
+                if not token and auth.startswith("Bearer "):
+                    token = auth[len("Bearer "):]
+                mesa = body.get("table") \
+                    if body.get("table") is not None \
+                    else body.get("table_id")
+                result = _PANEL.heartbeat(str(token),
+                                          table_id=mesa)
+                if mesa is not None:
+                    _panel_try_auto_assign(result["usuario"],
+                                           mesa)
+                    result["asignaciones"] = \
+                        _PANEL.assignments_for_user(
+                            result["usuario"]["id"])
+                self._send_json(200, dict(result, ok=True))
+                return
+            if path == "/panel/api/logout":
+                _PANEL.player_logout(str(body.get("token") or ""))
+                self._send_json(200, {"ok": True})
+                return
+            if path == "/panel/api/admin/login":
+                token = _PANEL.admin_login(
+                    _PANEL_CFG, str(body.get("usuario") or ""),
+                    str(body.get("password") or ""))
+                raw = json.dumps(
+                    {"ok": True, "usuario": _admin_usuario()},
+                    ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header(
+                    "Content-Type", "application/json; charset=utf-8")
+                self.send_header(
+                    "Set-Cookie",
+                    f"panel_admin={token}; Path=/panel; HttpOnly; "
+                    f"SameSite=Lax; Max-Age=43200")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if path == "/panel/api/admin/logout":
+                _PANEL.admin_logout(self._admin_token())
+                self._send_json(200, {"ok": True})
+                return
+            if path == "/panel/api/admin/perfil":
+                # «Mi Perfil»: su usuario y su contraseña,
+                # confirmados con la contraseña actual.
+                self._require_admin()
+                result = _PANEL.admin_change_profile(
+                    _PANEL_CFG,
+                    str(body.get("password_actual") or ""),
+                    nuevo_usuario=body.get("nuevo_usuario"),
+                    nueva_password=body.get("nueva_password"))
+                self._send_json(200, dict(result, ok=True))
+                return
+            # De aquí en adelante, todo es del superadministrador.
+            self._require_admin()
+            if path == "/panel/api/admin/usuarios":
+                user = _PANEL.create_user(
+                    str(body.get("usuario") or ""),
+                    str(body.get("password") or ""),
+                    nombre=str(body.get("nombre") or ""),
+                    nombre_en_mesa=body.get("nombre_en_mesa"))
+                self._send_json(200, {"ok": True, "usuario": user})
+                return
+            if path.startswith("/panel/api/admin/usuarios/"):
+                rest = path[len("/panel/api/admin/usuarios/"):]
+                parts = rest.split("/")
+                try:
+                    user_id = int(parts[0])
+                except (TypeError, ValueError):
+                    self._panel_404()
+                    return
+                if len(parts) == 2 and parts[1] == "password":
+                    user = _PANEL.set_password(
+                        user_id, str(body.get("password") or ""))
+                    self._send_json(
+                        200, {"ok": True, "usuario": user})
+                    return
+                if len(parts) == 2 and parts[1] == "activo":
+                    user = _PANEL.set_active(
+                        user_id, bool(body.get("activo")))
+                    self._send_json(
+                        200, {"ok": True, "usuario": user})
+                    return
+                self._panel_404()
+                return
+            if path == "/panel/api/admin/asignar":
+                table_id = int(body.get("table") or 0)
+                table = _get_table(table_id)
+                if table is None:
+                    self._send_json(
+                        404, {"error": f"No existe la mesa nº "
+                                       f"{table_id}."})
+                    return
+                asign = _PANEL.assign(
+                    table_id, int(body.get("user_id") or 0),
+                    str(body.get("letra") or ""),
+                    body.get("modelo"),
+                    variant=table["variant"])
+                applied = _panel_sync_gears(table_id)
+                view = _panel_assignment_view(table, asign)
+                self._send_json(200, {"ok": True,
+                                      "asignacion": view,
+                                      "aplicadas": applied})
+                return
+            if path == "/panel/api/admin/desasignar":
+                table_id = int(body.get("table") or 0)
+                quitada = _PANEL.unassign(
+                    table_id, int(body.get("user_id") or 0))
+                self._send_json(200, {"ok": True,
+                                      "desasignada": quitada})
+                return
+            self._panel_404()
+        except PanelError as exc:
+            self._send_json(exc.status, {
+                "ok": False, "code": exc.code, "error": exc.message})
+
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         if path == "/salud":
             self._send_json(200, {"ok": True, "servidor": "feed"})
+            return
+        if path == "/panel" or path.startswith("/panel/"):
+            self._panel_get(path)
             return
         if path not in ("/api/feed/state", "/api/feed/advice",
                         "/api/feed/source"):
@@ -305,22 +950,36 @@ class Handler(BaseHTTPRequestHandler):
                 404, {"error": f"No existe la mesa nº {table_id}."})
             return
         if path == "/api/feed/state":
-            self._send_json(200, {
+            payload = {
                 "feed": _FEED.status(table_id),
                 "state": _photo(table_id),
                 "advice": _FEED.advice(table_id),
-            })
+            }
+            if _PANEL is not None:
+                screen = _panel_screen_of(self.headers, None,
+                                          table_id)
+                payload = _panel_block_advice(
+                    payload, table_id, screen)
+            self._send_json(200, payload)
         elif path == "/api/feed/advice":
             sims_raw = query.get("sims", [None])[0]
             sims = _clamp_int(sims_raw, 0, 50, 20000) \
                 if sims_raw else None
-            self._send_json(
-                200, {"advice": _FEED.advice(table_id, sims=sims)})
+            payload = {"advice": _FEED.advice(table_id, sims=sims)}
+            if _PANEL is not None:
+                screen = _panel_screen_of(self.headers, None,
+                                          table_id)
+                payload = _panel_block_advice(
+                    payload, table_id, screen)
+            self._send_json(200, payload)
         else:
             self._send_json(200, {"feed": _FEED.status(table_id)})
 
     def do_POST(self):
         path = self.path.split("?", 1)[0]
+        if path == "/panel" or path.startswith("/panel/"):
+            self._panel_post(path)
+            return
         if path not in ("/api/feed/event", "/api/feed/source"):
             self._send_json(404, {"error": "Servidor del equipo: "
                                            "aquí solo vive el enchufe."})
@@ -339,8 +998,48 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(*guard)
             return
         if path == "/api/feed/event":
+            table_raw = body.get("table") or body.get("table_id")
+            try:
+                table_id = int(table_raw) if table_raw else None
+            except (TypeError, ValueError):
+                table_id = None
             with _LOCK:
+                if _PANEL is not None and table_id is not None:
+                    # Si el evento llega con el token del login
+                    # y su dueño aún no tiene letra, la
+                    # automática por orden de conexión se la
+                    # da aquí mismo. Y la marcha del panel se
+                    # escribe ANTES de aconsejar: el consejo de
+                    # ESTE evento ya sale con el modelo
+                    # asignado si el asiento de la pantalla ya
+                    # se conocía.
+                    token_user = _panel_token_user(self.headers,
+                                                   body)
+                    if token_user is not None:
+                        _panel_try_auto_assign(token_user,
+                                               table_id)
+                    _panel_sync_gears(table_id)
                 status, payload = _FEED.apply_event(body)
+                if _PANEL is not None and table_id is not None \
+                        and status == 200:
+                    _panel_sync_gears(table_id)
+                    if body.get("type") == "hand_end" \
+                            and payload.get("applied"):
+                        _panel_attribute(table_id)
+                    screen = _panel_screen_of(
+                        self.headers, body, table_id)
+                    payload = _panel_block_advice(
+                        payload, table_id, screen)
+                    user = _panel_token_user(self.headers, body)
+                    if user is not None:
+                        try:
+                            _PANEL.heartbeat(
+                                str(body.get("panel_token")
+                                    or self.headers.get(
+                                        "X-Panel-Token") or ""),
+                                table_id=table_id)
+                        except Exception:
+                            pass
             self._send_json(status, payload)
         else:
             from feed_core import FeedError
@@ -405,8 +1104,51 @@ def _generar_llaves(pantallas) -> int:
     return 0
 
 
+def _panel_crear_admin(usuario: str, forzar: bool) -> int:
+    path = default_panel_config_path()
+    if path.exists() and not forzar:
+        print(f"Ya existe {path}: no lo piso. Para reemplazar "
+              "la cuenta del superadministrador, agregue "
+              "--forzar.")
+        return 1
+    password = os.environ.get("PLO6_PANEL_ADMIN_PASSWORD")
+    if not password:
+        import getpass
+        password = getpass.getpass(
+            "Contraseña del superadministrador: ")
+        if password != getpass.getpass("Repítala: "):
+            print("Las contraseñas no coinciden; no se escribió "
+                  "nada.")
+            return 1
+    if not password:
+        print("La contraseña no puede estar vacía.")
+        return 1
+    password_hash = hash_password(password)
+    write_panel_config(path, usuario, password_hash)
+    # Si la base del panel ya existe en esta caja, la cuenta
+    # recreada manda también ahí (la base es la que vale al
+    # arrancar; sin este paso, un --forzar no se notaría).
+    try:
+        store = PanelStore(default_panel_db_path(),
+                           hands_db_path=None)
+        store.set_admin_account(usuario, password_hash)
+        store.close()
+    except Exception:
+        pass
+    print(f"Cuenta del superadministrador «{usuario}» escrita "
+          f"en {path}")
+    print("El Super Panel queda activo en /panel al arrancar "
+          "el servidor (solo entra esa cuenta).")
+    print("La contraseña NO quedó en ningún archivo del "
+          "repositorio: vive solo en esta caja, como hash.")
+    return 0
+
+
 def main() -> int:
     args = sys.argv[1:]
+    if args[:1] == ["--panel-crear-admin"]:
+        usuario = args[1] if len(args) > 1 else "admin"
+        return _panel_crear_admin(usuario, "--forzar" in args)
     if args[:1] == ["--crear-mesa"]:
         nombre = args[1] if len(args) > 1 else "Mesa del equipo"
         variante = "PLO5"
@@ -463,6 +1205,16 @@ def main() -> int:
         print("AVISO: no hay archivo de llaves — el enchufe "
               "está ABIERTO. En el servidor rentado genere las "
               "llaves antes de jugar (--generar-llaves).")
+    if _PANEL_ERROR:
+        print(f"AVISO: {_PANEL_ERROR} — el Super Panel queda "
+              "CERRADO.")
+    elif _PANEL is not None:
+        print(f"Super Panel ACTIVO en /panel (cuenta: "
+              f"{_PANEL_CFG['admin_usuario']}).")
+    else:
+        print("Super Panel inactivo (sin cuenta de "
+              "superadministrador; créela con "
+              "--panel-crear-admin).")
     server = ThreadingHTTPServer((host, port), Handler)
     print("Servidor del equipo (solo el cerebro, esperando datos)")
     print(f"Escuchando en {host}:{port}")
