@@ -169,13 +169,15 @@ BOARD_NEW_CARDS = {"flop": 3, "turn": 1, "river": 1}
 #: Nombres de posición entre los asientos OCUPADOS, contando desde el
 #: botón (convención declarada del enchufe): con 6 es la fila completa;
 #: al bajar asientos se retiran primero MP y luego CO/UTG según el
-#: conteo (con 4, el cuarto asiento actúa como UTG preflop).
+#: conteo (con 4, el cuarto asiento actúa como UTG preflop). Con 7
+#: ocupados entra el HIJACK entre MP y CO (mesas dinámicas, v2.13).
 _POSITION_TABLE = {
     2: ("BTN", "BB"),
     3: ("BTN", "SB", "BB"),
     4: ("BTN", "SB", "BB", "UTG"),
     5: ("BTN", "SB", "BB", "UTG", "CO"),
     6: ("BTN", "SB", "BB", "UTG", "MP", "CO"),
+    7: ("BTN", "SB", "BB", "UTG", "MP", "HJ", "CO"),
 }
 
 
@@ -458,7 +460,7 @@ class FeedHub:
 
     def __init__(self, *, get_table, get_session, reset_session, get_photo,
                  bump=None, reseat=None, set_stacks=None,
-                 set_big_blind=None,
+                 set_big_blind=None, grow_table=None,
                  config_path=None, advice_sims: int = 300,
                  log_path=None, hand_recorder=None, gear_store=None) -> None:
         self._get_table = get_table
@@ -475,6 +477,11 @@ class FeedHub:
         # — solo si el formato efectivo es «torneo» y la ciega
         # SUBE (corrección A-108; ver _validate_descriptor).
         self._set_big_blind_cb = set_big_blind
+        # Crecimiento de mesa (v2.13): sin este cable, un snapshot
+        # con un asiento más alto que los de la mesa se rechaza;
+        # con él, la mesa CRECE hasta ese asiento (5..7) antes de
+        # aplicar el snapshot.
+        self._grow_table_cb = grow_table
         self._advice_sims = advice_sims
         # Grabador de manos reales (observador puro, opcional):
         # docs/manos_reales.md. Sin grabador, el enchufe es el de
@@ -1572,6 +1579,37 @@ class FeedHub:
                 "SNAPSHOT_INVALIDO",
                 "El snapshot necesita «seats»: la lista completa de "
                 "asientos ocupados (asiento, tipo, nombre, stack).")
+        # Asientos de ESTA mesa (v2.13): el máximo lo manda la
+        # mesa, no el 6 fijo de siempre. Si el snapshot trae un
+        # asiento más alto que los de la mesa, la mesa CRECE
+        # hasta él (5..7) antes de validar: la mesa de la sala
+        # era más grande de lo que el primer avistamiento vio.
+        # Un asiento mayor de 7 es un snapshot inválido.
+        from plo6_engine.tables import MAX_SEATS_PER_TABLE
+        table_max = int(table.get("num_seats") or 6)
+        highest = 0
+        for row in seats_raw:
+            if isinstance(row, dict):
+                seat = row.get("seat")
+                if isinstance(seat, int) and not isinstance(seat, bool):
+                    highest = max(highest, seat)
+        if highest > table_max:
+            if highest > MAX_SEATS_PER_TABLE:
+                raise FeedError(
+                    "SNAPSHOT_INVALIDO",
+                    f"Asiento inválido en el snapshot: {highest} "
+                    f"(las mesas son de 5 a {MAX_SEATS_PER_TABLE} "
+                    "asientos).")
+            if self._grow_table_cb is not None:
+                self._grow_table_cb(table_id, highest)
+                table = self._get_table(table_id)
+                table_max = int(table.get("num_seats") or 6)
+                try:
+                    session = self._get_session(table)
+                    if hasattr(session, "set_num_seats"):
+                        session.set_num_seats(table_max)
+                except Exception:
+                    pass
         cast: dict[int, dict] = {}
         players_capture: dict[int, dict] = {}
         for entry in seats_raw:
@@ -1583,7 +1621,7 @@ class FeedHub:
             name = entry.get("name")
             stack = entry.get("stack")
             if isinstance(seat, bool) or not isinstance(seat, int) \
-                    or not 1 <= seat <= 6:
+                    or not 1 <= seat <= table_max:
                 raise FeedError("SNAPSHOT_INVALIDO",
                                 f"Asiento inválido en el snapshot: {seat!r}")
             if seat in cast:

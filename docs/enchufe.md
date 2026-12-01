@@ -306,9 +306,11 @@ descriptor (sección 5.1), tal como viajan en la foto de estado
   ser `1`, `0.2`, `0.8`…). **En la frontera NO se convierte nada a
   «ciegas grandes»**: si la ciega es 0.2 fichas y alguien sube a 1.4
   fichas, el evento dice `1.4`, no `7`.
-- **Asientos**: enteros del 1 al 6, los de la mesa del programa. El
-  elenco (quién es «yo», quién compañero, quién rival) lo declara el
-  `snapshot`; debe coincidir con la mesa creada en el programa.
+- **Asientos**: enteros del 1 al nº de asientos de la mesa
+  (5, 6 o 7; cada mesa lleva el suyo — ver «Mesas dinámicas»
+  abajo). El elenco (quién es «yo», quién compañero, quién
+  rival) lo declara el `snapshot`; debe coincidir con la mesa
+  creada en el programa.
 - **Cartas**: texto de dos caracteres — rango (`2`–`9`, `T`, `J`,
   `Q`, `K`, `A`) + palo (`s` picas, `h` corazones, `d` diamantes,
   `c` tréboles). Se acepta sin distinción de mayúsculas y `10` por
@@ -328,6 +330,15 @@ descriptor (sección 5.1), tal como viajan en la foto de estado
   ciegas en fichas — sección 5.1). Tu alimentador debe decir qué
   mesa es; el programa lo contrasta con la mesa creada y lo muestra
   en la pantalla.
+- **Mesas dinámicas (v2.13)**: el `snapshot` puede traer la
+  huella de la mesa de la sala (`table_key`: SOLO el `roomid`,
+  ver `docs/mesas_dinamicas.md`). Si el cerebro no conoce esa
+  huella, CREA la mesa con la variante, la ciega y los asientos
+  del descriptor, con la fuente externa ACTIVA desde que nace;
+  si la conoce, alimenta esa mesa. Sin huella, la mesa debe
+  existir creada a mano, como siempre. La letra (A/B/C) ya no
+  se asigna en el login: se asigna en el primer avistamiento,
+  en orden de llegada por mesa.
 - **Campos comunes de TODO evento**: `table` (nº de mesa en el
   programa), `session` (identificador de TU sesión de alimentación:
   un texto que eliges tú y mantienes mientras alimentas la misma
@@ -387,6 +398,9 @@ es** con su descriptor completo:
 | `format` | texto | `"cash"` o `"torneo"` — el formato de tu partida. Es declarativo: se registra y se muestra en la pantalla; las reglas de la sesión (límites pot-limit, posteos) son las mismas, y las ciegas de un torneo las siguen declarando tus posteos mano a mano. |
 | `sb` | número | La ciega CHICA de la mesa, **en fichas** (p. ej. `0.1` si la grande es `0.2`). Debe ser > 0 y menor que la grande; **no** se exige que sea exactamente la mitad. |
 | `bb` | número | La ciega GRANDE de la mesa, **en fichas** (p. ej. `0.2`, `0.8`, `1`). (`big_blind` de la v1 sigue aceptado como alias; si mandas los dos, deben coincidir.) |
+| `table_key` | entero, texto u objeto | La huella de la mesa de la sala (v2.13): SOLO el `roomid` — `101`, `"101"` o `{"roomid": 101}`. Alias: `huella`; también vale el campo suelto `roomid`. Un `clubid` que venga en el objeto se ignora (dos jugadores pueden entrar a la misma mesa desde clubes distintos). Sin huella, la mesa debe existir creada a mano. |
+| `tid` | entero | Opcional: el `tid` de `TableStatus`, comprobación en vivo del roomid. Si difiere, la respuesta lleva el aviso `TID_NO_COINCIDE` (sin tumbar el evento). |
+| `num_seats` | entero | Opcional: nº de asientos físicos de la mesa (5, 6 o 7). Si no viene, se infiere del asiento ocupado más alto, con suelo 5. Solo importa al CREAR la mesa (primer avistamiento). |
 
 **Nada de valor en pesos**: el descriptor — y todo el contrato —
 trabaja en fichas/ciegas. Una ciega es una ciega en una mesa de 2
@@ -398,7 +412,11 @@ variante y su ciega grande) y **la mesa manda**. El descriptor debe
 coincidir con ella: si tu snapshot declara otra variante que la de
 la mesa creada, se rechaza con
 `SNAPSHOT_INVALIDO` **sin tocar el estado** — crea la mesa con los
-valores de tu partida, o corrige el descriptor. La ciega grande es
+valores de tu partida, o corrige el descriptor. Con huella
+(`table_key`, v2.13) la mesa se crea SOLA al primer avistamiento:
+el descriptor de ese snapshot ES la mesa (variante, ciega y
+asientos); sin huella, la mesa debe existir creada a mano y el
+descriptor debe coincidir con ella. La ciega grande es
 el **nivel vigente**: desde v2.9, si tu snapshot declara OTRA
 ciega grande, no es una contradicción sino la **subida de nivel
 de un torneo** — el programa la aplica a la mesa, el acuse lo
@@ -1037,6 +1055,13 @@ Y la resincronización con mano en curso declara AMBOS boards en
   `feed` trae el **descriptor registrado** de la mesa
   (`feed.descriptor`: variante, boards, formato y ciegas en fichas),
   y el ack de un `snapshot` aceptado lo repite en su `detail`.
+- **Mesas dinámicas (v2.13)**: la respuesta del POST lleva además
+  `letra` (su letra en esta mesa: `"A"`, `"B"`, `"C"` o `null`),
+  `table_key` (la huella, si el evento la traía), `mesa_creada`
+  (`true` solo cuando el snapshot acaba de crear la mesa) y
+  `avisos` (p. ej. `TID_NO_COINCIDE`, sin tumbar el evento).
+  El `table` de la respuesta es el nº de mesa del programa que
+  el alimentador usa en los eventos siguientes.
 - **`advice`**: si tras aplicar tu evento **es el turno del héroe** y
   el programa conoce sus cartas, aquí viene el consejo del cerebro ya
   calculado (equity, decisión y explicación). En cualquier otro caso
@@ -1110,7 +1135,9 @@ mismo `seq`.
 | Código | HTTP | Causa | Qué debe hacer tu alimentador |
 |---|---|---|---|
 | `JSON_INVALIDO` | 400 | El cuerpo no es un objeto JSON o falta un campo común (`table`, `session`, `seq`) válido. | Corrige el formato y reenvía. |
-| `MESA_NO_EXISTE` | 404 | El nº de mesa no existe en el programa. | Crea la mesa en el programa o corrige el nº. |
+| `MESA_NO_EXISTE` | 404 | El nº de mesa no existe en el programa, o un evento que no es `snapshot` trae una huella que aún no se ha visto (el flujo debe abrirse con un `snapshot`). | Crea la mesa en el programa o corrige el nº (o abre el flujo con un `snapshot` con la huella). |
+| `HUELLA_INVALIDA` | 400 | La huella (`table_key`) no es el roomid: texto con `:`, cero o negativo, dos huellas distintas en el mismo evento… | Manda el roomid (entero, texto `"101"` u objeto `{"roomid": 101}`). |
+| `HUELLA_NO_COINCIDE` | 409 | El evento trae huella Y nº de mesa y no coinciden: la huella manda. | Corrige el nº de mesa (o la huella) según la mesa real. |
 | `FUENTE_NO_ACTIVA` | 409 | La fuente de la mesa está en `manual`: el enchufe está apagado. | Pon la fuente en `externa` (pantalla «Mesas» o `POST /api/feed/source`). |
 | `FUENTE_EN_PRUEBA` | 409 | La fuente está en `prueba`: manda el sintético interno. | Cambia la fuente a `externa` para alimentar tú. |
 | `SESION_DISTINTA` | 409 | Tu `session` no es la activa (o aún no hay ninguna) y el evento no es un `snapshot` con `seq=1`. | Abre tu sesión con un `snapshot` con `seq=1`, o usa la sesión activa. |
@@ -1123,7 +1150,7 @@ mismo `seq`.
 | `MANO_ACTIVA` | 409 | `hand_start` con otra mano en curso (o con un bote sin cerrar en la sesión). | Cierra la mano con `hand_end` o resincroniza con `snapshot`. |
 | `SIN_MANO` | 409 | El evento necesita una mano en curso y no la hay. | Manda antes `hand_start` (o un `snapshot` con la mano). |
 | `MANO_DISTINTA` | 409 | El `hand_id` del evento no es el de la mano en curso. | Usa el `hand_id` de la mano abierta o ciérrala y abre la nueva. |
-| `ASIENTO_INVALIDO` | 400 | Asiento fuera de 1–6 o no ocupado (en una acción o en el botón). | Corrige el asiento según el elenco. |
+| `ASIENTO_INVALIDO` | 400 | Asiento fuera de 1..nº de asientos de la mesa (5, 6 o 7) o no ocupado (en una acción o en el botón). | Corrige el asiento según el elenco. |
 | `ASIENTO_FOLDEADO` | 400 | Acción de un asiento que ya se retiró en esta mano. | Revisa tu secuencia de acciones. |
 | `ASIENTO_SIN_FICHAS` | 409 | `hand_start` con algún asiento OCUPADO en stack vivo 0 exacto (blindaje v2.2): ese asiento no puede actuar ni postear ciegas, la mano no puede abrirse. El mensaje nombra los asientos. | Recarga al quebrado (resincroniza con un `snapshot`: la sesión se reinicia con los stacks registrados) o levántalo de la mesa, y reenvía el `hand_start`. Un stack corto pero > 0 no dispara este código. |
 | `FUERA_DE_TURNO` | 409 | La acción no es del asiento en turno. | Manda las acciones en el orden de la mesa, una por turno (ciegas incluidas). |

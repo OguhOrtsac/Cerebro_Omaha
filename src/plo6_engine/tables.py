@@ -1,14 +1,26 @@
-"""Gestor de mesas: mesas persistentes de 6 asientos con ocupantes
-manuales (diseño del usuario, 2026-11-04).
+"""Gestor de mesas: mesas persistentes con ocupantes manuales
+(diseño del usuario, 2026-11-04).
 
 El programa abre eligiendo tipo de juego y mesa, con dos caminos:
 crear una mesa nueva (con nombre libre) o seleccionar una ya creada.
-Cada mesa tiene SEIS asientos fijos que se ocupan A MANO: ``yo``,
+Cada mesa tiene sus asientos fijos que se ocupan A MANO: ``yo``,
 ``compañero`` (del equipo) o ``rival`` (a los rivales «los sentamos
 nosotros mismos», tecleando quién es; si el rival está en la base de
 rivales se puede guardar su nombre como ``rival_ref``). El programa
 sabe en todo momento cuántos hay sentados y quién es quién
 (:meth:`TableStore.counts`).
+
+Mesas dinámicas (v2.13, 2026-12-01): una mesa también puede NACER
+del primer avistamiento del alimentador — el snapshot trae la
+huella de la mesa (``roomid``) y el cerebro la
+crea con la variante, la ciega y los asientos que el snapshot
+declara. Por eso una mesa lleva su ``huella`` (única: dos
+pantallas con la misma huella miran LA MISMA mesa) y su
+``num_seats``: las mesas de la sala son de 5, 6 o 7 jugadores
+(``MIN_SEATS_PER_TABLE``..``MAX_SEATS_PER_TABLE``); las creadas
+a mano nacen con 6, como siempre. La huella es SOLO el roomid:
+el clubid NO forma parte de ella (dos jugadores pueden entrar
+a la misma mesa desde clubes distintos).
 
 Persistencia: un archivo SQLite local (``data/tables.sqlite``,
 mismo patrón que :mod:`plo6_engine.opponents`), creado al primer
@@ -56,6 +68,12 @@ HAND_SIZE_BY_VARIANT: dict[str, int] = {
 
 SEATS_PER_TABLE = 6
 
+#: Asientos de una mesa dinámica (v2.13): las mesas de la sala
+#: son de 5, 6 o 7 jugadores. Las creadas a mano nacen con
+#: SEATS_PER_TABLE (6), como siempre.
+MIN_SEATS_PER_TABLE = 5
+MAX_SEATS_PER_TABLE = 7
+
 KIND_EMPTY = "empty"
 KIND_YO = "yo"
 KIND_COMPANERO = "compañero"
@@ -95,14 +113,41 @@ def _clean_variant(variant: object) -> str:
     return v
 
 
-def _clean_seat(seat: object) -> int:
+def _clean_seat(seat: object, *,
+                max_seats: int = SEATS_PER_TABLE) -> int:
     if isinstance(seat, bool) or not isinstance(seat, int):
-        raise TableDataError(f"Asiento inválido: {seat!r} (entero 1..{SEATS_PER_TABLE})")
-    if not 1 <= seat <= SEATS_PER_TABLE:
+        raise TableDataError(f"Asiento inválido: {seat!r} (entero 1..{max_seats})")
+    if not 1 <= seat <= max_seats:
         raise TableDataError(
-            f"Asiento fuera de rango: {seat} (la mesa tiene {SEATS_PER_TABLE} asientos, 1..{SEATS_PER_TABLE})"
+            f"Asiento fuera de rango: {seat} (la mesa tiene {max_seats} asientos, 1..{max_seats})"
         )
     return seat
+
+
+def _clean_num_seats(value: object) -> int:
+    """Nº de asientos físicos de la mesa (5, 6 o 7)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TableDataError(
+            f"Nº de asientos inválido: {value!r} "
+            f"(entero {MIN_SEATS_PER_TABLE}..{MAX_SEATS_PER_TABLE})")
+    if not MIN_SEATS_PER_TABLE <= value <= MAX_SEATS_PER_TABLE:
+        raise TableDataError(
+            f"Nº de asientos fuera de rango: {value} "
+            f"(las mesas son de {MIN_SEATS_PER_TABLE} a "
+            f"{MAX_SEATS_PER_TABLE} asientos)")
+    return value
+
+
+def _clean_huella(value: object) -> Optional[str]:
+    """La huella de la mesa de la sala (el roomid, como texto),
+    o None para las mesas creadas a mano (sin huella). La forma
+    canónica la fija :mod:`app_local.mesas_dinamicas`; aquí
+    solo se exige texto no vacío."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise TableDataError(f"Huella de mesa inválida: {value!r}")
+    return value.strip()
 
 
 def _clean_person_name(name: object, *, context: str) -> str:
@@ -143,7 +188,7 @@ def counts_from_seats(seats: list[dict]) -> dict:
         "yo": yo,
         "compañeros": companeros,
         "rivales": rivales,
-        "vacios": SEATS_PER_TABLE - sentados,
+        "vacios": len(seats) - sentados,
     }
 
 
@@ -193,6 +238,9 @@ def build_table_state(table: dict, hand_snapshot: Optional[dict] = None) -> dict
             "hand_size": HAND_SIZE_BY_VARIANT[variant],
             "boards": num_boards,
             "double_board": num_boards == 2,
+            "num_seats": int(table.get(
+                "num_seats") or len(table["seats"])),
+            "huella": table.get("huella"),
             "created_at": table["created_at"],
         },
         "version": table["version"],
@@ -210,8 +258,12 @@ CREATE TABLE IF NOT EXISTS tables (
     big_blind REAL NOT NULL DEFAULT 1.0,
     version INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    huella TEXT,
+    num_seats INTEGER NOT NULL DEFAULT 6
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tables_huella
+    ON tables (huella) WHERE huella IS NOT NULL;
 CREATE TABLE IF NOT EXISTS seats (
     table_id INTEGER NOT NULL REFERENCES tables (id) ON DELETE CASCADE,
     seat INTEGER NOT NULL,
@@ -225,7 +277,7 @@ CREATE TABLE IF NOT EXISTS seats (
 
 
 class TableStore:
-    """Almacén SQLite de mesas y sus 6 asientos.
+    """Almacén SQLite de mesas y sus asientos.
 
     Cada mutación (crear, sentar, levantar, renombrar, fijar stack,
     borrar) incrementa ``version`` de la mesa: es el contador que una
@@ -244,6 +296,16 @@ class TableStore:
         if "big_blind" not in cols:
             self._conn.execute(
                 "ALTER TABLE tables ADD COLUMN big_blind REAL NOT NULL DEFAULT 1.0"
+            )
+        # Migración (mesas dinámicas, v2.13): huella y nº de asientos.
+        if "huella" not in cols:
+            self._conn.execute(
+                "ALTER TABLE tables ADD COLUMN huella TEXT"
+            )
+        if "num_seats" not in cols:
+            self._conn.execute(
+                "ALTER TABLE tables ADD COLUMN num_seats INTEGER "
+                "NOT NULL DEFAULT 6"
             )
         self._conn.commit()
 
@@ -284,33 +346,87 @@ class TableStore:
 
     # -- mesas -----------------------------------------------------------
     def create_table(self, name: str, variant: str = "PLO5", *,
-                     big_blind: float = 1.0) -> dict:
-        """Crea una mesa con sus 6 asientos vacíos y la devuelve.
+                     big_blind: float = 1.0,
+                     num_seats: int = SEATS_PER_TABLE,
+                     huella: Optional[str] = None) -> dict:
+        """Crea una mesa con sus asientos vacíos y la devuelve.
 
         ``big_blind`` es la ciega grande de ESTA mesa, en fichas y con
         decimales si la sala los usa (0.2, 0.8...): el mínimo para
         abrir y la referencia de subida se miden en ella.
+        ``num_seats`` es el nº de asientos físicos (5, 6 o 7; 6
+        como siempre si no se dice nada). ``huella`` es la
+        identidad de la mesa de la sala («clubid:roomid») de las
+        mesas dinámicas; es única: dos mesas no comparten huella.
         """
         clean_name = _clean_table_name(name)
         clean_variant = _clean_variant(variant)
         clean_bb = _clean_big_blind(big_blind)
+        clean_seats = _clean_num_seats(num_seats)
+        clean_huella = _clean_huella(huella)
         now = _now()
-        cursor = self._conn.execute(
-            "INSERT INTO tables (name, variant, big_blind, "
-            "version, created_at, updated_at) VALUES (?, ?, ?, 0, ?, ?)",
-            (clean_name, clean_variant, clean_bb, now, now),
-        )
+        try:
+            cursor = self._conn.execute(
+                "INSERT INTO tables (name, variant, big_blind, "
+                "version, created_at, updated_at, huella, num_seats) "
+                "VALUES (?, ?, ?, 0, ?, ?, ?, ?)",
+                (clean_name, clean_variant, clean_bb, now, now,
+                 clean_huella, clean_seats),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise TableDataError(
+                f"Ya existe una mesa con la huella {clean_huella!r}."
+            ) from exc
         table_id = int(cursor.lastrowid)
         self._conn.executemany(
             "INSERT INTO seats (table_id, seat, kind, name, rival_ref, stack_bb) "
             "VALUES (?, ?, 'empty', '', NULL, ?)",
-            [(table_id, seat, DEFAULT_STACK_BB) for seat in range(1, SEATS_PER_TABLE + 1)],
+            [(table_id, seat, DEFAULT_STACK_BB) for seat in range(1, clean_seats + 1)],
         )
         self._conn.commit()
         return self.get_table(table_id)
 
+    def find_by_huella(self, huella: str) -> Optional[dict]:
+        """La mesa con esa huella («clubid:roomid»), o None si
+        ninguna mesa la tiene: es la búsqueda del primer
+        avistamiento de las mesas dinámicas."""
+        clean = _clean_huella(huella)
+        if clean is None:
+            return None
+        row = self._conn.execute(
+            "SELECT id FROM tables WHERE huella = ?", (clean,)
+        ).fetchone()
+        if row is None:
+            return None
+        return self.get_table(int(row["id"]))
+
+    def grow_table(self, table_id: int, num_seats: int) -> dict:
+        """Añade asientos vacíos a una mesa hasta ``num_seats``
+        (5..7): la mesa crece cuando un snapshot posterior trae
+        un asiento más alto que los que la mesa tenía — la mesa
+        de la sala era más grande de lo que el primer avistamiento
+        vio. Nunca encoge ni mueve a los sentados."""
+        table = self.get_table(table_id)
+        current = int(table["num_seats"])
+        target = _clean_num_seats(num_seats)
+        if target <= current:
+            return table
+        self._conn.executemany(
+            "INSERT INTO seats (table_id, seat, kind, name, rival_ref, stack_bb) "
+            "VALUES (?, ?, 'empty', '', NULL, ?)",
+            [(table_id, seat, DEFAULT_STACK_BB)
+             for seat in range(current + 1, target + 1)],
+        )
+        self._conn.execute(
+            "UPDATE tables SET num_seats = ? WHERE id = ?",
+            (target, table_id),
+        )
+        self._touch(table_id)
+        self._conn.commit()
+        return self.get_table(table_id)
+
     def get_table(self, table_id: int) -> dict:
-        """Mesa completa: metadatos + sus 6 asientos en orden."""
+        """Mesa completa: metadatos + sus asientos en orden."""
         row = self._table_row(table_id)
         seat_rows = self._conn.execute(
             "SELECT seat, kind, name, rival_ref, stack_bb FROM seats "
@@ -334,6 +450,8 @@ class TableStore:
             "big_blind": float(row["big_blind"]),
             "version": int(row["version"]),
             "created_at": row["created_at"],
+            "huella": row["huella"],
+            "num_seats": int(row["num_seats"]),
             "seats": seats,
         }
 
@@ -353,6 +471,8 @@ class TableStore:
                     "big_blind": table["big_blind"],
                     "version": table["version"],
                     "created_at": table["created_at"],
+                    "huella": table["huella"],
+                    "num_seats": table["num_seats"],
                     "counts": counts_from_seats(table["seats"]),
                 }
             )
@@ -387,13 +507,14 @@ class TableStore:
     ) -> dict:
         """Sienta a alguien en un asiento libre y devuelve la mesa.
 
-        Validaciones: asiento 1..6 y libre; tipo yo/compañero/rival;
+        Validaciones: asiento 1..N (N = nº de asientos de ESTA
+        mesa) y libre; tipo yo/compañero/rival;
         nombre obligatorio (a los rivales los sentamos nosotros y hay
         que saber quién es quién); a lo sumo UN asiento «yo» por mesa;
         stack >= 0.
         """
         table = self.get_table(table_id)
-        seat_no = _clean_seat(seat)
+        seat_no = _clean_seat(seat, max_seats=int(table["num_seats"]))
         if kind not in OCCUPANT_KINDS:
             raise TableDataError(
                 f"Tipo de ocupante inválido: {kind!r} (válidos: {', '.join(OCCUPANT_KINDS)})"
@@ -427,7 +548,7 @@ class TableStore:
     def unseat(self, table_id: int, seat: int) -> dict:
         """Levanta a quien esté en el asiento (queda vacío)."""
         table = self.get_table(table_id)
-        seat_no = _clean_seat(seat)
+        seat_no = _clean_seat(seat, max_seats=int(table["num_seats"]))
         current = table["seats"][seat_no - 1]
         if current["kind"] == KIND_EMPTY:
             raise TableDataError(f"El asiento {seat_no} ya está vacío.")
@@ -443,7 +564,7 @@ class TableStore:
     def set_stack(self, table_id: int, seat: int, stack_bb: float) -> dict:
         """Fija el stack registrado de un asiento OCUPADO (re-carga)."""
         table = self.get_table(table_id)
-        seat_no = _clean_seat(seat)
+        seat_no = _clean_seat(seat, max_seats=int(table["num_seats"]))
         current = table["seats"][seat_no - 1]
         if current["kind"] == KIND_EMPTY:
             raise TableDataError(
