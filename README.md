@@ -62,12 +62,12 @@ ocho hechos:
    por pantalla, amarrada a su pantalla; sin ella no entra
    ni un evento. El archivo de llaves se genera dentro de
    la caja y NUNCA está en este repositorio.
-8. **Estado al 2026-11-30**: contrato del enchufe v2.9
-   (con Hold'em integrado: el enchufe también espera
-   mesas `HOLDEM`, de 2 cartas y no-limit, y las aconseja
-   su propio cerebro),
+8. **Estado al 2026-11-30**: contrato del enchufe v2.10
+   (Hold'em integrado desde v2.9 y, desde v2.10, la capa
+   de estrategia de torneo — ICM y burbuja — en el
+   consejo, §3.8),
    corte del servidor verificado por equivalencia contra
-   el programa completo, suite de 1322 pruebas (1
+   el programa completo, suite de 1329 pruebas (1
    saltada). Lo que falta está declarado en §9, no
    escondido.
 
@@ -138,7 +138,7 @@ El cerebro propiamente dicho, sin red ni pantallas:
   el cerebro de **Texas Hold'em** (v1): equity de Hold'em
   (mejor 5 de 7), preflop en escala relativa y postflop en
   pot odds + margen, no-limit o pot-limit. Desde el
-  contrato v2.9 el enchufe también sigue mesas HOLDEM y
+  contrato v2.10 el enchufe también sigue mesas HOLDEM y
   este cerebro las aconseja (ver §3.7).
 - El resto del paquete (torneo, Mata Ases) viaja porque
   el motor es uno solo, pero **este servidor no lo
@@ -159,6 +159,12 @@ El cerebro propiamente dicho, sin red ni pantallas:
   cartas privadas de cada compañero.
 - `feed_keys.py` — la llave de acceso, una por pantalla
   (ver §6).
+- `feed_icm.py` — la plomería de la capa de torneo en el
+  enchufe (ver §3.8): arma el contexto ICM desde el
+  bloque `tournament` del snapshot (o el contexto por
+  defecto) y aplica la puerta y los pisos a las
+  decisiones de Hold'em en semántica no-limit. La
+  matemática vive en el motor (`tournament_brain`).
 - `link_config.py` — la configuración del enlace: el
   archivito `link_config.json` que dice quién es cada
   máquina (rol centro/cliente, dirección fija, pantalla,
@@ -219,7 +225,7 @@ que tenerla sin medir.
 
 ---
 
-## 3. Los datos que espera (el contrato del enchufe, v2.9)
+## 3. Los datos que espera (el contrato del enchufe, v2.10)
 
 El detalle normativo vive en `docs/` (en especial
 `docs/conexion_emisor.md`, la especificación para quien
@@ -369,10 +375,47 @@ del juego, nada del transporte:
   **subida de nivel** se aplica por snapshot: la ciega
   grande de la mesa es su nivel vigente y un snapshot
   entre manos con la ciega nueva la cambia (el acuse lo
-  confirma con `blind_level_changed`). La capa de
-  estrategia de torneo (ICM, burbuja) NO vive en el
-  enchufe para ninguna variante: el consejo es el de
-  cash con los stacks y el nivel reales.
+  confirma con `blind_level_changed`) — solo en torneo
+  y solo hacia arriba (corrección A-108). La capa de
+  estrategia de torneo vive en §3.8.
+
+### 3.8 La capa de torneo: ICM y burbuja (v2.10)
+
+En una mesa de torneo (Omaha de board sencillo o
+Hold'em), el consejo pasa por la capa de torneo del
+proyecto (`tournament_brain`, la misma del programa
+local) cuando el snapshot declara el bloque
+`"tournament"`:
+
+```json
+{"players_remaining": 4, "places_paid": 3,
+ "prizes_buyins": [3.0, 1.8, 1.2]}
+```
+
+- La **puerta ICM de igualar**: si igualar compromete
+  ≥40% del stack del héroe o es all-in, el precio se
+  juzga en equity de premio (ICM de Malmuth-Harville
+  sobre los stacks de la mesa y los premios declarados),
+  no en fichas. El consejo trae `tournament.icm` con la
+  cuenta completa: `q_star` (la equity de equilibrio en
+  premio), `pot_odds`, `commit_frac` y `bubble`.
+- Los **pisos de stack corto**: empuje (≤12 BB) y
+  desesperación (≤4 BB), con sus ajustes declarados en
+  `tournament.adjustments`.
+- **Sin bloque declarado**, el modelo de torneo sigue
+  funcional con su contexto por defecto
+  (ganador-se-lleva-todo sobre la mesa): q* se reduce
+  exactamente a las pot odds y los pisos quedan armados;
+  el consejo lo marca `tournament.contexto:
+  "por_defecto"` (con bloque: `"declarado"`).
+- **No cubre doble board** (la capa es de board
+  sencillo): una mesa *_DB de torneo recibe el consejo
+  de cash y una nota que lo declara. El modo pozo o fold
+  tampoco pasa por la capa.
+- En Hold'em la puerta y los pisos se aplican en
+  semántica no-limit (empujar = all-in) con las mismas
+  constantes y la misma cuenta ICM, vía
+  `app_local/feed_icm.py`.
 
 ---
 
@@ -494,16 +537,19 @@ está en `docs/guia_red_privada.md`.
 
 ## 8. Estado y verificación (al 2026-11-30)
 
-- Contrato del enchufe: **v2.9** (alias de campos, tipos
+- Contrato del enchufe: **v2.10** (alias de campos, tipos
   de mano, modo pozo, unión multipantalla, datos lentos,
-  llave por pantalla y mesas HOLDEM con su cerebro).
+  llave por pantalla, mesas HOLDEM con su cerebro y la
+  capa ICM/burbuja en el consejo de torneo, §3.8).
 - El corte del servidor se verificó por EQUIVALENCIA
   contra el programa completo: la misma corriente de
   eventos produce en los dos el mismo consejo (acción,
   monto y equity) y la misma foto final de la mano.
-- Suite completa del proyecto: 1322 pruebas, 1 saltada —
-  incluye las del receptor, la unión, el enlace y este
-  servidor.
+- Suite completa del proyecto: 1329 pruebas, 1 saltada —
+  incluye las del receptor, la unión, el enlace, este
+  servidor y la capa de torneo (7 pruebas nuevas, con la
+  q* de la burbuja calculada a mano antes de correr:
+  0.4489 contra 0.4488 del código).
 - Auditorías HTTP reales contra el servidor: 9/9 en el
   candado (sin llave, llave ajena, ruta cerrada, llave
   correcta por encabezado y por cuerpo).
@@ -527,6 +573,12 @@ está en `docs/guia_red_privada.md`.
   declarada sin medir. El enchufe lo sirve y lo verifica;
   su calibración es trabajo pendiente, como manda la
   disciplina de la casa.
+- La capa ICM en Hold'em replica la puerta y los pisos
+  de Omaha en semántica no-limit con las mismas
+  constantes, **sin medición propia**; y su cuenta de
+  premio usa los stacks de la mesa como el campo (la
+  aproximación declarada de la capa: el campo completo
+  del torneo solo manda en la bandera de burbuja).
 
 ---
 
@@ -549,6 +601,7 @@ está en `docs/guia_red_privada.md`.
 | `feed_core.py` | El receptor del contrato: reconstruye la mano y pide el consejo. |
 | `feed_union.py` | La unión de varias pantallas sobre la misma mesa. |
 | `feed_keys.py` | La llave por pantalla y sus rechazos. |
+| `feed_icm.py` | La plomería de la capa ICM/burbuja en el enchufe (§3.8). |
 | `link_config.py` | El archivito de enlace de cada máquina (rol, dirección, pantalla, llave). |
 | `gear_core.py` | Las marchas por asiento. |
 | `hand_recorder.py` | El grabador de manos reales. |

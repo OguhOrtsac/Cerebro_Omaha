@@ -252,6 +252,12 @@ class _TableFeed:
         #: Regla de manos especiales declarada por la mesa en los
         #: snapshots (``special_hands``), tal cual llegó.
         self.special_hands: dict = {}
+        #: Bloque de torneo declarado por los snapshots (v2.10):
+        #: campo y premios del torneo en curso
+        #: (``players_remaining``, ``places_paid``,
+        #: ``prizes_buyins``), tal cual llegó. Es el dato que la
+        #: capa ICM / burbuja consume; sin bloque no hay capa.
+        self.tournament: dict | None = None
         #: Datos lentos por asiento, capturados de los snapshots
         #: (v2.5): identidad (player_id), estadísticas CRUDAS de la
         #: sala y estado (conectado/desconectado/sentado fuera).
@@ -328,6 +334,7 @@ class _TableFeed:
             "hand_kind": self.hand_kind,
             "hand_kind_raw": self.hand_kind_raw,
             "special_hands": self.special_hands,
+            "tournament": self.tournament,
             "players": {str(s): dict(p) for s, p in self.players.items()},
             "pattern_check": self.pattern_check,
             "hero_cards_known": bool(self.hero_cards),
@@ -464,7 +471,9 @@ class FeedHub:
         # Subida de nivel de torneo (v2.9): sin este cable, un
         # snapshot que declara otra ciega grande se rechaza como
         # siempre; con él, la declaración es un CAMBIO DE NIVEL
-        # que se aplica a la mesa antes de reconstruir la sesión.
+        # que se aplica a la mesa antes de reconstruir la sesión
+        # — solo si el formato efectivo es «torneo» y la ciega
+        # SUBE (corrección A-108; ver _validate_descriptor).
         self._set_big_blind_cb = set_big_blind
         self._advice_sims = advice_sims
         # Grabador de manos reales (observador puro, opcional):
@@ -1398,7 +1407,8 @@ class FeedHub:
     # snapshot — resincronización completa
     # ------------------------------------------------------------------
     def _validate_descriptor(self, table: dict, variant: str,
-                               event: dict) -> dict:
+                               event: dict,
+                               feed: _TableFeed | None = None) -> dict:
         """Valida el DESCRIPTOR DE MESA del snapshot (v2) y devuelve
         las partes declaradas (para el estado del enchufe y la UI).
 
@@ -1410,7 +1420,16 @@ class FeedHub:
         v2.9 un snapshot puede declarar la del nivel nuevo de un
         torneo y eso es un cambio de nivel que se aplica a la
         mesa (con el cable del anfitrión; sin él, el rechazo de
-        siempre). El formato y la ciega chica no viven en la
+        siempre), SOLO si se cumplen las DOS condiciones de la
+        corrección A-108: (1) el formato EFECTIVO es «torneo» — el
+        declarado en este snapshot si viene; si no viene, el ya
+        registrado en la sesión del enchufe para esta mesa
+        (``feed.declared``); si no hay ninguno, NO es torneo — y
+        (2) la ciega declarada es ESTRICTAMENTE MAYOR que la
+        vigente de la mesa (un nivel de torneo sube, nunca baja).
+        En cualquier otro caso con ciega distinta, el rechazo
+        SNAPSHOT_INVALIDO de siempre, sin tocar el estado. El
+        formato y la ciega chica no viven en la
         mesa: los declara el alimentador y quedan registrados
         tal cual. ``boards`` debe coincidir con
         el nº de boards de la variante de la mesa (2 en PLO5_DB /
@@ -1478,12 +1497,26 @@ class FeedHub:
                     f"La ciega grande del descriptor debe ser un "
                     f"número positivo; llegó {declared_bb!r}.")
             if _money(declared_bb) != _money(table["big_blind"]):
-                # Cambio de nivel (v2.9): en un torneo las ciegas
-                # SUBEN; un snapshot que declara la ciega del
-                # nivel nuevo no contradice la mesa — la pone al
-                # día — si el anfitrión sabe fijarla. Sin ese
-                # cable, el rechazo de siempre.
-                if self._set_big_blind_cb is None:
+                # Cambio de nivel (v2.9, corregido en A-108): en
+                # un torneo las ciegas SUBEN; un snapshot que
+                # declara la ciega del nivel nuevo no contradice
+                # la mesa — la pone al día — SOLO si el formato
+                # efectivo es «torneo» Y la ciega declarada es
+                # estrictamente mayor que la vigente, y el
+                # anfitrión sabe fijarla. Formato efectivo: el
+                # declarado en ESTE snapshot si viene; si no, el
+                # ya registrado en la sesión (feed.declared); si
+                # no hay ninguno, no es torneo. En cualquier otro
+                # caso (cash, formato no torneo o ciega que baja),
+                # el rechazo de siempre, sin tocar el estado.
+                effective_format = declared.get("format")
+                if effective_format is None and feed is not None:
+                    effective_format = feed.declared.get("format")
+                is_level_up = (
+                    self._set_big_blind_cb is not None
+                    and effective_format == "torneo"
+                    and _money(declared_bb) > _money(table["big_blind"]))
+                if not is_level_up:
                     raise FeedError(
                         "SNAPSHOT_INVALIDO",
                         f"El snapshot declara ciega grande "
@@ -1518,7 +1551,20 @@ class FeedHub:
     def _ev_snapshot(self, table_id: int, table: dict, feed: _TableFeed,
                      event: dict) -> dict:
         variant, hand_size, num_boards = self._table_variant(table)
-        declared = self._validate_descriptor(table, variant, event)
+        declared = self._validate_descriptor(table, variant, event, feed)
+
+        # Bloque de torneo (v2.10): la FORMA se valida aquí,
+        # antes de tocar estado — un bloque que no es objeto
+        # invalida el snapshot entero. El contenido (campo y
+        # premios) lo valida la capa al usarlo; un bloque
+        # incompleto simplemente no activa la capa.
+        bloque_torneo = event.get("tournament")
+        if bloque_torneo is not None and not isinstance(bloque_torneo, dict):
+            raise FeedError(
+                "DESCRIPTOR_INVALIDO",
+                f"«tournament» del snapshot debe ser un objeto "
+                f"con players_remaining, places_paid y "
+                f"prizes_buyins; llegó {bloque_torneo!r}.")
 
         seats_raw = event.get("seats")
         if not isinstance(seats_raw, list) or not seats_raw:
@@ -1614,6 +1660,12 @@ class FeedHub:
         special = event.get("special_hands")
         if isinstance(special, dict):
             feed.special_hands = dict(special)
+        if "tournament" in event:
+            # Dato lento de la mesa: el bloque nuevo REEMPLAZA
+            # al anterior (el campo cambia al caer jugadores);
+            # un null explícito lo retira.
+            feed.tournament = dict(bloque_torneo) \
+                if isinstance(bloque_torneo, dict) else None
         feed.players.update(players_capture)
         feed.known_cards = {}
         feed.hero_cards = []
@@ -2422,6 +2474,44 @@ class FeedHub:
                 int(table_id), target, table["seats"])
         decide_kwargs = (
             {"policy": gear_policy} if gear_policy is not None else {})
+        # Capa ICM / burbuja (v2.10): si la mesa es de torneo,
+        # el consejo pasa por decide_for_descriptor — la capa
+        # de torneo del programa local — con los stacks
+        # TOTALES de la mesa (detrás + lo aportado en la
+        # mano, que es lo que la cuenta ICM conserva). El
+        # contexto sale del bloque «tournament» del snapshot;
+        # sin bloque rige el contexto por defecto del modelo
+        # (ganador-se-lleva-todo: feed_icm.bloque_por_defecto).
+        # En mesa cash no hay descriptor y el consejo es el
+        # de siempre, bit a bit.
+        import feed_icm
+        from plo6_engine.tournament_brain import decide_for_descriptor
+
+        hero_total = float(hero_row["stack"]) \
+            + float(hero_row["hand_bet"])
+        opp_totales = tuple(
+            float(s["stack"]) + float(s["hand_bet"])
+            for s in snap["seats"]
+            if s["kind"] != "empty" and s["seat"] != target)
+        torneo_desc = feed_icm.descriptor_torneo(
+            _variant, feed.declared.get("format"), feed.tournament,
+            big_blind=float(snap["big_blind"]),
+            small_blind=feed.declared.get("sb"),
+            jugadores_mesa=len(occupied))
+
+        def _decide(st):
+            if torneo_desc is not None:
+                tdec = decide_for_descriptor(
+                    torneo_desc, st,
+                    hero_stack_chips=hero_total,
+                    opponent_stacks_chips=opp_totales,
+                    num_simulations=n_sims, seed=seed,
+                    **decide_kwargs)
+                if tdec is not None:
+                    return tdec
+            return decide(st, num_simulations=n_sims, seed=seed,
+                          **decide_kwargs)
+
         if partner_hands_list:
             import threading
 
@@ -2471,13 +2561,11 @@ class FeedHub:
 
             brain_module.simulate_equity = _wrapped
             try:
-                decision = decide(state, num_simulations=n_sims, seed=seed,
-                                  **decide_kwargs)
+                decision = _decide(state)
             finally:
                 brain_module.simulate_equity = original
         else:
-            decision = decide(state, num_simulations=n_sims, seed=seed,
-                              **decide_kwargs)
+            decision = _decide(state)
         ex = decision.explanation
         result = {
             "available": True,
@@ -2501,6 +2589,17 @@ class FeedHub:
                 "explanation": ex,
             },
         }
+        if ex.get("tournament") is not None:
+            result["tournament"] = {
+                **ex["tournament"],
+                "contexto": "declarado" if feed.tournament
+                else "por_defecto",
+            }
+        elif torneo_desc is not None:
+            result["tournament_note"] = (
+                "Mesa de torneo, pero la capa ICM no cubre "
+                "esta variante (doble board): consejo del "
+                "cerebro cash.")
         if self._gear_store is not None:
             from gear_core import gear_label
             result["gear"] = gear_id
@@ -2561,6 +2660,42 @@ class FeedHub:
         decision = decide_holdem(state, num_simulations=n_sims,
                                  seed=seed, profile=profile)
         ex = decision.explanation
+        action = decision.action.value
+        amount = decision.amount
+        # Capa ICM / burbuja (v2.10) en Hold'em: con el bloque
+        # de torneo declarado, la decisión cash pasa por la
+        # puerta y los pisos de la capa de torneo, replicados
+        # en semántica no-limit por feed_icm (la cuenta ICM y
+        # las constantes son las de tournament_brain). Sin
+        # bloque, la decisión es la cash de siempre, bit a bit.
+        import feed_icm
+
+        torneo_info = None
+        tctx = feed_icm.contexto(
+            "HOLDEM", feed.declared.get("format"), feed.tournament,
+            big_blind=float(snap["big_blind"]),
+            small_blind=feed.declared.get("sb"),
+            hero_total=float(hero_row["stack"])
+            + float(hero_row["hand_bet"]),
+            opp_totales=tuple(
+                float(s["stack"]) + float(s["hand_bet"])
+                for s in snap["seats"]
+                if s["kind"] != "empty" and s["seat"] != target),
+            jugadores_mesa=len(occupied))
+        if tctx is not None:
+            action, amount, torneo_info = feed_icm.puerta_icm_holdem(
+                action=action, amount=float(amount), ex=ex,
+                to_call=float(limits["to_call"]),
+                call_amount=float(limits["call_amount"]),
+                max_additional=float(hero_row["stack"]),
+                hero_behind=float(hero_row["stack"]),
+                hero_contrib=float(hero_row["hand_bet"]),
+                pot=float(snap["pot_total"]),
+                tctx=tctx)
+            torneo_info["contexto"] = "declarado" \
+                if feed.tournament else "por_defecto"
+            ex = dict(ex)
+            ex["tournament"] = torneo_info
         result = {
             "available": True,
             "seat": target,
@@ -2578,11 +2713,13 @@ class FeedHub:
             "bet_limit": ex["bet_limit"],
             "holdem_profile": profile,
             "decision": {
-                "action": decision.action.value,
-                "amount": decision.amount,
+                "action": action,
+                "amount": amount,
                 "explanation": ex,
             },
         }
+        if torneo_info is not None:
+            result["tournament"] = torneo_info
         if self._gear_store is not None:
             from gear_core import gear_label
             result["gear"] = gear_id

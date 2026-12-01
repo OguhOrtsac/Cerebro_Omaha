@@ -74,6 +74,22 @@ Rutas hermanas, por si el emisor las ocupa:
   `blind_level_changed`. Sin ese snapshot, el cerebro
   seguiría leyendo la mano con la ciega del nivel con el
   que se creó la mesa.
+- **El campo y los premios del torneo (v2.10, la capa
+  ICM):** para que el consejo use la estrategia de torneo
+  (puerta ICM, burbuja, pisos de stack corto), el
+  `snapshot` de una mesa de torneo puede traer el bloque
+  `"tournament": {"players_remaining": 4, "places_paid": 3,
+  "prizes_buyins": [3.0, 1.8, 1.2]}` — cuántos quedan en
+  TODO el torneo, cuántos cobran y el premio por lugar en
+  buy-ins. Es un dato lento: cada snapshot que lo trae lo
+  reemplaza, así que vuélvelo a mandar cuando caiga un
+  jugador. Sin el bloque, el cerebro aplica su contexto
+  por defecto (ganador-se-lleva-todo) y lo marca
+  `contexto: "por_defecto"` en el consejo; con el bloque,
+  `contexto: "declarado"` y la cuenta ICM viaja en
+  `tournament.icm` del consejo. La capa cubre Omaha de
+  board sencillo y Hold'em; en doble board el consejo es
+  el de cash, declarado.
 - La mesa debe existir en el programa, creada con la variante
   y la ciega grande de la partida, y su interruptor de fuente
   debe estar en **`externa`** (se mueve en la pantalla del

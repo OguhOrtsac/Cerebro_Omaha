@@ -184,7 +184,9 @@ cambia frente a Omaha, completo:
   grande de la mesa es su nivel vigente, y un snapshot
   entre manos que declara la ciega nueva la aplica como
   cambio de nivel (`blind_level_changed` en el detalle
-  del acuse) en vez de rebotar como contradicción. Lo
+  del acuse) en vez de rebotar como contradicción — solo
+  con formato «torneo» y solo si la ciega SUBE (precisión
+  A-108, sección 5.1). Lo
   que el enchufe NO trae — para ninguna variante — es la
   capa de estrategia de torneo (ICM, burbuja): el consejo
   es el del cerebro de cash con los stacks y el nivel
@@ -195,6 +197,58 @@ cambia frente a Omaha, completo:
 (Regresión: `tests/test_feed_holdem.py`, 12 tests;
 auditoría HTTP real contra el servidor standalone con
 una mesa HOLDEM: 7/7, incluido el shove del rival.)
+
+**Actualización v2.10 (2026-11-30, pedido del Ingeniero:
+la capa ICM y la burbuja).** Lo que la v2.9 declaró fuera
+— la estrategia de torneo — entra en esta versión, para
+Omaha de board sencillo (PLO5/PLO6) y para Hold'em:
+
+- **El dato que faltaba viaja en el snapshot**: el bloque
+  `tournament` con `players_remaining` (cuántos quedan en
+  TODO el torneo), `places_paid` (cuántos cobran) y
+  `prizes_buyins` (premio por lugar, en buy-ins: p. ej.
+  `[3.0, 1.8, 1.2]`). Es un dato lento de la mesa, como
+  `special_hands`: cada snapshot que lo trae lo REEMPLAZA
+  (el campo cambia al caer un jugador — re-decláralo en el
+  snapshot siguiente a cada eliminación); un `null`
+  explícito lo retira; si no es un objeto, el snapshot se
+  rechaza (`DESCRIPTOR_INVALIDO`). Queda visible en el
+  estado del enchufe como `feed.tournament`.
+- **Con el bloque, el consejo pasa por la capa de torneo**
+  (la misma del programa local, `tournament_brain`): la
+  **puerta ICM de igualar** (si igualar compromete ≥40%
+  del stack o es all-in, el precio se juzga en equity de
+  premio: el consejo trae `tournament.icm` con `q_star`,
+  `pot_odds`, `commit_frac` y `bubble`), el **piso de
+  empuje** (≤12 BB) y el de **desesperación** (≤4 BB). El
+  consejo lo declara en `tournament` (tier, ajustes y la
+  cuenta) con `contexto: "declarado"`.
+- **Sin bloque, el modelo de torneo sigue funcional**
+  (decisión del Ingeniero): rige un contexto por defecto
+  ganador-se-lleva-todo sobre la mesa — premio único, con
+  lo que q* se reduce exactamente a las pot odds (la
+  puerta no aprieta) y los pisos quedan armados con los
+  stacks reales. El consejo lo marca
+  `contexto: "por_defecto"`. En mesa de cash no hay capa
+  en ningún caso.
+- **Doble board**: la capa no lo cubre (la interfaz de la
+  capa es de board sencillo); una mesa *_DB de torneo se
+  aconseja con el cerebro cash y el consejo lo declara en
+  `tournament_note`. El modo pozo o fold tampoco pasa por
+  la capa: su cuenta es la del formato.
+- **Aproximación declarada** (la de la capa local): la
+  equity de premio se calcula con los stacks DE LA MESA
+  como el campo; `players_remaining`/`places_paid`
+  mandan en la bandera de burbuja. Las constantes de la
+  capa se midieron en el modo torneo local de PLO5; en
+  Hold'em la puerta y los pisos se replican en semántica
+  no-limit con las mismas constantes y la misma cuenta,
+  sin medición propia todavía.
+
+(Regresión: `tests/test_feed_icm.py`, 7 tests — la burbuja
+de Omaha y la de Hold'em foldean por ICM lo que las pot
+odds igualan, con la q* calculada a mano antes de correr:
+0.4489 contra 0.4488 del código en Omaha.)
 
 ---
 
@@ -349,7 +403,15 @@ el **nivel vigente**: desde v2.9, si tu snapshot declara OTRA
 ciega grande, no es una contradicción sino la **subida de nivel
 de un torneo** — el programa la aplica a la mesa, el acuse lo
 confirma con `blind_level_changed: {from, to}` en el detalle, y la
-sesión y el cerebro leen el nivel nuevo desde esa mano. Manda el
+sesión y el cerebro leen el nivel nuevo desde esa mano.
+Precisión (corrección A-108): el cambio de nivel SOLO procede si
+el formato efectivo es **«torneo»** (el declarado en ese snapshot,
+o el ya registrado en la sesión si el snapshot no lo declara) **y**
+la ciega nueva es **estrictamente mayor** que la vigente — un
+nivel de torneo solo sube. En cualquier otro caso (mesa de cash, o
+una ciega que baja), una ciega grande distinta de la de la mesa es
+la contradicción de siempre: `SNAPSHOT_INVALIDO` sin tocar el
+estado. Manda el
 snapshot de cambio de nivel ENTRE manos (con `hand: null`), como
 llega en la mesa real. El formato y la
 ciega chica no viven en la mesa creada: los declara tu snapshot y
@@ -1132,7 +1194,10 @@ Checklist exacta; con esto tu alimentador y el programa se entienden:
       la mesa creada: si contradice su variante,
       el snapshot se rechaza sin tocar el estado. En un torneo,
       al subir el nivel manda un snapshot entre manos con la
-      ciega nueva: es un cambio de nivel y se aplica (v2.9).
+      ciega nueva: es un cambio de nivel y se aplica (v2.9) —
+      solo en formato «torneo» y solo si la ciega sube; en cash,
+      o si la ciega baja, la contradicción se rechaza con
+      `SNAPSHOT_INVALIDO` (precisión A-108).
 - [ ] **El interruptor de esa mesa en `externa`** antes de empujar el
       primer evento.
 - [ ] **HTTP/JSON a `127.0.0.1:8765`** (o el puerto/host de tu
