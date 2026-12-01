@@ -26,7 +26,9 @@ internos. Las mutaciones pasan SOLO por los métodos de esta clase y
 de ``TableSession``: no hay atajos.
 
 Las variantes son las del motor de mesa: ``PLO5``, ``PLO6`` y sus
-doble board (``PLO5_DB`` / ``PLO6_DB``).
+doble board (``PLO5_DB`` / ``PLO6_DB``), y ``HOLDEM`` (Texas
+Hold'em, 2 cartas, un board, no-limit por defecto) desde la
+integración del enchufe v2.9 (2026-11-30).
 """
 
 from __future__ import annotations
@@ -40,7 +42,8 @@ _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_TABLES_DB_PATH = _PROJECT_ROOT / "data" / "tables.sqlite"
 
 #: Variantes válidas de una mesa (las del banco ``table.py``).
-VARIANTS: tuple[str, ...] = ("PLO5", "PLO6", "PLO5_DB", "PLO6_DB")
+VARIANTS: tuple[str, ...] = ("PLO5", "PLO6", "PLO5_DB", "PLO6_DB",
+                             "HOLDEM")
 
 #: Cartas en mano por variante.
 HAND_SIZE_BY_VARIANT: dict[str, int] = {
@@ -48,6 +51,7 @@ HAND_SIZE_BY_VARIANT: dict[str, int] = {
     "PLO5_DB": 5,
     "PLO6": 6,
     "PLO6_DB": 6,
+    "HOLDEM": 2,
 }
 
 SEATS_PER_TABLE = 6
@@ -449,6 +453,21 @@ class TableStore:
         self._conn.execute(
             "UPDATE seats SET stack_bb = ? WHERE table_id = ? AND seat = ?",
             (clean_stack, table_id, seat_no),
+        )
+        self._touch(table_id)
+        self._conn.commit()
+        return self.get_table(table_id)
+
+    def set_big_blind(self, table_id: int, big_blind: float) -> dict:
+        """Fija la ciega grande de la mesa (subida de nivel de un
+        torneo, v2.9): la mesa nace con la ciega del nivel inicial
+        y el nivel vigente es un dato suyo que puede cambiar
+        entre manos; la sesión lo lee al construirse."""
+        self.get_table(table_id)
+        clean_bb = _clean_big_blind(big_blind)
+        self._conn.execute(
+            "UPDATE tables SET big_blind = ? WHERE id = ?",
+            (clean_bb, table_id),
         )
         self._touch(table_id)
         self._conn.commit()

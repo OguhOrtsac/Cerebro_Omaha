@@ -180,6 +180,13 @@ class HoldemDecisionState:
     big_blind: float = 1.0
     position: str | None = None
     bet_limit: str = BET_LIMIT_NO_LIMIT
+    #: Cartas conocidas FUERA del mazo que no contienden: las de
+    #: los compañeros de equipo (integración del enchufe, v2.9).
+    #: El cerebro de Hold'em no tiene capa de equipo — no lee las
+    #: manos de los socios como manos — pero sus cartas no pueden
+    #: estar ni en un rival ni en el board, y salen del mazo de la
+    #: simulación. Vacío = el comportamiento de siempre.
+    dead_cards: Sequence[CardLike] = ()
 
 
 @dataclass(frozen=True)
@@ -303,7 +310,9 @@ def decide_holdem(
     _validate_state(state)
     hand = validate_holdem_hole(as_cards(state.hand), context="la mano del héroe")
     board = validate_holdem_board(as_cards(state.board), context="el board")
-    ensure_no_duplicates(list(hand) + list(board), "mano + board del estado")
+    dead = as_cards(state.dead_cards)
+    ensure_no_duplicates(list(hand) + list(board) + list(dead),
+                         "mano + board + cartas muertas del estado")
 
     street = street_of([len(board)])
     result = simulate_holdem_equity(
@@ -312,6 +321,7 @@ def decide_holdem(
         num_simulations=num_simulations,
         seed=seed,
         unknown_opponents=state.num_opponents,
+        dead_cards=dead,
     )
     hero = result.players[0]
     equity = hero.equity
@@ -410,6 +420,7 @@ def decide_holdem(
         "num_simulations": num_simulations,
         "seed": seed,
         "num_opponents": state.num_opponents,
+        "dead_cards": [str(c) for c in dead],
     }
 
     def finish(action: Action, amount: float, reason: str) -> Decision:

@@ -54,6 +54,26 @@ Rutas hermanas, por si el emisor las ocupa:
 
 ## 3. Antes del primer evento
 
+- **Texas Hold'em (v2.9):** una mesa creada con la variante
+  `"HOLDEM"` se alimenta con ESTE MISMO protocolo, sin
+  traducir nada: los mismos seis eventos y la misma
+  convención de montos. Solo cambian tres cosas: el
+  `snapshot` declara `variant: "HOLDEM"` (con `boards: 1`),
+  el `hero_cards` trae **2 cartas**, y la mesa es
+  **no-limit** — una subida all-in de cualquier jugador se
+  reporta tal cual (el receptor la acepta; no hay tope
+  pot-limit que la rechace). El consejo que vuelve es el
+  del cerebro de Hold'em y trae `variant: "HOLDEM"` y
+  `bet_limit: "NO_LIMIT"`. Bomba y pozo o fold se
+  etiquetan igual que en Omaha.
+- **Torneo (MTT), cualquier variante:** declara
+  `format: "torneo"` en el `snapshot` y alimenta igual
+  que cash. Cuando las ciegas suban de nivel, manda un
+  `snapshot` ENTRE manos con la `bb` nueva: el cerebro la
+  aplica como cambio de nivel y el acuse lo confirma con
+  `blind_level_changed`. Sin ese snapshot, el cerebro
+  seguiría leyendo la mano con la ciega del nivel con el
+  que se creó la mesa.
 - La mesa debe existir en el programa, creada con la variante
   y la ciega grande de la partida, y su interruptor de fuente
   debe estar en **`externa`** (se mueve en la pantalla del
@@ -131,7 +151,7 @@ foto (`GET /api/feed/state`, bloque `feed.union`).
 |---|---|---|
 | `snapshot` | Abre la sesión y resincroniza; puede llegar en cualquier momento y sustituye todo lo anterior | `seats`: el elenco completo `{seat, kind, name, stack}` con exactamente un `kind: "yo"`. Recomendado el descriptor completo: `variant`, `boards`, `format`, `sb`, `bb`. Si hay mano en curso, `hand` con la mano entera (ver el contrato); si no, `hand: null`. Opcionales (v2.5): `special_hands` con la regla de manos especiales de la mesa, y en cada asiento `player_id`, `stats` (crudas, como las muestra la sala) y `status` — el receptor ya los captura y los guarda |
 | `hand_start` | Empieza una mano | `hand_id`, `button` (asiento del botón). Opcional (v2.5): `hand_kind` — `"normal"`, `"bomba"` o `"pozo_fold"`, según la regla que la sala anuncia para ESA mano. El receptor ya lo lee: con `"pozo_fold"` el consejo del flop es binario (pagar el pozo o foldear, punto 8). Si la mesa es TODA de un tipo (todas bomba, p. ej.), declárelo una vez en el `snapshot` con `special_hands: {"bomba": {"every": 1}}` y las manos sin etiqueta heredan el tipo |
-| `hero_cards` | Las cartas del jugador de esta pantalla; **antes de su primera acción** (un posteo de ciega también es acción suya) | `hand_id`, `cards` (5 en PLO5, 6 en PLO6) |
+| `hero_cards` | Las cartas del jugador de esta pantalla; **antes de su primera acción** (un posteo de ciega también es acción suya) | `hand_id`, `cards` (5 en PLO5, 6 en PLO6, **2 en HOLDEM**) |
 | `board` | Llegan las cartas de una calle | `hand_id`, `street` (`flop`/`turn`/`river`), `cards` con SOLO las cartas nuevas (3/1/1). En doble board: `boards` con las dos listas de cartas nuevas, `[[...],[...]]` |
 | `action` | Una acción de un asiento, en el orden de la mesa, una por turno — posteos de ciegas incluidos | `hand_id`, `seat`, `action` (`fold`/`check`/`call`/`bet`/`raise`/`post`), `amount` según la convención del punto 6 |
 | `hand_end` | Cierra la mano | `hand_id`, `winners` (lista de asientos que se llevan el bote) |

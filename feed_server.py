@@ -153,6 +153,14 @@ def _set_stacks(table_id, stacks):
         store.close()
 
 
+def _set_big_blind(table_id, big_blind):
+    store = _open_store()
+    try:
+        store.set_big_blind(int(table_id), float(big_blind))
+    finally:
+        store.close()
+
+
 def _bump(table_id):
     store = _open_store()
     try:
@@ -190,6 +198,7 @@ _FEED = FeedHub(
     bump=_bump,
     reseat=_reseat,
     set_stacks=_set_stacks,
+    set_big_blind=_set_big_blind,
     config_path=os.environ.get("PLO6_FEED_CONFIG")
     or (DATA_DIR / "feed_config.json"),
     log_path=os.environ.get("PLO6_FEED_LOG")

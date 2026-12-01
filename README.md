@@ -62,9 +62,12 @@ ocho hechos:
    por pantalla, amarrada a su pantalla; sin ella no entra
    ni un evento. El archivo de llaves se genera dentro de
    la caja y NUNCA está en este repositorio.
-8. **Estado al 2026-11-30**: contrato del enchufe v2.8,
+8. **Estado al 2026-11-30**: contrato del enchufe v2.9
+   (con Hold'em integrado: el enchufe también espera
+   mesas `HOLDEM`, de 2 cartas y no-limit, y las aconseja
+   su propio cerebro),
    corte del servidor verificado por equivalencia contra
-   el programa completo, suite de 1310 pruebas (1
+   el programa completo, suite de 1322 pruebas (1
    saltada). Lo que falta está declarado en §9, no
    escondido.
 
@@ -131,9 +134,16 @@ El cerebro propiamente dicho, sin red ni pantallas:
   de rival (ROCA/SELECTIVO/SUELTO/MUY_SUELTO ×
   PAGADOR/AGRESIVO/PASIVO) con la que el cerebro ajusta su
   lectura por tipo y por tamaño de apuesta enfrentado.
-- El resto del paquete (torneo, Hold'em, Mata Ases) viaja
-  porque el motor es uno solo, pero **este servidor no lo
-  sirve**: aquí solo corre el enchufe de Omaha cash.
+- `holdem.py` / `holdem_brain.py` / `holdem_table.py` —
+  el cerebro de **Texas Hold'em** (v1): equity de Hold'em
+  (mejor 5 de 7), preflop en escala relativa y postflop en
+  pot odds + margen, no-limit o pot-limit. Desde el
+  contrato v2.9 el enchufe también sigue mesas HOLDEM y
+  este cerebro las aconseja (ver §3.7).
+- El resto del paquete (torneo, Mata Ases) viaja porque
+  el motor es uno solo, pero **este servidor no lo
+  sirve**: aquí corre el enchufe de Omaha cash y de
+  Hold'em.
 
 ### 1.2 El receptor — `app_local/` (solo las piezas del enchufe)
 
@@ -209,7 +219,7 @@ que tenerla sin medir.
 
 ---
 
-## 3. Los datos que espera (el contrato del enchufe, v2.8)
+## 3. Los datos que espera (el contrato del enchufe, v2.9)
 
 El detalle normativo vive en `docs/` (en especial
 `docs/conexion_emisor.md`, la especificación para quien
@@ -329,6 +339,40 @@ reconstruir después.
 - Interpretaciones del emisor: el emisor reporta lo que la
   sala muestra, con sus rótulos; interpretar es de este
   lado.
+
+### 3.7 Texas Hold'em (v2.9)
+
+El mismo enchufe espera mesas de Hold'em: la mesa se crea
+con la variante `"HOLDEM"` y se alimenta con los mismos
+seis eventos y la misma convención de montos. Cambia lo
+del juego, nada del transporte:
+
+- `hero_cards` trae **2 cartas**; el board es el de
+  siempre (3/1/1) y la mano es la mejor 5 de 7.
+- La mesa es **NO-LIMIT por defecto**: la sesión acepta
+  subidas por encima del tope pot-limit (el shove entra
+  tal cual) y lo expone como `bet_limit` en su foto. Una
+  mesa pot-limit de Hold'em se declara al crearla.
+- El consejo lo da el **cerebro de Hold'em**
+  (`holdem_brain`), con su estado propio; el ack trae
+  `variant: "HOLDEM"`, `bet_limit` y `holdem_profile`.
+- Los compañeros no son oponentes para ese cerebro: sus
+  cartas conocidas entran como **cartas muertas** de la
+  simulación (fuera del mazo: ni rivales ni board).
+- La marcha del asiento se traduce a su perfil (fotos
+  base → EQUILIBRADO; fotos sueltas → AGRESIVO),
+  declarado sin medir, como ese cerebro entero (v1).
+- Bomba y pozo o fold se etiquetan igual; el pozo
+  calcula su cuenta con la equity de Hold'em.
+- **Torneo (MTT)**: con `format: "torneo"` la mesa se
+  sigue igual que cash, en Hold'em y en Omaha. La
+  **subida de nivel** se aplica por snapshot: la ciega
+  grande de la mesa es su nivel vigente y un snapshot
+  entre manos con la ciega nueva la cambia (el acuse lo
+  confirma con `blind_level_changed`). La capa de
+  estrategia de torneo (ICM, burbuja) NO vive en el
+  enchufe para ninguna variante: el consejo es el de
+  cash con los stacks y el nivel reales.
 
 ---
 
@@ -450,14 +494,14 @@ está en `docs/guia_red_privada.md`.
 
 ## 8. Estado y verificación (al 2026-11-30)
 
-- Contrato del enchufe: **v2.8** (alias de campos, tipos
+- Contrato del enchufe: **v2.9** (alias de campos, tipos
   de mano, modo pozo, unión multipantalla, datos lentos,
-  llave por pantalla).
+  llave por pantalla y mesas HOLDEM con su cerebro).
 - El corte del servidor se verificó por EQUIVALENCIA
   contra el programa completo: la misma corriente de
   eventos produce en los dos el mismo consejo (acción,
   monto y equity) y la misma foto final de la mano.
-- Suite completa del proyecto: 1310 pruebas, 1 saltada —
+- Suite completa del proyecto: 1322 pruebas, 1 saltada —
   incluye las del receptor, la unión, el enlace y este
   servidor.
 - Auditorías HTTP reales contra el servidor: 9/9 en el
@@ -476,6 +520,13 @@ está en `docs/guia_red_privada.md`.
   pagan) y su margen de 0.03 están declarados en cada
   explicación, listos para medirse y ajustarse con datos
   reales.
+- El cerebro de Hold'em es una **v1 sin medir en bancos**
+  (porta la filosofía del de Omaha; sus desplazamientos
+  por posición vienen de Omaha sin medir en Hold'em) y la
+  traducción de marchas a sus perfiles también está
+  declarada sin medir. El enchufe lo sirve y lo verifica;
+  su calibración es trabajo pendiente, como manda la
+  disciplina de la casa.
 
 ---
 
@@ -507,9 +558,11 @@ está en `docs/guia_red_privada.md`.
 en `cards.py`, `evaluator.py` y `simulator.py`; el equipo
 en `team_policy.py`, `team.py` y `trio_coord.py`; los
 tipos de rival en `opponents.py` y `brain_opponents.py`;
-la mesa y su estado en `tables.py` y `table_session.py`.
-El resto del paquete (torneo, Hold'em, Mata Ases) viaja
-porque el motor es uno solo; este servidor no lo sirve.
+la mesa y su estado en `tables.py` y `table_session.py`;
+el cerebro de Hold'em en `holdem_brain.py`, con su equity
+en `holdem.py`. El resto del paquete (torneo, Mata Ases)
+viaja porque el motor es uno solo; este servidor no lo
+sirve.
 
 **`data/`:** `gear_defaults.json` — las marchas firmadas
 del equipo. Los demás archivos de datos (mesas, manos,

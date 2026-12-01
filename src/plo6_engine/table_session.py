@@ -40,6 +40,15 @@ cruce que compara ambas implementaciones en una rejilla de estados):
   all-in por su resto; se declara en el detalle y NO actualiza el
   tamaño de la última subida (no reabre la acción).
 
+Límite de apuesta (integración Hold'em del enchufe, v2.9,
+2026-11-30): la sesión lee ``bet_limit`` del dict de la mesa si
+viene declarado; sin declaración, Omaha es ``POT_LIMIT`` (la
+fórmula de arriba, intacta) y Hold'em es ``NO_LIMIT``: el
+incremento máximo de la subida pasa a ser el stack (hasta el
+all-in) y todo lo demás — mínimos, all-in corto, capas — queda
+igual. Sin este paso, una subida no-limit de un rival (un shove
+por encima del tope pot-limit) no se podía ni registrar.
+
 Todo el dinero se maneja en ciegas grandes (BB) con redondeo a
 centavos (2 decimales) en cada mutación: la conservación de fichas
 (stacks + bote + aportaciones = total inicial) es exacta al centavo
@@ -147,6 +156,20 @@ class TableSession:
         """
         self.table_id: int = int(table["id"])
         self.variant: str = table["variant"]
+        # Límite de apuesta de la mesa (integración Hold'em del
+        # enchufe, v2.9): el dict de la mesa puede declararlo en
+        # ``bet_limit``; sin declaración, Omaha es POT_LIMIT y
+        # Hold'em es NO_LIMIT. Solo cambia el TOPE de la subida
+        # en legal_limits (no-limit = hasta el all-in); el mínimo
+        # y todo lo demás son los mismos.
+        _declared_limit = str(table.get("bet_limit") or "") \
+            .strip().upper()
+        if _declared_limit in ("NO_LIMIT", "POT_LIMIT"):
+            self.bet_limit: str = _declared_limit
+        elif self.variant == "HOLDEM":
+            self.bet_limit = "NO_LIMIT"
+        else:
+            self.bet_limit = "POT_LIMIT"
         bb = _money(float(table.get("big_blind") or BIG_BLIND))
         self.big_blind: float = bb if bb > 0 else BIG_BLIND
         self._seats: dict[int, _Seat] = {}
@@ -451,7 +474,9 @@ class TableSession:
     # ------------------------------------------------------------------
     def legal_limits(self, seat: int) -> dict:
         """Límites legales del asiento ahora (fórmula pot-limit del
-        proyecto; ver el docstring del módulo)."""
+        proyecto; ver el docstring del módulo). En una mesa
+        NO_LIMIT (Hold'em) el incremento máximo es el stack: la
+        subida puede llegar hasta el all-in."""
         st = self._seat(seat)
         to_call = _money(max(0.0, self.current_bet - st.street_bet))
         call_amount = _money(min(to_call, st.stack))
@@ -466,6 +491,8 @@ class TableSession:
         else:
             min_increment = self.big_blind
             max_increment = self.pot_total
+        if self.bet_limit == "NO_LIMIT":
+            max_increment = st.stack
         max_additional = _money(min(st.stack, call_amount + max_increment))
         max_raise_to = _money(st.street_bet + max_additional)
         min_raise_to = _money(st.street_bet + call_amount + min_increment)
@@ -585,7 +612,8 @@ class TableSession:
         all_in_to = float(limits["all_in_to"])
         if total > max_raise_to:
             raise TableSessionError(
-                f"Subida a {total:.2f} ilegal: el máximo pot-limit en este "
+                f"Subida a {total:.2f} ilegal: el máximo "
+                f"({self.bet_limit.lower().replace('_', '-')}) en este "
                 f"spot es {max_raise_to:.2f} (bote {self.pot_total:.2f}, por "
                 f"igualar {limits['to_call']:.2f}, stack {st.stack:.2f})."
             )
@@ -1050,6 +1078,7 @@ class TableSession:
         return {
             "table_id": self.table_id,
             "variant": self.variant,
+            "bet_limit": self.bet_limit,
             "hand_number": self.hand_number,
             "hand_active": self.hand_active,
             "street_index": self.street_index,

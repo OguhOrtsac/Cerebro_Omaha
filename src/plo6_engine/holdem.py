@@ -183,12 +183,18 @@ def simulate_holdem_equity(
     num_simulations: int = 1000,
     seed: int | None = None,
     unknown_opponents: int = 0,
+    dead_cards: Sequence[CardLike] = (),
 ) -> HoldemSimulationResult:
     """Equity Monte Carlo de Hold'em para las manos conocidas (2 cartas).
 
     ``board`` puede traer 0, 3, 4 o 5 cartas conocidas y se completa
     al azar desde el mazo restante. ``unknown_opponents`` reparte
     además ese número de manos aleatorias de 2 cartas por simulación.
+    ``dead_cards`` (integración del enchufe, v2.9) son cartas
+    conocidas que están FUERA del mazo sin contender — las de los
+    compañeros de equipo: ni un rival puede tenerlas ni pueden
+    salir en el board. Sin ``dead_cards`` el resultado es el de
+    siempre, bit a bit.
     Misma disciplina que ``simulator.simulate_equity``: las cartas
     conocidas se respetan siempre y los empates parten su fracción.
     """
@@ -214,9 +220,14 @@ def simulate_holdem_equity(
         as_cards(board) if board is not None else (), context="el board"
     )
 
+    dead = as_cards(dead_cards)
+    ensure_no_duplicates(list(dead), "las cartas muertas")
+
     all_known: list[Card] = [c for h in known_hands for c in h]
     all_known.extend(board_cards)
-    ensure_no_duplicates(all_known, "todas las cartas conocidas (manos + board)")
+    all_known.extend(dead)
+    ensure_no_duplicates(
+        all_known, "todas las cartas conocidas (manos + board + muertas)")
 
     used = set(all_known)
     remaining_cards: list[Card] = [c for c in FULL_DECK if c not in used]

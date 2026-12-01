@@ -72,6 +72,28 @@ PLO5_DB). ``VARIANTE_NO_SOPORTADA`` queda SOLO para variantes
 fuera del motor (p. ej. ``PLO7``) o conteos de boards que la
 mesa no sigue. Sin tocar ningún parámetro del cerebro: las
 candidatas DB medidas quedaron en 0 y así siguen.
+
+v2.9 (2026-11-30, pedido del Ingeniero: «no pusiste en el
+enchufe lo de Hold'em»): el receptor sigue también mesas
+**HOLDEM** (Texas Hold'em): 2 cartas, un board, NO-LIMIT
+(la sesión de la mesa trae el límite: ``TableSession``
+deriva ``bet_limit`` de la variante — sin este paso un
+shove no-limit ni siquiera se podía registrar, porque la
+sesión validaba todo contra el tope pot-limit). El consejo
+de una mesa HOLDEM lo da SU cerebro
+(``holdem_brain.decide_holdem``) por la rama
+``_holdem_advice``: estado propio, rivales = solo asientos
+«rival», y las cartas de los compañeros como CARTAS
+MUERTAS de la simulación (ese cerebro no tiene capa de
+equipo; ``simulate_holdem_equity`` y
+``HoldemDecisionState`` aceptan ``dead_cards`` desde esta
+versión, vacío = bit a bit lo de siempre). La marcha del
+asiento se traduce a su perfil con
+``HOLDEM_PROFILE_BY_GEAR`` (declarado SIN MEDIR, como el
+cerebro de Hold'em entero: una v1 que porta la filosofía
+del de Omaha). El modo pozo calcula su equity con el
+simulador de la variante de la mesa. Regresión:
+``tests/test_feed_holdem.py``.
 """
 
 from __future__ import annotations
@@ -104,8 +126,24 @@ MODES = (MODE_MANUAL, MODE_PRUEBA, MODE_EXTERNA)
 
 #: Variantes que el enchufe sigue: PLO5 y PLO6 de board sencillo
 #: y, desde la integración v2.3 (2026-11-09), también PLO5_DB y
-#: PLO6_DB de DOBLE board (cash y torneo en las cuatro).
-FEED_VARIANTS = ("PLO5", "PLO6", "PLO5_DB", "PLO6_DB")
+#: PLO6_DB de DOBLE board (cash y torneo en las cuatro). Desde
+#: v2.9 (2026-11-30), también HOLDEM (Texas Hold'em, 2 cartas,
+#: un board, no-limit): el consejo lo da el cerebro de Hold'em
+#: (``holdem_brain.decide_holdem``), no el de Omaha.
+FEED_VARIANTS = ("PLO5", "PLO6", "PLO5_DB", "PLO6_DB", "HOLDEM")
+
+#: La marcha del asiento traducida al perfil del cerebro de
+#: Hold'em (v2.9, declarado SIN MEDIR: las marchas se firmaron
+#: para Omaha; en Hold'em la foto suelta se lee como el perfil
+#: AGRESIVO del cerebro de Hold'em y las fotos base como su
+#: EQUILIBRADO). Sin almacén de marchas, Hold'em aconseja con
+#: su EQUILIBRADO, que es el default de ese cerebro.
+HOLDEM_PROFILE_BY_GEAR = {
+    "BASE_C1": "EQUILIBRADO",
+    "BASE": "EQUILIBRADO",
+    "SUELTO": "AGRESIVO",
+    "MUY_SUELTO": "AGRESIVO",
+}
 
 
 def num_boards_for_variant(variant) -> int:
@@ -413,6 +451,7 @@ class FeedHub:
 
     def __init__(self, *, get_table, get_session, reset_session, get_photo,
                  bump=None, reseat=None, set_stacks=None,
+                 set_big_blind=None,
                  config_path=None, advice_sims: int = 300,
                  log_path=None, hand_recorder=None, gear_store=None) -> None:
         self._get_table = get_table
@@ -422,6 +461,11 @@ class FeedHub:
         self._bump = bump
         self._reseat_cb = reseat
         self._set_stacks_cb = set_stacks
+        # Subida de nivel de torneo (v2.9): sin este cable, un
+        # snapshot que declara otra ciega grande se rechaza como
+        # siempre; con él, la declaración es un CAMBIO DE NIVEL
+        # que se aplica a la mesa antes de reconstruir la sesión.
+        self._set_big_blind_cb = set_big_blind
         self._advice_sims = advice_sims
         # Grabador de manos reales (observador puro, opcional):
         # docs/manos_reales.md. Sin grabador, el enchufe es el de
@@ -1359,12 +1403,16 @@ class FeedHub:
         las partes declaradas (para el estado del enchufe y la UI).
 
         REGLA (documentada en docs/enchufe.md §5.1): la mesa se crea
-        en el programa y su variante y su ciega grande MANDAN — el
-        descriptor los DECLARA y debe coincidir con ellos; si
-        contradice la mesa, el snapshot se rechaza
-        (SNAPSHOT_INVALIDO) sin tocar el estado. El formato y la
-        ciega chica no viven en la mesa: los declara el alimentador
-        y quedan registrados tal cual. ``boards`` debe coincidir con
+        en el programa y su variante MANDA — el descriptor la
+        DECLARA y debe coincidir con ella; si la contradice, el
+        snapshot se rechaza (SNAPSHOT_INVALIDO) sin tocar el
+        estado. La ciega grande manda como NIVEL VIGENTE: desde
+        v2.9 un snapshot puede declarar la del nivel nuevo de un
+        torneo y eso es un cambio de nivel que se aplica a la
+        mesa (con el cable del anfitrión; sin él, el rechazo de
+        siempre). El formato y la ciega chica no viven en la
+        mesa: los declara el alimentador y quedan registrados
+        tal cual. ``boards`` debe coincidir con
         el nº de boards de la variante de la mesa (2 en PLO5_DB /
         PLO6_DB, 1 en el resto): un conteo distinto es un descriptor
         que declara otra mesa → VARIANTE_NO_SOPORTADA. Los montos
@@ -1379,8 +1427,8 @@ class FeedHub:
                     "VARIANTE_NO_SOPORTADA",
                     f"El descriptor declara variante "
                     f"{declared_variant!r} y el enchufe solo sigue "
-                    "PLO5, PLO6, PLO5_DB y PLO6_DB (board sencillo y "
-                    "doble board; cash y torneo).")
+                    "PLO5, PLO6, PLO5_DB, PLO6_DB y HOLDEM (board "
+                    "sencillo y doble board; cash y torneo).")
             if declared_variant != variant:
                 raise FeedError(
                     "SNAPSHOT_INVALIDO",
@@ -1424,18 +1472,37 @@ class FeedHub:
                     "ciega grande, en fichas.")
         declared_bb = bb_new if bb_new is not None else bb_old
         if declared_bb is not None:
-            if not _es_numero(declared_bb) \
-                    or _money(declared_bb) != _money(table["big_blind"]):
+            if not _es_numero(declared_bb) or float(declared_bb) <= 0:
                 raise FeedError(
-                    "SNAPSHOT_INVALIDO",
-                    f"El snapshot declara ciega grande "
-                    f"{declared_bb!r} pero la mesa tiene "
-                    f"{table['big_blind']}: la ciega de la mesa "
-                    "manda; créala con la ciega de tu partida.")
+                    "DESCRIPTOR_INVALIDO",
+                    f"La ciega grande del descriptor debe ser un "
+                    f"número positivo; llegó {declared_bb!r}.")
+            if _money(declared_bb) != _money(table["big_blind"]):
+                # Cambio de nivel (v2.9): en un torneo las ciegas
+                # SUBEN; un snapshot que declara la ciega del
+                # nivel nuevo no contradice la mesa — la pone al
+                # día — si el anfitrión sabe fijarla. Sin ese
+                # cable, el rechazo de siempre.
+                if self._set_big_blind_cb is None:
+                    raise FeedError(
+                        "SNAPSHOT_INVALIDO",
+                        f"El snapshot declara ciega grande "
+                        f"{declared_bb!r} pero la mesa tiene "
+                        f"{table['big_blind']}: la ciega de la mesa "
+                        "manda; créala con la ciega de tu partida.")
+                declared["bb_change"] = {
+                    "from": _money(table["big_blind"]),
+                    "to": _money(declared_bb)}
             declared["bb"] = _money(declared_bb)
         sb = event.get("sb")
         if sb is not None:
-            table_bb = _money(table["big_blind"])
+            # La ciega chica se contrasta con la ciega grande de
+            # SU PROPIO nivel: si el snapshot trae la bb (y con
+            # ella un cambio de nivel), la sb nueva puede ser
+            # exactamente la bb vieja (25/50 → 50/100) y eso es
+            # una ciega chica de verdad en su nivel.
+            table_bb = _money(declared["bb"]) if "bb" in declared \
+                else _money(table["big_blind"])
             if not _es_numero(sb) or float(sb) <= 0 \
                     or _money(sb) >= table_bb:
                 raise FeedError(
@@ -1523,6 +1590,14 @@ class FeedHub:
                 table, cast, hand, hand_size, num_boards)
 
         # ---- todo validado: se aplica ----
+        # Cambio de nivel (v2.9): la ciega nueva se fija en la
+        # mesa ANTES de reconstruir la sesión, para que la
+        # sesión y el cerebro lean el nivel vigente.
+        bb_change = declared.get("bb_change")
+        if bb_change is not None:
+            self._set_big_blind_cb(table_id, bb_change["to"])
+        level_note = ({"blind_level_changed": bb_change}
+                      if bb_change is not None else {})
         current = {s["seat"]: s for s in table["seats"] if s["kind"] != "empty"}
         cast_differs = (
             set(current) != set(cast)
@@ -1551,7 +1626,8 @@ class FeedHub:
             feed.hand_kind_raw = None
             feed.declared.update(declared)
             return {"snapshot": "applied", "hand": None,
-                    "descriptor": self._descriptor(table_id, feed)}
+                    "descriptor": self._descriptor(table_id, feed),
+                    **level_note}
         session = self._get_session(self._get_table(table_id))
         session.restore_hand_state(**hand_detail["restore"])
         feed.phase = "hand"
@@ -1571,7 +1647,8 @@ class FeedHub:
         feed.declared.update(declared)
         return {"snapshot": "applied", "hand": feed.hand_id,
                 "street": hand_detail["restore"]["street_index"],
-                "descriptor": self._descriptor(table_id, feed)}
+                "descriptor": self._descriptor(table_id, feed),
+                **level_note}
 
     def _parse_snapshot_boards(self, hand: dict, num_boards: int,
                                  street: str,
@@ -2295,6 +2372,19 @@ class FeedHub:
                 partner_actives_list=partner_actives_list,
                 sims=sims,
                 hero_cards=(None if target == hero else target_cards))
+        # Hold'em (v2.9): la mesa HOLDEM la aconseja SU cerebro
+        # (holdem_brain), con su estado propio — 2 cartas, un
+        # board, no-limit — y las cartas de los compañeros como
+        # cartas muertas del mazo. El modo pozo ya salió arriba:
+        # _pozo_advice calcula su equity con el simulador de la
+        # variante de la mesa.
+        if _variant == "HOLDEM":
+            return self._holdem_advice(
+                feed=feed, snap=snap, table=table, target=target,
+                hero_row=hero_row, limits=limits,
+                bet_limit=session.bet_limit,
+                partner_hands_list=partner_hands_list,
+                sims=sims, target_cards=target_cards)
         state = DecisionState(
             hand=list(target_cards),
             boards=boards_state,
@@ -2417,6 +2507,88 @@ class FeedHub:
             result["gear_label"] = gear_label(gear_id)
         return result
 
+    def _holdem_advice(self, *, feed, snap, table, target,
+                       hero_row, limits, bet_limit,
+                       partner_hands_list, sims,
+                       target_cards) -> dict:
+        """Consejo de Hold'em (v2.9): el cerebro de Hold'em.
+
+        Estado propio de ese cerebro: 2 cartas, un board, el
+        límite de apuesta de la sesión (no-limit en Hold'em) y
+        las cartas de los compañeros como CARTAS MUERTAS — ese
+        cerebro no tiene capa de equipo, pero las cartas de un
+        socio no pueden estar en un rival ni en el board. Los
+        rivales del estado son SOLO los asientos «rival» vivos
+        (los compañeros no son oponentes). La marcha del
+        asiento se traduce a su perfil con
+        HOLDEM_PROFILE_BY_GEAR (declarado sin medir).
+        """
+        from plo6_engine.holdem_brain import (
+            HoldemDecisionState,
+            decide_holdem,
+        )
+
+        occupied = [s["seat"] for s in snap["seats"]
+                    if s["kind"] != "empty"]
+        num_opponents = sum(
+            1 for s in snap["seats"]
+            if s["kind"] == "rival" and not s["folded"])
+        dead_cards = tuple(
+            c for h in partner_hands_list for c in h)
+        gear_id = None
+        profile = "EQUILIBRADO"
+        if self._gear_store is not None:
+            gear_id, _policy = self._gear_store.policy_for_seat(
+                int(table["id"]), target, table["seats"])
+            profile = HOLDEM_PROFILE_BY_GEAR.get(
+                str(gear_id), "EQUILIBRADO")
+        state = HoldemDecisionState(
+            hand=list(target_cards),
+            board=list(feed.board),
+            num_opponents=max(1, num_opponents),
+            pot=snap["pot_total"],
+            to_call=limits["to_call"],
+            hero_stack=hero_row["stack"],
+            hero_committed=hero_row["street_bet"],
+            last_raise_size=snap["last_raise_size"],
+            big_blind=snap["big_blind"],
+            position=position_name(occupied, snap["button"], target),
+            bet_limit=bet_limit,
+            dead_cards=dead_cards,
+        )
+        n_sims = sims if sims else self._advice_sims
+        seed = snap["hand_number"] * 100000 + len(snap["action_log"])
+        decision = decide_holdem(state, num_simulations=n_sims,
+                                 seed=seed, profile=profile)
+        ex = decision.explanation
+        result = {
+            "available": True,
+            "seat": target,
+            "street": ex["street"],
+            "variant": "HOLDEM",
+            "equity": ex["equity"],
+            "equity_ci": ex["equity_ci"],
+            "adjusted_equity": ex["adjusted_equity"],
+            "num_simulations": ex["num_simulations"],
+            "double_board": False,
+            "boards": [list(feed.board)],
+            "equity_board1": None,
+            "equity_board2": None,
+            "scoop_rate": None,
+            "bet_limit": ex["bet_limit"],
+            "holdem_profile": profile,
+            "decision": {
+                "action": decision.action.value,
+                "amount": decision.amount,
+                "explanation": ex,
+            },
+        }
+        if self._gear_store is not None:
+            from gear_core import gear_label
+            result["gear"] = gear_id
+            result["gear_label"] = gear_label(gear_id)
+        return result
+
     def _pozo_advice(self, *, feed, snap, hero, hero_row, limits,
                      boards_state, num_boards, partner_hands_list,
                      partner_actives_list, sims, hero_cards=None) -> dict:
@@ -2496,21 +2668,51 @@ class FeedHub:
         unknown = max(0, len(live_rivals) - n_active_partners)
         n_sims = sims if sims else self._advice_sims
         seed = snap["hand_number"] * 100000 + len(snap["action_log"])
-        sim_kwargs = dict(
-            num_simulations=n_sims, seed=seed,
-            unknown_opponents=unknown,
-            unknown_hand_size=len(hero_hand),
-            dead_cards=tuple(dead))
-        if num_boards == 2:
-            res = simulate_equity(
-                hands,
-                boards=(list(boards_state[0]), list(boards_state[1])),
-                **sim_kwargs)
+        if snap["variant"] == "HOLDEM":
+            # Pozo en Hold'em (v2.9): la misma cuenta del
+            # formato (precio, k, umbral 1/(k+1)) con la equity
+            # de Hold'em — mejor 5 de 7 — y los socios vivos
+            # como manos conocidas y los foldeados como cartas
+            # muertas, igual que en Omaha.
+            from plo6_engine.holdem import simulate_holdem_equity
+
+            res_h = simulate_holdem_equity(
+                hands, board=list(boards_state),
+                num_simulations=n_sims, seed=seed,
+                unknown_opponents=unknown,
+                dead_cards=tuple(dead))
+            me_h = res_h.players[0]
+            equity = float(me_h.equity)
+            equity_ci = [float(me_h.equity_ci_low),
+                         float(me_h.equity_ci_high)]
+            sims_out = res_h.simulations
+            eq_b1 = eq_b2 = scoop = None
         else:
-            res = simulate_equity(hands, board=list(boards_state),
-                                  **sim_kwargs)
-        me = res.players[0]
-        equity = float(me.equity)
+            sim_kwargs = dict(
+                num_simulations=n_sims, seed=seed,
+                unknown_opponents=unknown,
+                unknown_hand_size=len(hero_hand),
+                dead_cards=tuple(dead))
+            if num_boards == 2:
+                res = simulate_equity(
+                    hands,
+                    boards=(list(boards_state[0]),
+                            list(boards_state[1])),
+                    **sim_kwargs)
+            else:
+                res = simulate_equity(hands, board=list(boards_state),
+                                      **sim_kwargs)
+            me = res.players[0]
+            equity = float(me.equity)
+            equity_ci = [float(me.equity_ci_low),
+                         float(me.equity_ci_high)]
+            sims_out = res.simulations
+            eq_b1 = (float(me.equity_board1)
+                     if num_boards == 2 else None)
+            eq_b2 = (float(me.equity_board2)
+                     if num_boards == 2 else None)
+            scoop = (float(me.scoop_rate)
+                     if num_boards == 2 else None)
         margin = POZO_SAFETY_MARGIN
         pays = equity >= threshold + margin
         if pays:
@@ -2550,15 +2752,11 @@ class FeedHub:
             "street": "flop",
             "variant": snap["variant"],
             "equity": equity,
-            "equity_ci": [float(me.equity_ci_low),
-                          float(me.equity_ci_high)],
-            "num_simulations": res.simulations,
-            "equity_board1": (float(me.equity_board1)
-                              if num_boards == 2 else None),
-            "equity_board2": (float(me.equity_board2)
-                              if num_boards == 2 else None),
-            "scoop_rate": (float(me.scoop_rate)
-                           if num_boards == 2 else None),
+            "equity_ci": equity_ci,
+            "num_simulations": sims_out,
+            "equity_board1": eq_b1,
+            "equity_board2": eq_b2,
+            "scoop_rate": scoop,
             "decision": {
                 "action": action,
                 "amount": amount,

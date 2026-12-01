@@ -144,6 +144,58 @@ se reinicia con los stacks registrados de la mesa) o levanta al
 asiento en el programa. Detalle en la sección 5.3 y en la tabla
 de errores (sección 7).
 
+**Actualización v2.9 (2026-11-30, pedido del Ingeniero:
+«no pusiste en el enchufe lo de Hold'em»).** El receptor
+sigue también mesas de **Texas Hold'em**: `variant:
+"HOLDEM"` con `boards: 1`, en cash y en torneo. Lo que
+cambia frente a Omaha, completo:
+
+- `hero_cards` trae **2 cartas**. El board es el de
+  siempre (3/1/1) y la mejor mano es la mejor 5 de 7.
+- La mesa es **NO-LIMIT por defecto**: una subida por
+  encima del tope pot-limit (un shove all-in) se registra
+  como en la sala, no se rechaza. La sesión lo expone como
+  `bet_limit` en su foto; una mesa puede declarar
+  `"bet_limit": "POT_LIMIT"` al crearla si la sala es
+  pot-limit.
+- El consejo lo da **el cerebro de Hold'em**
+  (`holdem_brain`), no el de Omaha: el ack trae `variant:
+  "HOLDEM"`, `bet_limit` y `holdem_profile`. Ese cerebro
+  es una v1 honesta: porta la filosofía del de Omaha
+  (escala relativa preflop, pot odds + margen postflop)
+  pero **no está medido en bancos** como el de Omaha —
+  declarado, no escondido.
+- **Equipo**: el cerebro de Hold'em no tiene capa de
+  equipo; las cartas conocidas de los compañeros entran
+  como **cartas muertas** de su simulación (ni un rival
+  puede tenerlas ni pueden salir en el board) y los
+  asientos «compañero» no cuentan como oponentes.
+- **Marchas**: la marcha del asiento se traduce al
+  perfil de ese cerebro (BASE_C1/BASE → EQUILIBRADO,
+  SUELTO/MUY_SUELTO → AGRESIVO), declarado sin medir.
+- **Bomba y pozo o fold** funcionan igual: la bomba es
+  posteos y flop directo; el pozo calcula su cuenta de
+  siempre (equilibrio 1/(k+1) + margen) con la equity de
+  Hold'em.
+- **Torneo (MTT), en Hold'em y en Omaha**: el descriptor
+  declara `format: "torneo"` y la mesa se sigue igual que
+  una de cash. Y la **subida de nivel** quedó cerrada en
+  esta misma versión para TODAS las variantes: la ciega
+  grande de la mesa es su nivel vigente, y un snapshot
+  entre manos que declara la ciega nueva la aplica como
+  cambio de nivel (`blind_level_changed` en el detalle
+  del acuse) en vez de rebotar como contradicción. Lo
+  que el enchufe NO trae — para ninguna variante — es la
+  capa de estrategia de torneo (ICM, burbuja): el consejo
+  es el del cerebro de cash con los stacks y el nivel
+  reales, declarado.
+- La unión multipantalla y la llave no cambian: son las
+  mismas para todas las variantes.
+
+(Regresión: `tests/test_feed_holdem.py`, 12 tests;
+auditoría HTTP real contra el servidor standalone con
+una mesa HOLDEM: 7/7, incluido el shove del rival.)
+
 ---
 
 ## 1. Transporte
@@ -209,13 +261,14 @@ descriptor (sección 5.1), tal como viajan en la foto de estado
   `T`. Ejemplos: `"As"`, `"Kd"`, `"Th"`, `"7c"`.
 - **Variantes**: el enchufe sigue **PLO5 y PLO6 de board simple**
   y **PLO5_DB y PLO6_DB de doble board** (cash y torneo en
-  todas), desde la v2.3 (sección 5.8). El nº de boards lo manda
+  todas), desde la v2.3 (sección 5.8), y **HOLDEM** (Texas
+  Hold'em, un board, no-limit) desde la v2.9. El nº de boards lo manda
   la variante de la mesa creada; el descriptor que declare otra
   cosa se rechaza (`VARIANTE_NO_SOPORTADA` si el conteo no es el
   de la mesa; `SNAPSHOT_INVALIDO` si la variante declarada
   contradice a la mesa). El nº de cartas de la mano del héroe lo
   manda también la variante: 5 en PLO5/PLO5_DB, 6 en
-  PLO6/PLO6_DB.
+  PLO6/PLO6_DB, 2 en HOLDEM.
 - **La mesa se declara, no se adivina**: el `snapshot` trae el
   **descriptor de mesa** completo (variante, boards, formato y
   ciegas en fichas — sección 5.1). Tu alimentador debe decir qué
@@ -275,7 +328,7 @@ es** con su descriptor completo:
 
 | Campo | Tipo | Qué es |
 |---|---|---|
-| `variant` | texto | `"PLO5"`, `"PLO6"`, `"PLO5_DB"` o `"PLO6_DB"` — las variantes que el enchufe sigue (sencillo y doble board, cash y torneo). Declarar una fuera del motor (p. ej. `"PLO7"`) → `VARIANTE_NO_SOPORTADA`; declarar una distinta de la de la mesa creada → `SNAPSHOT_INVALIDO` (la mesa manda). |
+| `variant` | texto | `"PLO5"`, `"PLO6"`, `"PLO5_DB"`, `"PLO6_DB"` o `"HOLDEM"` — las variantes que el enchufe sigue (sencillo y doble board, cash y torneo; Hold'em desde v2.9). Declarar una fuera del motor (p. ej. `"PLO7"`) → `VARIANTE_NO_SOPORTADA`; declarar una distinta de la de la mesa creada → `SNAPSHOT_INVALIDO` (la mesa manda). |
 | `boards` | entero | `1` = board sencillo, `2` = doble board: debe ser el conteo de la mesa creada (1 en `PLO5`/`PLO6`, 2 en `PLO5_DB`/`PLO6_DB`); si no lo es → `VARIANTE_NO_SOPORTADA`. Un valor que no sea 1 ni 2 → `DESCRIPTOR_INVALIDO`. |
 | `format` | texto | `"cash"` o `"torneo"` — el formato de tu partida. Es declarativo: se registra y se muestra en la pantalla; las reglas de la sesión (límites pot-limit, posteos) son las mismas, y las ciegas de un torneo las siguen declarando tus posteos mano a mano. |
 | `sb` | número | La ciega CHICA de la mesa, **en fichas** (p. ej. `0.1` si la grande es `0.2`). Debe ser > 0 y menor que la grande; **no** se exige que sea exactamente la mitad. |
@@ -288,10 +341,17 @@ por ficha, ni montos en dinero.
 
 **La regla del descriptor**: la mesa se crea en el programa (con su
 variante y su ciega grande) y **la mesa manda**. El descriptor debe
-coincidir con ella: si tu snapshot declara otra variante u otra
-ciega grande que la de la mesa creada, se rechaza con
+coincidir con ella: si tu snapshot declara otra variante que la de
+la mesa creada, se rechaza con
 `SNAPSHOT_INVALIDO` **sin tocar el estado** — crea la mesa con los
-valores de tu partida, o corrige el descriptor. El formato y la
+valores de tu partida, o corrige el descriptor. La ciega grande es
+el **nivel vigente**: desde v2.9, si tu snapshot declara OTRA
+ciega grande, no es una contradicción sino la **subida de nivel
+de un torneo** — el programa la aplica a la mesa, el acuse lo
+confirma con `blind_level_changed: {from, to}` en el detalle, y la
+sesión y el cerebro leen el nivel nuevo desde esa mano. Manda el
+snapshot de cambio de nivel ENTRE manos (con `hand: null`), como
+llega en la mesa real. El formato y la
 ciega chica no viven en la mesa creada: los declara tu snapshot y
 quedan registrados (viajan en la foto como `feed.descriptor` y la
 pantalla los muestra junto al interruptor). Los cinco campos son
@@ -994,7 +1054,7 @@ mismo `seq`.
 | `SESION_DISTINTA` | 409 | Tu `session` no es la activa (o aún no hay ninguna) y el evento no es un `snapshot` con `seq=1`. | Abre tu sesión con un `snapshot` con `seq=1`, o usa la sesión activa. |
 | `SEQ_FUERA_DE_ORDEN` | 409 | El `seq` no es el siguiente esperado (la respuesta trae `expected_seq` y `needs_snapshot: true`). | Resincroniza con un `snapshot` (como siguiente `seq` de la sesión o como sesión nueva con `seq=1`). |
 | `TIPO_DESCONOCIDO` | 400 | `type` no es uno de los seis del contrato. | Corrige el tipo. |
-| `VARIANTE_NO_SOPORTADA` | 400 | Lo no soportado de verdad (v2.3): la variante declarada está fuera del motor (p. ej. `PLO7`) o el conteo de `boards` no es el de la mesa creada (`boards: 2` en una mesa sencilla, `boards: 1` en una DB). | El enchufe sigue PLO5, PLO6, PLO5_DB y PLO6_DB (cash y torneo). Declara la variante y los boards de la mesa creada. |
+| `VARIANTE_NO_SOPORTADA` | 400 | Lo no soportado de verdad (v2.3): la variante declarada está fuera del motor (p. ej. `PLO7`) o el conteo de `boards` no es el de la mesa creada (`boards: 2` en una mesa sencilla, `boards: 1` en una DB). | El enchufe sigue PLO5, PLO6, PLO5_DB, PLO6_DB y HOLDEM (cash y torneo). Declara la variante y los boards de la mesa creada. |
 | `DESCRIPTOR_INVALIDO` | 400 | El descriptor de mesa está mal formado: `boards` que no es 1 ni 2, `format` que no es `cash`/`torneo`, `sb` que no es un monto en fichas > 0 y menor que la ciega grande, o `bb` y `big_blind` que no coinciden entre sí. | Corrige el descriptor según la sección 5.1. |
 | `MESA_SIN_HEROE` | 400 | La mesa (o el snapshot) no tiene EXACTAMENTE un asiento `yo`. | Sienta un único «yo». |
 | `SNAPSHOT_INVALIDO` | 400 | El snapshot está mal formado: elenco incompleto, stacks inválidos, board que no cuadra con la calle, variante o ciega distintas de las de la mesa, `seats_state` incompleto… El mensaje dice el detalle. | Corrige el snapshot según el mensaje. |
@@ -1059,18 +1119,20 @@ que veas el rechazo estructurado y que el estado no se mueve.)
 Checklist exacta; con esto tu alimentador y el programa se entienden:
 
 - [ ] **Una mesa creada en el programa** por cada partida: variante
-      **PLO5, PLO6, PLO5_DB o PLO6_DB** (el enchufe las sigue
+      **PLO5, PLO6, PLO5_DB, PLO6_DB o HOLDEM** (el enchufe las sigue
       todas, cash y torneo), la ciega grande real de la mesa **en
       fichas**, y el elenco sentado (exactamente un «yo»).
 - [ ] **Tu alimentador DECLARA qué mesa es**: cada `snapshot` lleva
       el descriptor completo (sección 5.1) — `variant: "PLO5"` o
-      `"PLO6"`, `"PLO5_DB"` o `"PLO6_DB"` (la de la mesa creada),
+      `"PLO6"`, `"PLO5_DB"`, `"PLO6_DB"` o `"HOLDEM"` (la de la mesa creada),
       `boards: 1` o `boards: 2` según la mesa, `format: "cash"` o
       `"torneo"`, y las ciegas en
       fichas `sb`/`bb` (sin pesos, sin moneda: una ciega es una
       ciega en cualquier mesa) — y el descriptor debe coincidir con
-      la mesa creada: si contradice su variante o su ciega grande,
-      el snapshot se rechaza sin tocar el estado.
+      la mesa creada: si contradice su variante,
+      el snapshot se rechaza sin tocar el estado. En un torneo,
+      al subir el nivel manda un snapshot entre manos con la
+      ciega nueva: es un cambio de nivel y se aplica (v2.9).
 - [ ] **El interruptor de esa mesa en `externa`** antes de empujar el
       primer evento.
 - [ ] **HTTP/JSON a `127.0.0.1:8765`** (o el puerto/host de tu
