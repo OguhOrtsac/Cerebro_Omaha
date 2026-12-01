@@ -28,6 +28,10 @@ los jugadores y se devuelve el consejo de cada asiento.
 
 ## Instalación en la caja (Ubuntu, una sola vez)
 
+Instalación de un solo comando (como root, lo hace todo: paquetes, paquete, mesa, llaves y servicio): `curl -fsSL https://raw.githubusercontent.com/OguhOrtsac/Cerebro_Omaha/main/instalar.sh | bash`
+
+A mano, paso a paso:
+
 ```bash
 sudo apt update && sudo apt install -y python3 python3-pip
 pip3 install treys
