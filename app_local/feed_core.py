@@ -116,6 +116,7 @@ from feed_union import (  # noqa: E402
     PUBLIC_EVENT_TYPES,
     UnionTableState,
     public_fingerprint,
+    snapshot_is_roster_growth,
     source_screen_of,
 )
 
@@ -169,13 +170,15 @@ BOARD_NEW_CARDS = {"flop": 3, "turn": 1, "river": 1}
 #: Nombres de posición entre los asientos OCUPADOS, contando desde el
 #: botón (convención declarada del enchufe): con 6 es la fila completa;
 #: al bajar asientos se retiran primero MP y luego CO/UTG según el
-#: conteo (con 4, el cuarto asiento actúa como UTG preflop).
+#: conteo (con 4, el cuarto asiento actúa como UTG preflop). Con 7
+#: ocupados entra el HIJACK entre MP y CO (mesas dinámicas, v2.13).
 _POSITION_TABLE = {
     2: ("BTN", "BB"),
     3: ("BTN", "SB", "BB"),
     4: ("BTN", "SB", "BB", "UTG"),
     5: ("BTN", "SB", "BB", "UTG", "CO"),
     6: ("BTN", "SB", "BB", "UTG", "MP", "CO"),
+    7: ("BTN", "SB", "BB", "UTG", "MP", "HJ", "CO"),
 }
 
 
@@ -458,7 +461,7 @@ class FeedHub:
 
     def __init__(self, *, get_table, get_session, reset_session, get_photo,
                  bump=None, reseat=None, set_stacks=None,
-                 set_big_blind=None,
+                 set_big_blind=None, grow_table=None,
                  config_path=None, advice_sims: int = 300,
                  log_path=None, hand_recorder=None, gear_store=None) -> None:
         self._get_table = get_table
@@ -475,6 +478,11 @@ class FeedHub:
         # — solo si el formato efectivo es «torneo» y la ciega
         # SUBE (corrección A-108; ver _validate_descriptor).
         self._set_big_blind_cb = set_big_blind
+        # Crecimiento de mesa (v2.13): sin este cable, un snapshot
+        # con un asiento más alto que los de la mesa se rechaza;
+        # con él, la mesa CRECE hasta ese asiento (5..7) antes de
+        # aplicar el snapshot.
+        self._grow_table_cb = grow_table
         self._advice_sims = advice_sims
         # Grabador de manos reales (observador puro, opcional):
         # docs/manos_reales.md. Sin grabador, el enchufe es el de
@@ -1037,6 +1045,12 @@ class FeedHub:
                       "big_blind", "special_hands"):
             if event.get(field) is not None:
                 canonical[field] = event[field]
+        # La capacidad declarada de la mesa (v2.13): el snapshot
+        # dice cuántos lugares hay (RoomInfo.seatNum), no solo
+        # cuántos jugadores hay sentados. El receptor la usa para
+        # crecer la mesa aunque el asiento nuevo aún esté vacío.
+        if event.get("num_seats") is not None:
+            canonical["num_seats"] = event["num_seats"]
         hand = event.get("hand")
         if isinstance(hand, dict):
             chand = dict(hand)
@@ -1111,16 +1125,36 @@ class FeedHub:
         # ¿Se aplica el snapshot canónico? La primera vez, siempre.
         # Con la misma huella pública, solo si reaplicarlo no
         # rebobina la mano (nada entró desde el último snapshot, o
-        # no hay mano en curso). Con huella distinta: NO se aplica
+        # no hay mano en curso). Con huella distinta: si el
+        # snapshot SOLO AÑADE asientos (cambio de elenco, regla
+        # v2.13) también se aplica — con el mismo guarda de no
+        # rebobinar — y la mesa crece; si no, NO se aplica
         # (alarma) — la parte pública ya aplicada manda.
         apply_it = False
         discrepancy = False
+        growth = False
+        growth_pending = False
         if union.snapshot_fingerprint is None:
             apply_it = True
         elif fp == union.snapshot_fingerprint:
             if feed.phase != "hand" \
                     or feed.last_seq == union.last_snapshot_apply_seq:
                 apply_it = True
+        elif snapshot_is_roster_growth(union.snapshot_fingerprint, event):
+            # Cambio de elenco, no mala lectura: mismo descriptor,
+            # mismo elenco con los mismos nombres, solo asientos
+            # nuevos (los stacks y la mano no se comparan: cambian
+            # durante el juego). Se aplica y la mesa crece.
+            if feed.phase != "hand" \
+                    or feed.last_seq == union.last_snapshot_apply_seq:
+                apply_it = True
+                growth = True
+            else:
+                # La mano está en curso: crecer ahora rebobinaría
+                # la mano. El cambio espera al próximo snapshot
+                # entre manos (entonces la regla lo aplica).
+                growth_pending = True
+                discrepancy = True
         else:
             discrepancy = True
         if apply_it:
@@ -1130,10 +1164,12 @@ class FeedHub:
             union.snapshot_fingerprint = fp
             union.last_snapshot_apply_seq = feed.last_seq
             union.merged_cards = pending_merged
-            return {"applied": True,
-                    "detail": {"snapshot": "applied",
-                               "union_snapshot": True,
-                               "canonical_detail": payload.get("detail")}}
+            detail = {"snapshot": "applied",
+                      "union_snapshot": True,
+                      "canonical_detail": payload.get("detail")}
+            if growth:
+                detail["roster_growth"] = True
+            return {"applied": True, "detail": detail}
         union.merged_cards.update(merged_new)
         for seat, cards in merged_new.items():
             self._merge_cards_into_feed(feed, seat, cards)
@@ -1141,15 +1177,25 @@ class FeedHub:
                  "detail": {"snapshot": "merged_only",
                             "union_snapshot": True}}
         if discrepancy:
+            if growth_pending:
+                message = ("El snapshot solo AÑADE asientos "
+                           "(cambio de elenco), pero la mano está "
+                           "en curso: NO se aplicó para no "
+                           "rebobinarla; se aplicará con el próximo "
+                           "snapshot entre manos.")
+            else:
+                message = ("La parte pública del snapshot de esta "
+                           "pantalla no coincide con la ya aplicada "
+                           "a la mesa unida: su versión NO se "
+                           "aplicó; sus cartas privadas sí se "
+                           "fusionaron.")
             alarm = self._union_alarm(
                 feed, "snapshot_publico_discrepa", stream, event,
-                {"message": "La parte pública del snapshot de esta "
-                            "pantalla no coincide con la ya aplicada "
-                            "a la mesa unida: su versión NO se "
-                            "aplicó; sus cartas privadas sí se "
-                            "fusionaron."})
+                {"message": message})
             extra["union_discrepancy"] = True
             extra["union_alarm"] = alarm
+            if growth_pending:
+                extra["roster_growth_pending"] = True
         else:
             extra["union_confirmed"] = True
         return extra
@@ -1572,6 +1618,49 @@ class FeedHub:
                 "SNAPSHOT_INVALIDO",
                 "El snapshot necesita «seats»: la lista completa de "
                 "asientos ocupados (asiento, tipo, nombre, stack).")
+        # Asientos de ESTA mesa (v2.13): el máximo lo manda la
+        # mesa, no el 6 fijo de siempre. Si el snapshot trae un
+        # asiento más alto que los de la mesa, la mesa CRECE
+        # hasta él (5..7) antes de validar: la mesa de la sala
+        # era más grande de lo que el primer avistamiento vio.
+        # Lo mismo vale para la capacidad DECLARADA (num_seats):
+        # el snapshot dice cuántos lugares hay aunque el asiento
+        # nuevo aún esté vacío. Un asiento mayor de 7 es un
+        # snapshot inválido; un num_seats declarado fuera de
+        # 5..7 se ignora (el elenco sigue mandando).
+        from plo6_engine.tables import (MAX_SEATS_PER_TABLE,
+                                        MIN_SEATS_PER_TABLE)
+        table_max = int(table.get("num_seats") or 6)
+        highest = 0
+        for row in seats_raw:
+            if isinstance(row, dict):
+                seat = row.get("seat")
+                if isinstance(seat, int) and not isinstance(seat, bool):
+                    highest = max(highest, seat)
+        declared_seats = event.get("num_seats")
+        if isinstance(declared_seats, bool) \
+                or not isinstance(declared_seats, int) \
+                or not MIN_SEATS_PER_TABLE <= declared_seats \
+                <= MAX_SEATS_PER_TABLE:
+            declared_seats = None
+        target_seats = max(highest, declared_seats or 0)
+        if target_seats > table_max:
+            if target_seats > MAX_SEATS_PER_TABLE:
+                raise FeedError(
+                    "SNAPSHOT_INVALIDO",
+                    f"Asiento inválido en el snapshot: {target_seats} "
+                    f"(las mesas son de 5 a {MAX_SEATS_PER_TABLE} "
+                    "asientos).")
+            if self._grow_table_cb is not None:
+                self._grow_table_cb(table_id, target_seats)
+                table = self._get_table(table_id)
+                table_max = int(table.get("num_seats") or 6)
+                try:
+                    session = self._get_session(table)
+                    if hasattr(session, "set_num_seats"):
+                        session.set_num_seats(table_max)
+                except Exception:
+                    pass
         cast: dict[int, dict] = {}
         players_capture: dict[int, dict] = {}
         for entry in seats_raw:
@@ -1583,7 +1672,7 @@ class FeedHub:
             name = entry.get("name")
             stack = entry.get("stack")
             if isinstance(seat, bool) or not isinstance(seat, int) \
-                    or not 1 <= seat <= 6:
+                    or not 1 <= seat <= table_max:
                 raise FeedError("SNAPSHOT_INVALIDO",
                                 f"Asiento inválido en el snapshot: {seat!r}")
             if seat in cast:

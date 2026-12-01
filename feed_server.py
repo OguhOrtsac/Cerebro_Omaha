@@ -112,6 +112,11 @@ from feed_keys import (  # noqa: E402
 from gear_core import GearStore  # noqa: E402
 from hand_recorder import HandRecorder  # noqa: E402
 from link_config import detect_center_ip, load_link_config  # noqa: E402
+from mesas_dinamicas import (  # noqa: E402
+    TableResolutionError,
+    resolve_event_table,
+    table_key_of,
+)
 from panel_core import (  # noqa: E402
     PanelError,
     PanelStore,
@@ -205,6 +210,17 @@ def _set_big_blind(table_id, big_blind):
         store.close()
 
 
+def _grow_table(table_id, num_seats):
+    """Añade asientos vacíos a una mesa (mesas dinámicas, v2.13):
+    la mesa crece cuando un snapshot trae un asiento más alto
+    que los que tenía."""
+    store = _open_store()
+    try:
+        store.grow_table(int(table_id), int(num_seats))
+    finally:
+        store.close()
+
+
 def _bump(table_id):
     store = _open_store()
     try:
@@ -251,6 +267,7 @@ _FEED = FeedHub(
                            300, 50, 5000),
     hand_recorder=_RECORDER,
     gear_store=_GEARS,
+    grow_table=_grow_table,
 )
 
 
@@ -411,6 +428,60 @@ def _panel_try_auto_assign(user, table_id):
         return asign
     except Exception:
         return None
+
+
+# ---------------------------------------------------------------------
+# Mesas dinámicas (v2.13): la mesa y la letra nacen del primer
+# avistamiento, no del login ni de la creación a mano.
+# ---------------------------------------------------------------------
+
+def _resolver_evento(body, headers):
+    """Resuelve la mesa y la letra de un evento del feed ANTES
+    del candado (el candado exige mesa y letra, así que esto va
+    primero) y devuelve ``(table_id, creada, table_key, letra,
+    avisos)`` o None si el evento no trae huella ni usuario del
+    panel (camino de siempre: llave + nº de mesa).
+
+    - Con huella (``table_key`` del snapshot): busca la mesa
+      por huella y, si no existe y el evento es un snapshot,
+      la CREA con la variante, la ciega y los asientos del
+      descriptor, con la fuente externa ACTIVA desde que nace.
+    - Con usuario del panel: si aún no tiene letra en esa
+      mesa, la auto-asignación le da la primera libre — es el
+      PRIMER AVISTAMIENTO el que asigna, en orden de llegada
+      por mesa, no el login.
+    - Normaliza ``source_screen``: el alimentador firma con su
+      usuario (es lo único estable que tiene antes de tener
+      letra) y aquí se traduce a su letra, para que el candado,
+      la unión, el consejo y el puente CC sigan viendo letras
+      como siempre. Un ``source_screen`` que ya es letra no se
+      toca (compatibilidad con el alimentador anterior).
+    """
+    key = table_key_of(body)
+    user = _panel_token_user(headers, body)
+    if key is None and user is None:
+        return None
+    store = _open_store()
+    try:
+        table_id, creada, avisos = resolve_event_table(store, body)
+    finally:
+        store.close()
+    if table_id is None:
+        return None
+    if creada:
+        _FEED.set_mode(int(table_id), "externa")
+    letra = None
+    if user is not None:
+        asign = _panel_try_auto_assign(user, table_id)
+        if asign is not None:
+            letra = asign["letra"]
+            screen = body.get("source_screen")
+            if isinstance(screen, str) and screen == user["usuario"]:
+                body["source_screen"] = letra
+    elif isinstance(body.get("source_screen"), str) \
+            and body["source_screen"] in ("A", "B", "C"):
+        letra = body["source_screen"]
+    return (int(table_id), bool(creada), key, letra, avisos)
 
 
 def _panel_assignment_view(table, assignment):
@@ -804,6 +875,8 @@ class Handler(BaseHTTPRequestHandler):
                         mesas.append({
                             "table_id": table["id"],
                             "variant": table["variant"],
+                            "num_seats": table["num_seats"],
+                            "huella": table["huella"],
                             "asignaciones": asign})
                 self._send_json(200, {
                     "conectados": _PANEL.connected(),
@@ -819,7 +892,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {"mesas": [
                     {"id": t["id"], "name": t["name"],
                      "variant": t["variant"],
-                     "big_blind": t["big_blind"]} for t in tables]})
+                     "big_blind": t["big_blind"],
+                     "num_seats": t["num_seats"],
+                     "huella": t["huella"]} for t in tables]})
                 return
             if path == "/panel/api/admin/mesa":
                 self._require_admin()
@@ -840,7 +915,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, {
                     "mesa": {"id": table["id"], "name": table["name"],
                              "variant": table["variant"],
-                             "big_blind": table["big_blind"]},
+                             "big_blind": table["big_blind"],
+                             "num_seats": table["num_seats"],
+                             "huella": table["huella"]},
                     "modelos": models_for_variant(table["variant"]),
                     "pantallas": screens,
                     "asignaciones": [
@@ -880,14 +957,13 @@ class Handler(BaseHTTPRequestHandler):
                     if body.get("table") is not None \
                     else body.get("table_id")
                 if mesa is not None:
-                    # Entró directo a una mesa: su letra
-                    # automática le llega en esta misma
-                    # respuesta, sin esperar al admin.
-                    try:
-                        _panel_try_auto_assign(
-                            result["usuario"], int(mesa))
-                    except (TypeError, ValueError):
-                        pass
+                    # El login SOLO autentica (v2.13): la letra
+                    # ya no se asigna aquí, sino en el primer
+                    # avistamiento — cuando el alimentador de
+                    # este jugador reporte la mesa en la que
+                    # está sentado. Las asignaciones que ya
+                    # tenga (manuales o de un avistamiento
+                    # anterior) se refrescan tal cual.
                     result["asignaciones"] = \
                         _PANEL.assignments_for_user(
                             result["usuario"]["id"])
@@ -904,8 +980,9 @@ class Handler(BaseHTTPRequestHandler):
                 result = _PANEL.heartbeat(str(token),
                                           table_id=mesa)
                 if mesa is not None:
-                    _panel_try_auto_assign(result["usuario"],
-                                           mesa)
+                    # El latido registra presencia en la mesa
+                    # (mesa_actual), pero NO asigna letra: eso
+                    # es del primer avistamiento (v2.13).
                     result["asignaciones"] = \
                         _PANEL.assignments_for_user(
                             result["usuario"]["id"])
@@ -1081,6 +1158,25 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError) as exc:
             self._send_json(400, {"error": f"JSON inválido: {exc}"})
             return
+        # Mesas dinámicas (v2.13): la huella resuelve (o crea) la
+        # mesa y la letra se asigna en el primer avistamiento,
+        # TODO ANTES del candado (el candado exige mesa y letra).
+        # Sin huella ni usuario del panel, no hay nada que
+        # resolver: el camino de siempre (llave + nº de mesa).
+        resuelto = None
+        if path == "/api/feed/event":
+            try:
+                with _LOCK:
+                    resuelto = _resolver_evento(body, self.headers)
+            except TableResolutionError as exc:
+                self._send_json(exc.status, {
+                    "ok": False,
+                    "table": body.get("table") or body.get("table_id"),
+                    "state_unchanged": True,
+                    "error": {"code": exc.code, "message": exc.message}})
+                return
+            if resuelto is not None:
+                body["table"] = resuelto[0]
         guard = _guard(self.headers, body,
                        is_event=(path == "/api/feed/event"))
         if guard is not None:
@@ -1094,19 +1190,12 @@ class Handler(BaseHTTPRequestHandler):
                 table_id = None
             with _LOCK:
                 if _PANEL is not None and table_id is not None:
-                    # Si el evento llega con el token del login
-                    # y su dueño aún no tiene letra, la
-                    # automática por orden de conexión se la
-                    # da aquí mismo. Y la marcha del panel se
-                    # escribe ANTES de aconsejar: el consejo de
-                    # ESTE evento ya sale con el modelo
-                    # asignado si el asiento de la pantalla ya
-                    # se conocía.
-                    token_user = _panel_token_user(self.headers,
-                                                   body)
-                    if token_user is not None:
-                        _panel_try_auto_assign(token_user,
-                                               table_id)
+                    # La letra ya se asignó en el primer
+                    # avistamiento (antes del candado); aquí
+                    # solo se escribe la marcha del panel ANTES
+                    # de aconsejar: el consejo de ESTE evento ya
+                    # sale con el modelo asignado si el asiento
+                    # de la pantalla ya se conocía.
                     _panel_sync_gears(table_id)
                 status, payload = _FEED.apply_event(body)
                 if _PANEL is not None and table_id is not None \
@@ -1131,6 +1220,21 @@ class Handler(BaseHTTPRequestHandler):
                                 table_id=table_id)
                         except Exception:
                             pass
+                if resuelto is not None:
+                    # Lo que el alimentador necesita saber del
+                    # primer avistamiento: su letra en esta mesa,
+                    # la huella que la identifica y si la mesa se
+                    # acaba de crear (con su nº, que ya viaja en
+                    # «table»). Los avisos (p. ej. tid distinto
+                    # de roomid) no tumban el evento.
+                    payload = dict(payload)
+                    payload["letra"] = resuelto[3]
+                    if resuelto[2] is not None:
+                        payload["table_key"] = resuelto[2]
+                    if resuelto[1]:
+                        payload["mesa_creada"] = True
+                    if resuelto[4]:
+                        payload["avisos"] = list(resuelto[4])
             self._send_json(status, payload)
         else:
             from feed_core import FeedError

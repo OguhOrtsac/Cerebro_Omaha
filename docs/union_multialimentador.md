@@ -139,7 +139,14 @@ falta»). Piezas:
    sus cartas privadas. Si su parte pública DISCREPA, no se
    aplica (alarma `snapshot_publico_discrepa`), pero las cartas
    privadas de su héroe SÍ se fusionan: son su verdad privada
-   y la única fuente que las tiene.
+   y la única fuente que las tiene. Excepción (v2.13, mesas
+   dinámicas): si el snapshot SOLO AÑADE asientos — mismo
+   descriptor, mismo elenco con los mismos nombres, solo
+   asientos nuevos — es un cambio de elenco, no una mala
+   lectura: SE APLICA y la mesa crece (los stacks y la mano no
+   se comparan: cambian durante el juego). Si llega en medio
+   de una mano, espera al próximo snapshot entre manos
+   (`roster_growth_pending`).
 5. **Un reporte discrepante o en espera SÍ consume el `seq` de
    su flujo** (el flujo reportó; su siguiente dato es el
    siguiente), pero NO consume nada en la sesión canónica.

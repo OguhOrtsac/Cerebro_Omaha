@@ -16,7 +16,14 @@ Al entrar, el jugador aparece en el panel como **conectado**.
 
 ## La letra: A, B o C
 
-Por default la letra se asigna **sola, en el orden en que se conectan**: el primero que entra recibe la A, el segundo la B y el tercero la C, y ya pueden jugar sin esperar a nadie — si el superadministrador está ocupado, ellos solos entran, se les asigna y juegan. Cuando un jugador cierra sesión, su letra se libera y queda disponible para el siguiente que entre.
+Por default la letra se asigna **sola, en el orden en que se
+sientan en una mesa**: el primer alimentador que reporta la mesa
+recibe la A, el segundo la B y el tercero la C, y ya pueden jugar
+sin esperar a nadie — si el superadministrador está ocupado, ellos
+solos entran, se les asigna y juegan. El login solo autentica: la
+letra llega con el primer snapshot de la mesa en la que el jugador
+está sentado, no al entrar. Cuando un jugador cierra sesión, su
+letra se libera y queda disponible para el siguiente que entre.
 
 Y desde el panel, el superadministrador puede cambiar cualquier letra en cualquier momento: lo que él ponga a mano manda sobre lo automático.
 

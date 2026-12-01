@@ -152,10 +152,18 @@ class TableSession:
 
         Los stacks vivos arrancan del stack registrado de cada
         asiento; la mano 1 queda activa con el botón en el primer
-        asiento ocupado.
+        asiento ocupado. El nº de asientos físicos lo manda la
+        mesa (``num_seats``: 5, 6 o 7 en las dinámicas; 6 si el
+        dict no lo trae, como siempre).
         """
         self.table_id: int = int(table["id"])
         self.variant: str = table["variant"]
+        _declared_seats = table.get("num_seats")
+        if isinstance(_declared_seats, int) \
+                and 5 <= _declared_seats <= 7:
+            self.num_seats: int = _declared_seats
+        else:
+            self.num_seats: int = SEATS_PER_TABLE
         # Límite de apuesta de la mesa (integración Hold'em del
         # enchufe, v2.9): el dict de la mesa puede declararlo en
         # ``bet_limit``; sin declaración, Omaha es POT_LIMIT y
@@ -201,6 +209,23 @@ class TableSession:
         self._acted_street: set[int] = set()
         self._street_first_actor: Optional[int] = None
         self._set_turn_after(self.button)
+
+    def set_num_seats(self, num_seats: int) -> None:
+        """Actualiza el nº de asientos físicos (la mesa creció:
+        un snapshot posterior trajo un asiento más alto que los
+        que la mesa tenía). Solo sube dentro de 5..7 y nunca
+        mueve a los sentados: la foto pasa a emitir los asientos
+        nuevos como vacíos."""
+        if isinstance(num_seats, bool) \
+                or not isinstance(num_seats, int) \
+                or not 5 <= num_seats <= 7:
+            raise TableSessionError(
+                f"Nº de asientos inválido: {num_seats!r} (5..7)")
+        if num_seats < self.num_seats:
+            raise TableSessionError(
+                f"La mesa no encoge: tiene {self.num_seats} asientos "
+                f"y llegó {num_seats}.")
+        self.num_seats = num_seats
 
     # ------------------------------------------------------------------
     # utilidades internas
@@ -1029,7 +1054,7 @@ class TableSession:
     def snapshot(self) -> dict:
         """Foto JSON completa del estado de mano (serializable)."""
         seats: list[dict] = []
-        for seat_no in range(1, SEATS_PER_TABLE + 1):
+        for seat_no in range(1, self.num_seats + 1):
             st = self._seats.get(seat_no)
             if st is None:
                 seats.append(

@@ -179,6 +179,66 @@ def public_fingerprint(event: dict) -> str:
                       default=str)
 
 
+def snapshot_is_roster_growth(old_fingerprint: str, event: dict) -> bool:
+    """True si el snapshot SOLO AÑADE asientos respecto a la huella
+    pública ya aplicada: un cambio de elenco, no una mala lectura
+    (regla v2.13, decisión del Ingeniero 2026-12-01).
+
+    La mesa se define por su nº de ASIENTOS físicos (5/6/7), no por
+    cuántos jugadores hay sentados: un jugador puede llegar el
+    primero y esperar a que lleguen más, y los demás se sientan
+    después. Cuando el snapshot posterior trae más asientos, la
+    mesa crece en vez de alarmar.
+
+    «Solo añadir» significa, con precisión:
+      * mismo descriptor: variant, boards, format, sb, bb y
+        special_hands idénticos;
+      * mismo elenco: cada asiento de la huella aplicada sigue
+        presente con el MISMO nombre (la identidad de un asiento
+        es su nº + su nombre);
+      * solo asientos NUEVOS añadidos: al menos uno más que
+        antes, ninguno quitado, ningún nombre cambiado.
+
+    Lo que NO se compara (a propósito): los stacks y la mano.
+    La huella pública SÍ los incluye — los stacks van
+    normalizados y la mano trae su estado — pero cambian durante
+    el juego: un snapshot posterior a una mano tiene stacks
+    distintos aunque el elenco sea el mismo, y eso no es
+    crecimiento ni discrepancia. El ``kind`` tampoco se compara:
+    la huella lo excluye por diseño (cada pantalla llama «yo» a
+    SU asiento: es privado, no público).
+
+    Cualquier otra diferencia — asiento quitado, nombre cambiado,
+    descriptor distinto — NO es crecimiento: sigue siendo alarma
+    (``snapshot_publico_discrepa``) como antes.
+    """
+    try:
+        old = json.loads(old_fingerprint)
+        new = json.loads(public_fingerprint(event))
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return False
+    if old.get("type") != "snapshot" or new.get("type") != "snapshot":
+        return False
+    for field in ("variant", "boards", "format", "sb", "bb",
+                  "special_hands"):
+        if old.get(field) != new.get(field):
+            return False
+    old_seats = {row.get("seat"): row.get("name")
+                 for row in old.get("seats") or []
+                 if isinstance(row, dict)}
+    new_seats = {row.get("seat"): row.get("name")
+                 for row in new.get("seats") or []
+                 if isinstance(row, dict)}
+    if len(new_seats) <= len(old_seats):
+        return False
+    for seat, name in old_seats.items():
+        if new_seats.get(seat) != name:
+            return False
+    return True
+
+
 class StreamState:
     """Un flujo de la unión: una pantalla (session + source_screen)."""
 
