@@ -13,6 +13,7 @@ temporales.
 
 import io
 import json
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -170,6 +171,48 @@ class TestResolucion(unittest.TestCase):
         segundo, creada2, _ = resolve_event_table(self.store, event)
         self.assertFalse(creada2)
         self.assertEqual(primero, segundo)
+
+    def test_migracion_sobre_bd_anterior_a_v213(self):
+        """Regresión (despliegue a Vultr, 2026-12-01): abrir el almacén
+        sobre una BD anterior a v2.13 (sin huella ni num_seats) NO
+        debe fallar con «no such column: huella». El índice sobre
+        huella se crea DESPUÉS de la migración que añade la columna.
+        """
+        db_path = Path(self._tmp.name) / "vieja.sqlite"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "CREATE TABLE tables (id INTEGER PRIMARY KEY, "
+            "name TEXT NOT NULL, variant TEXT NOT NULL, "
+            "big_blind REAL NOT NULL DEFAULT 1.0, "
+            "version INTEGER NOT NULL DEFAULT 0, "
+            "created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
+        conn.execute(
+            "INSERT INTO tables (id, name, variant, big_blind, version, "
+            "created_at, updated_at) VALUES "
+            "(2, 'Mesa de prueba PLO5', 'PLO5', 20.0, 0, 'x', 'x')")
+        conn.commit()
+        conn.close()
+        vieja = TableStore(db_path)
+        try:
+            cols = {r[1] for r in vieja._conn.execute(
+                "PRAGMA table_info(tables)")}
+            self.assertIn("huella", cols)
+            self.assertIn("num_seats", cols)
+            indices = {r[1] for r in vieja._conn.execute(
+                "PRAGMA index_list(tables)")}
+            self.assertIn("idx_tables_huella", indices)
+            # La mesa vieja sigue ahí y se puede crear una con huella.
+            self.assertEqual(vieja.get_table(2)["name"],
+                             "Mesa de prueba PLO5")
+            nueva = vieja.create_table(name="Mesa 101", variant="PLO5",
+                                       big_blind=20.0, num_seats=7,
+                                       huella="101")
+            self.assertEqual(nueva["huella"], "101")
+            self.assertEqual(nueva["num_seats"], 7)
+            self.assertEqual(vieja.find_by_huella("101")["id"],
+                             nueva["id"])
+        finally:
+            vieja.close()
 
     def test_huella_distinta_mesa_distinta(self):
         id1, _, _ = resolve_event_table(
