@@ -1,0 +1,514 @@
+"""Puente CC: el cerebro habla el protocolo CC de PokerX.
+
+El APK (módulo) ya trae de fábrica un cliente CC: al arrancar,
+``MyService`` lee la preferencia ``config`` (``host:port:deviceId:
+password``) y conecta por TCP con ``CCServerController``. Por ese
+canal el APK recibe las órdenes de jugada ya decididas
+(``SCAction``) y las ejecuta con su maquinaria interna (overlay,
+retardo, receptor por plataforma). El cerebro no hablaba CC: este
+módulo es el servidor que faltaba, para que el consejo del
+cerebro llegue a la mesa como ``SCAction`` sin tocar la APK.
+
+Protocolo (verificado en estático contra el DEX decompilado;
+``output/analysis/chessai/cc/`` del laboratorio):
+
+- TCP en claro, un paquete = cabecera de 22 bytes big-endian
+  (``int64 size``, ``int8 type``, ``int32 timestamp`` en segundos,
+  ``int64 nsequence``, ``int8 zlib``) + ``size`` bytes de datos.
+  Con ``zlib = 0`` (codec directo, ``cc_transfer_method="0"`` en
+  la APK) los datos son el protobuf en claro, sin compresión ni
+  cifrado. Los demás codecs (1 AES, 2 gzip, 3 gzip+AES) no se
+  usan: el servidor solo acepta y emite ``zlib = 0``.
+- Tipos (``TypeEnum``): 0 ``CSLogin``, 1 ``SCLogin``,
+  4 ``SCAction``, 5 ``SCFuelBalance``, 6 ``CSPacket``,
+  7 ``CSPing``, 11 ``SCSettings``, 14 ``CSSettings``.
+- Conversación: el APK conecta y manda ``CSLogin`` (tipo 0) con
+  ``deviceId``/``password`` de su ``config``; el servidor responde
+  ``SCLogin`` (tipo 1) con ``loginSuccess=true`` y
+  ``workMode=2`` (SEMIAUTOMATIC). Si ``loginSuccess`` es falso,
+  el APK desconecta y reintenta en bucle. Después el APK manda
+  ``CSPing`` (tipo 7, vacío) cada 3 s; el servidor responde con
+  ``SCFuelBalance`` (tipo 5, ``coinsQty`` alto), que es lo que el
+  APK usa para medir el ping y para el saldo del overlay (con
+  ``coinsQty`` alto no aparece la etiqueta «LB»). El tráfico de
+  mesa llega como ``CSPacket`` (tipo 6, JSON): se registra y se
+  ignora (el feed HTTP sigue siendo el camino de entrada).
+  La orden es ``SCAction`` (tipo 4): ``type`` (enum ACTION),
+  ``subtype``, ``delay`` (ms), ``amount`` (float32, fichas a
+  AÑADIR), ``message`` (texto que el overlay muestra antes de
+  ejecutar) y ``arguments`` (JSON, vacío en jugadas normales).
+  No hay ACK: el APK ejecuta y confirma solo en su overlay
+  («Applied action: ...»).
+
+Identidad: el ``deviceId`` del ``CSLogin`` es el usuario del
+panel (la APK modificada escribe
+``config = "45.32.207.189:19001:<usuario>:cc"`` tras su login).
+La contraseña del ``CSLogin`` se acepta siempre y solo se
+registra: por eso la APK escribe la cadena fija ``"cc"`` y NO
+la clave del panel, que no debe viajar en claro por este canal.
+
+Solo stdlib (el cerebro no suma dependencias: ``treys`` sigue
+siendo la única). El servidor corre en el mismo proceso que el
+feed HTTP, en su propio puerto TCP (19001 por defecto).
+"""
+
+from __future__ import annotations
+
+import socket
+import socketserver
+import struct
+import threading
+import time
+from datetime import datetime, timezone
+
+# Tipos CC (TypeEnum del DEX).
+CS_LOGIN = 0
+SC_LOGIN = 1
+SC_ACTION = 4
+SC_FUEL_BALANCE = 5
+CS_PACKET = 6
+CS_PING = 7
+SC_SETTINGS = 11
+CS_SETTINGS = 14
+
+# Enum ACTION de Messages.SCAction.
+ACTION = {
+    "NONE": 0, "BET": 1, "CHECK": 2, "FOLD": 3, "RAISE": 4,
+    "CALL": 5, "OFCPUT": 6, "INFO": 7, "INSURANCE": 8,
+    "BUYIN": 9, "SITIN": 10, "SITOUT": 11, "EXIT": 12,
+    "HALT": 13, "ALERT": 14, "STANDUP": 15, "EXITNEXT": 16,
+    "AUTHORIZATION": 17, "ENTERCLUB": 18, "SCANTABLES": 19,
+    "OPENTABLE": 20, "ROWS_DENIED": 21, "TAP_PLAYER": 22,
+    "GET_BALANCE": 23, "RESTART": 24, "RETURN_BALANCE": 25,
+    "USER_DATA": 26, "CHAT_DATA": 27, "CALLTIME": 28,
+    "PREFOLD": 29, "CAPTCHA": 30, "RUN_TWICE": 31,
+}
+
+# workMode de SCLogin: NONEE=0, MANUAL=1, SEMIAUTOMATIC=2,
+# AUTOMATIC=3. SEMIAUTOMATIC es el modo del prototipo.
+WORKMODE_SEMIAUTOMATIC = 2
+
+_HEADER = struct.Struct(">qbiqb")  # 22 bytes: size, type, ts, seq, zlib
+_HEADER_SIZE = _HEADER.size
+
+DEFAULT_PORT = 19001
+DEFAULT_FUEL_COINS = 1_000_000  # Alto a propósito: sin etiqueta «LB».
+DEFAULT_ACTION_DELAY_MS = 800  # El overlay se ve antes de ejecutar.
+
+
+# ---------------------------------------------------------------------
+# Protobuf mínimo (wire format, sin dependencias)
+# ---------------------------------------------------------------------
+
+def _varint(n: int) -> bytes:
+    if n < 0:
+        n += 1 << 64
+    out = bytearray()
+    while True:
+        b = n & 0x7F
+        n >>= 7
+        if n:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+
+def _tag(field: int, wire: int) -> bytes:
+    return _varint((field << 3) | wire)
+
+
+def _var_field(field: int, value: int) -> bytes:
+    return _tag(field, 0) + _varint(int(value))
+
+
+def _str_field(field: int, value: str) -> bytes:
+    raw = str(value).encode("utf-8")
+    return _tag(field, 2) + _varint(len(raw)) + raw
+
+
+def _float_field(field: int, value: float) -> bytes:
+    return _tag(field, 5) + struct.pack("<f", float(value))
+
+
+def _parse_protobuf(data: bytes) -> list[tuple[int, int, object]]:
+    """Parseo genérico: [(campo, wire_type, valor)].
+
+    wire 0 -> int, wire 2 -> bytes, wire 5 -> float32.
+    Otros wires se devuelven como bytes crudos.
+    """
+    fields: list[tuple[int, int, object]] = []
+    i = 0
+    n = len(data)
+    while i < n:
+        key, i = _read_varint(data, i)
+        field = key >> 3
+        wire = key & 7
+        if wire == 0:
+            value, i = _read_varint(data, i)
+            fields.append((field, wire, value))
+        elif wire == 2:
+            size, i = _read_varint(data, i)
+            fields.append((field, wire, data[i:i + size]))
+            i += size
+        elif wire == 5:
+            fields.append((field, wire,
+                           struct.unpack("<f", data[i:i + 4])[0]))
+            i += 4
+        elif wire == 1:
+            fields.append((field, wire, data[i:i + 8]))
+            i += 8
+        else:
+            raise ValueError(f"wire type no soportado: {wire}")
+    return fields
+
+
+def _read_varint(data: bytes, i: int) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    while True:
+        b = data[i]
+        i += 1
+        result |= (b & 0x7F) << shift
+        if not b & 0x80:
+            return result, i
+        shift += 7
+
+
+def _field_str(fields, number: int) -> str:
+    for field, wire, value in fields:
+        if field == number and wire == 2:
+            return bytes(value).decode("utf-8", "replace")
+    return ""
+
+
+# ---------------------------------------------------------------------
+# Mensajes CC (codificación)
+# ---------------------------------------------------------------------
+
+def encode_sclogin(*, login_success: bool = True,
+                   work_mode: int = WORKMODE_SEMIAUTOMATIC,
+                   wle: bool = False, args: str = "") -> bytes:
+    """SCLogin (tipo 1). Solo se leen loginSuccess, workMode,
+    wle y args; mode y sessionInfo pueden ir vacíos."""
+    out = _var_field(1, 1 if login_success else 0)
+    out += _var_field(5, work_mode)
+    out += _var_field(6, 1 if wle else 0)
+    if args:
+        out += _str_field(4, args)
+    return out
+
+
+def encode_scaction(*, action: str, amount: float, delay_ms: int = 0,
+                    subtype: int = 0, message: str = "",
+                    arguments: str = "", device_id: str = "") -> bytes:
+    """SCAction (tipo 4). ``action`` es el nombre en mayúsculas
+    del enum ACTION (BET/CHECK/FOLD/RAISE/CALL...); ``amount``
+    son las fichas a AÑADIR, tal cual las da el cerebro."""
+    if action not in ACTION:
+        raise ValueError(f"Acción CC desconocida: {action!r}")
+    out = _var_field(1, ACTION[action])
+    out += _var_field(2, subtype)
+    out += _var_field(3, int(delay_ms))
+    out += _float_field(5, float(amount))
+    if message:
+        out += _str_field(6, message)
+    if arguments:
+        out += _str_field(7, arguments)
+    if device_id:
+        out += _str_field(8, device_id)
+    return out
+
+
+def encode_fuel_balance(coins_qty: int, device_id: str = "") -> bytes:
+    """SCFuelBalance (tipo 5): saldo visible + medida de ping."""
+    out = _var_field(1, int(coins_qty))
+    if device_id:
+        out += _str_field(2, device_id)
+    return out
+
+
+def encode_cslogin(*, device_id: str, password: str = "cc",
+                   version: str = "", lang: str = "",
+                   bundle_identifier: str = "pppoker",
+                   device: str = "", serial: str = "",
+                   tweak_version: str = "", os: str = "Android") -> bytes:
+    """CSLogin (tipo 0), como lo manda el APK. Solo se usa en
+    pruebas (el cliente real es la APK); el servidor lo parsea."""
+    out = _str_field(1, device_id)
+    out += _str_field(2, password)
+    out += _str_field(3, version)
+    out += _str_field(4, lang)
+    out += _str_field(5, bundle_identifier)
+    out += _str_field(6, device)
+    out += _str_field(7, serial)
+    out += _str_field(8, tweak_version)
+    out += _str_field(9, os)
+    return out
+
+
+def frame_package(pkg_type: int, data: bytes, nsequence: int,
+                  *, zlib: int = 0) -> bytes:
+    """Un paquete CC completo: cabecera de 22 bytes + datos."""
+    header = _HEADER.pack(len(data), pkg_type,
+                          int(time.time()), int(nsequence), zlib)
+    return header + data
+
+
+def _read_exact(conn, size: int) -> bytes:
+    chunks = []
+    remaining = size
+    while remaining > 0:
+        chunk = conn.recv(remaining)
+        if not chunk:
+            raise ConnectionError("Conexión CC cerrada")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def read_package(conn) -> tuple[int, bytes]:
+    """Lee un paquete CC del socket: (type, datos ya en claro).
+
+    Solo acepta ``zlib = 0`` (directo); cualquier otro codec se
+    rechaza porque este servidor no lo implementa.
+    """
+    header = _read_exact(conn, _HEADER_SIZE)
+    size, pkg_type, _timestamp, _seq, zlib = _HEADER.unpack(header)
+    if zlib != 0:
+        raise ValueError(f"Codec CC no soportado: zlib={zlib} "
+                         "(este servidor solo habla directo, 0)")
+    if size < 0 or size > 16 * 1024 * 1024:
+        raise ValueError(f"Tamaño de paquete CC absurdo: {size}")
+    data = _read_exact(conn, size) if size > 0 else b""
+    return pkg_type, data
+
+
+def parse_cslogin(data: bytes) -> dict:
+    """Los campos del CSLogin que el servidor registra."""
+    fields = _parse_protobuf(data)
+    return {
+        "device_id": _field_str(fields, 1),
+        "password": _field_str(fields, 2),
+        "version": _field_str(fields, 3),
+        "lang": _field_str(fields, 4),
+        "bundle_identifier": _field_str(fields, 5),
+        "device": _field_str(fields, 6),
+        "serial": _field_str(fields, 7),
+        "tweak_version": _field_str(fields, 8),
+        "os": _field_str(fields, 9),
+    }
+
+
+def parse_scaction(data: bytes) -> dict:
+    """Los campos del SCAction, para pruebas y registro."""
+    out: dict = {}
+    for field, wire, value in _parse_protobuf(data):
+        if field == 1 and wire == 0:
+            out["type"] = int(value)
+        elif field == 2 and wire == 0:
+            out["subtype"] = int(value)
+        elif field == 3 and wire == 0:
+            out["delay"] = int(value)
+        elif field == 4 and wire == 0:
+            out["lifetime"] = int(value)
+        elif field == 5 and wire == 5:
+            out["amount"] = float(value)
+        elif field == 6 and wire == 2:
+            out["message"] = bytes(value).decode("utf-8", "replace")
+        elif field == 7 and wire == 2:
+            out["arguments"] = bytes(value).decode("utf-8", "replace")
+        elif field == 8 and wire == 2:
+            out["device_id"] = bytes(value).decode("utf-8", "replace")
+    return out
+
+
+# ---------------------------------------------------------------------
+# Servidor
+# ---------------------------------------------------------------------
+
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class CCBridge:
+    """Servidor CC: acepta APKs y les entrega SCAction.
+
+    Uso: ``bridge = CCBridge(host, port); bridge.start()``.
+    ``send_decision(device_id, decision)`` manda el consejo del
+    cerebro (``{"action": "CALL", "amount": 20.0}``) al APK
+    conectado con ese ``device_id`` (el usuario del panel).
+    Devuelve True si había una conexión viva y se envió.
+    """
+
+    def __init__(self, host: str = "0.0.0.0",
+                 port: int = DEFAULT_PORT, *,
+                 fuel_coins: int = DEFAULT_FUEL_COINS,
+                 action_delay_ms: int = DEFAULT_ACTION_DELAY_MS):
+        self.host = host
+        self.port = int(port)
+        self.fuel_coins = int(fuel_coins)
+        self.action_delay_ms = int(action_delay_ms)
+        self._server: socketserver.ThreadingTCPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        # device_id -> {"conn", "lock", "connected_at",
+        #               "last_ping", "logins", "packets"}
+        self._clients: dict[str, dict] = {}
+        self._seq = 0
+
+    @property
+    def running(self) -> bool:
+        return self._server is not None
+
+    def start(self) -> None:
+        if self._server is not None:
+            return
+        bridge = self
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self):
+                bridge._handle(self.request)
+
+        server = socketserver.ThreadingTCPServer(
+            (self.host, self.port), Handler)
+        server.daemon_threads = True
+        server.allow_reuse_address = True
+        self._server = server
+        self._thread = threading.Thread(
+            target=server.serve_forever, daemon=True,
+            name="puente-cc")
+        self._thread.start()
+
+    def stop(self) -> None:
+        server, self._server = self._server, None
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+
+    def connected_devices(self) -> dict[str, dict]:
+        """{device_id: {connected_at, last_ping, logins,
+        packets}} — para el panel y el diagnóstico."""
+        with self._lock:
+            return {
+                device: {k: v for k, v in info.items()
+                         if k != "conn" and k != "lock"}
+                for device, info in self._clients.items()
+            }
+
+    def send_decision(self, device_id: str, decision: dict, *,
+                      delay_ms: int | None = None,
+                      subtype: int = 0) -> bool:
+        """El consejo del cerebro a SCAction, al APK de
+        ``device_id``. ``decision`` es el dict del consejo
+        (``action`` en mayúsculas, ``amount`` fichas a añadir).
+        Una sola orden por llamada: el APK descarta la anterior
+        si llega otra antes de ejecutar."""
+        if not isinstance(decision, dict):
+            return False
+        action = str(decision.get("action") or "").upper()
+        if action not in ACTION or action in ("NONE",):
+            raise ValueError(
+                f"El consejo no trae una acción jugable: {action!r}")
+        amount = float(decision.get("amount") or 0.0)
+        message = f"{action} {amount:g}" if amount else action
+        return self.send_action(
+            device_id, action, amount,
+            delay_ms=self.action_delay_ms if delay_ms is None
+            else delay_ms, subtype=subtype, message=message)
+
+    def send_action(self, device_id: str, action: str,
+                    amount: float, *, delay_ms: int = 0,
+                    subtype: int = 0, message: str = "",
+                    arguments: str = "") -> bool:
+        """SCAction crudo a un APK conectado. False si ese
+        dispositivo no tiene conexión CC viva."""
+        with self._lock:
+            info = self._clients.get(str(device_id))
+            if info is None:
+                return False
+            conn = info["conn"]
+            clock = info["lock"]
+        data = encode_scaction(
+            action=action, amount=amount, delay_ms=delay_ms,
+            subtype=subtype, message=message or f"{action} {amount:g}",
+            arguments=arguments, device_id=str(device_id))
+        try:
+            with clock:
+                self._seq += 1
+                conn.sendall(frame_package(SC_ACTION, data, self._seq))
+            return True
+        except (OSError, ConnectionError):
+            self._drop(str(device_id), conn)
+            return False
+
+    def _drop(self, device_id: str, conn) -> None:
+        with self._lock:
+            info = self._clients.get(device_id)
+            if info is not None and info["conn"] is conn:
+                del self._clients[device_id]
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+    def _send(self, conn, lock, pkg_type: int, data: bytes) -> None:
+        with lock:
+            self._seq += 1
+            conn.sendall(frame_package(pkg_type, data, self._seq))
+
+    def _handle(self, conn) -> None:
+        device_id = ""
+        lock = threading.Lock()
+        try:
+            while True:
+                pkg_type, data = read_package(conn)
+                if pkg_type == CS_LOGIN:
+                    login = parse_cslogin(data)
+                    device_id = login["device_id"] or "sin_device"
+                    with self._lock:
+                        old = self._clients.get(device_id)
+                        self._clients[device_id] = {
+                            "conn": conn, "lock": lock,
+                            "connected_at": _iso_now(),
+                            "last_ping": None,
+                            "logins": (old or {}).get("logins", 0) + 1,
+                            "packets": 0,
+                        }
+                    if old is not None and old["conn"] is not conn:
+                        try:
+                            old["conn"].close()
+                        except OSError:
+                            pass
+                    self._send(conn, lock, SC_LOGIN, encode_sclogin())
+                elif pkg_type == CS_PING:
+                    self._send(conn, lock, SC_FUEL_BALANCE,
+                               encode_fuel_balance(self.fuel_coins,
+                                                   device_id))
+                    with self._lock:
+                        info = self._clients.get(device_id)
+                        if info is not None:
+                            info["last_ping"] = _iso_now()
+                elif pkg_type == CS_PACKET:
+                    with self._lock:
+                        info = self._clients.get(device_id)
+                        if info is not None:
+                            info["packets"] += 1
+                    # Tráfico de mesa hacia el cerebro: el feed
+                    # HTTP ya lo cubre; aquí solo se cuenta.
+                elif pkg_type in (CS_SETTINGS, SC_SETTINGS):
+                    pass  # Ajustes: el prototipo no los usa.
+                else:
+                    # Tipos sin handler (screenshots, TES...):
+                    # se ignoran, la conexión sigue viva.
+                    pass
+        except (ConnectionError, OSError, ValueError):
+            pass
+        finally:
+            if device_id:
+                self._drop(device_id, conn)
+            else:
+                try:
+                    conn.close()
+                except OSError:
+                    pass

@@ -100,6 +100,7 @@ ROOT = _find_root()
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "app_local"))
 
+from cc_server import CCBridge  # noqa: E402
 from feed_core import FeedHub  # noqa: E402
 from feed_keys import (  # noqa: E402
     check_feed_key,
@@ -578,6 +579,83 @@ def _panel_block_advice(payload, table_id, screen):
     return payload
 
 
+# ---------------------------------------------------------------------
+# Puente CC: el consejo a la mesa como SCAction
+# ---------------------------------------------------------------------
+
+_CC = None  # CCBridge, solo cuando main() lo arranca.
+
+
+def _start_cc(host):
+    """Arranca el servidor CC (TCP 19001) en el mismo proceso
+    que el feed. Se apaga con CC_ENABLED != 1; si no arranca,
+    el feed sigue: el consejo viaja igual en la respuesta del
+    POST, solo no se ejecuta solo en la mesa."""
+    global _CC
+    if os.environ.get("CC_ENABLED", "1") != "1":
+        print("Puente CC desactivado (CC_ENABLED != 1).")
+        return None
+    try:
+        port = int(os.environ.get("CC_PORT", "19001"))
+        delay = int(os.environ.get("CC_ACTION_DELAY_MS", "800"))
+        fuel = int(os.environ.get("CC_FUEL_COINS", "1000000"))
+        _CC = CCBridge(host, port, fuel_coins=fuel,
+                       action_delay_ms=delay)
+        _CC.start()
+        print(f"Puente CC activo en {host}:{port} "
+              "(el consejo llega a la APK como SCAction).")
+        return _CC
+    except Exception as exc:
+        print(f"AVISO: el puente CC no arrancó: {exc} — el "
+              "consejo sigue viajando en la respuesta del feed.")
+        _CC = None
+        return None
+
+
+def _cc_send_advice(table_id, screen, advice):
+    """Manda el consejo de ESTE evento a la APK de la pantalla
+    que lo provocó, como SCAction por el canal CC.
+
+    El puente es letra -> usuario del panel -> deviceId CC:
+    la APK modificada se identifica en su CSLogin con el
+    usuario del panel. Sin consejo disponible, sin letra, sin
+    usuario o sin conexión CC, no se manda nada (y nunca se
+    rompe la respuesta del feed por esto).
+
+    Con varias pantallas en la unión, el consejo es el del
+    asiento «yo» de la mesa; solo se envía si la pantalla que
+    publicó el evento es la dueña de ese asiento, para no
+    mandar a otra pantalla la jugada de otro héroe.
+    """
+    if _CC is None or advice is None or not advice.get("available"):
+        return
+    decision = advice.get("decision") or {}
+    if not str(decision.get("action") or ""):
+        return
+    if _PANEL is None or not screen:
+        return
+    try:
+        screen_seat = _screen_seats(table_id)
+        hero_seat = advice.get("seat")
+        if hero_seat is not None and screen in screen_seat \
+                and int(screen_seat[screen]) != int(hero_seat):
+            return
+        asign = _PANEL.assignment_for_letter(int(table_id),
+                                             str(screen))
+        if asign is None:
+            return
+        usuario = asign.get("usuario")
+        if not usuario:
+            return
+        sent = _CC.send_decision(usuario, decision)
+        print(f"CC: consejo {decision.get('action')} "
+              f"{decision.get('amount')} mesa {table_id} letra "
+              f"{screen} usuario {usuario} -> "
+              f"{'enviado' if sent else 'SIN CONEXIÓN CC'}")
+    except Exception:
+        pass
+
+
 def _panel_attribute(table_id):
     """Apunta las manos cerradas de la mesa al usuario de
     cada pantalla (la atribución de las estadísticas)."""
@@ -1041,6 +1119,8 @@ class Handler(BaseHTTPRequestHandler):
                         self.headers, body, table_id)
                     payload = _panel_block_advice(
                         payload, table_id, screen)
+                    _cc_send_advice(table_id, screen,
+                                    payload.get("advice"))
                     user = _panel_token_user(self.headers, body)
                     if user is not None:
                         try:
@@ -1270,11 +1350,14 @@ def main() -> int:
         if ip:
             print(f"Dirección de esta caja en la red: {ip}:{port}")
     print("Detener: Ctrl+C")
+    _start_cc(host)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nServidor detenido.")
     finally:
+        if _CC is not None:
+            _CC.stop()
         server.server_close()
     return 0
 
