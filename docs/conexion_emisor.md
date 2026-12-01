@@ -130,6 +130,16 @@ Rutas hermanas, por si el emisor las ocupa:
   (campo `llave`) y el emisor la lee de ahí — nadie la
   teclea. La guía de contratación e instalación está en
   `docs/guia_servidor_rentado.md`.
+- **Todo por HTTPS (v2.12).** En el servidor rentado,
+  TODO el servicio — el enchufe y el login del panel —
+  viaja por **HTTPS** con un certificado propio generado
+  en la caja al instalar (la IP del servidor como nombre
+  válido; sin dominio no hay autoridad pública que lo
+  firme). El emisor debe usar `https://` y **fijar la
+  huella SHA-256 del certificado** en su configuración —
+  la imprime el instalador al terminar —: solo confía en
+  el servidor que presente ESA huella. En la copia local
+  el servicio sigue en HTTP como siempre.
 
 ## 4. Campos obligatorios de TODO evento
 

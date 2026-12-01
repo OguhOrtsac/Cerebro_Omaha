@@ -76,12 +76,13 @@ nueve hechos:
    (`--panel-crear-admin`); sin esa siembra, `/panel`
    es 404. Detalle: `docs/panel_super_reporte.md`.
 9. **Estado al 2026-12-01**: contrato del enchufe
-   v2.11 (Hold'em desde v2.9, capa de torneo ICM y
-   burbuja desde v2.10, Super Panel desde v2.11),
-   corte del servidor verificado por equivalencia contra
-   el programa completo, suite de 1349 pruebas (1
-   saltada). Lo que falta está declarado en §9, no
-   escondido.
+   v2.12 (Hold'em desde v2.9, capa de torneo ICM y
+   burbuja desde v2.10, Super Panel desde v2.11, todo
+   el servicio por HTTPS con certificado propio desde
+   v2.12), corte del servidor verificado por
+   equivalencia contra el programa completo, suite de
+   1352 pruebas (1 saltada). Lo que falta está
+   declarado en §9, no escondido.
 
 **Lo que necesita para funcionar (la lista completa):**
 
@@ -237,7 +238,7 @@ que tenerla sin medir.
 
 ---
 
-## 3. Los datos que espera (el contrato del enchufe, v2.10)
+## 3. Los datos que espera (el contrato del enchufe, v2.12)
 
 El detalle normativo vive en `docs/` (en especial
 `docs/conexion_emisor.md`, la especificación para quien
@@ -248,6 +249,15 @@ completo). Esto es el resumen fiel.
 
 - `POST /api/feed/event`, un evento JSON por petición, a
   `http://<dirección-del-servidor>:8765`.
+- En la caja rentada, TODO viaja por **HTTPS** (v2.12):
+  certificado propio generado al instalar, con la IP
+  como nombre válido; el cliente fija la huella SHA-256
+  del certificado (la imprime el instalador) y solo
+  confía en el servidor que la presente. Sin las
+  variables `PLO6_TLS_CERT`/`PLO6_TLS_KEY` el servidor
+  sirve HTTP como antes (la copia local no cambia); con
+  las variables puestas y archivos que no cargan, el
+  arranque falla — nada de caer en silencio a HTTP.
 - El consejo regresa en la RESPUESTA de la misma petición
   cuando el evento deja a un héroe por actuar. También se
   puede consultar: `GET /api/feed/advice` y
@@ -565,6 +575,18 @@ está en `docs/guia_red_privada.md`.
 - Auditorías HTTP reales contra el servidor: 9/9 en el
   candado (sin llave, llave ajena, ruta cerrada, llave
   correcta por encabezado y por cuerpo).
+- **Actualización v2.12 (2026-12-01)**: todo el servicio
+  de la caja viaja por HTTPS con certificado propio —
+  decisión del Ingeniero, porque por el login del panel
+  viajan contraseñas —. El instalador lo genera una sola
+  vez (nunca lo regenera: su huella queda fijada en la
+  app de cada jugador) y la unidad de systemd pasa las
+  rutas al servidor (`PLO6_TLS_CERT`/`PLO6_TLS_KEY`).
+  Pruebas: `tests/test_feed_server_tls.py` — sin las
+  variables, HTTP de siempre; con certificado, HTTPS y
+  el certificado servido es exactamente ese (huella
+  comparada); con rutas TLS rotas, el arranque falla con
+  mensaje claro.
 
 ## 9. Lo que falta (declarado, no escondido)
 

@@ -70,11 +70,40 @@ con la llave de su pantalla en el campo `llave`.
 
 ## Comprobar que vive
 
+En la caja el servicio habla HTTPS (ver la sección
+siguiente); el `-k` acepta el certificado propio en esta
+comprobación local:
+
 ```bash
-curl http://127.0.0.1:8765/salud
+curl -k https://127.0.0.1:8765/salud
 # → {"ok": true, "servidor": "feed"}
 ```
 
 Sin llave, `POST /api/feed/event` responde 401; con la
 llave de otra pantalla, 403. Todo lo que no sea el enchufe
-responde 404: en esta caja no hay nada más.
+(y el panel, si está sembrado) responde 404.
+
+## HTTPS (v2.12): la decisión
+
+En la caja rentada, **todo el servicio viaja por HTTPS**
+— el enchufe y el Super Panel, incluido el login — porque
+por el login viajan contraseñas y en HTTP puro viajarían
+legibles. Como la caja es una IP sin dominio, no hay
+autoridad pública que firme el certificado: el instalador
+genera **un certificado propio** en la propia caja
+(`/opt/cerebro/tls.crt` + `tls.key`, la IP pública como
+nombre válido), una sola vez — nunca lo regenera, porque
+su **huella SHA-256 queda fijada en la app de cada
+jugador**: la app solo confía en el servidor que presente
+esa huella, y el instalador la imprime en su rótulo final.
+Al entrar al panel desde el navegador, este mostrará el
+aviso típico de «certificado propio»: se acepta una vez
+comprobando que la huella es la del instalador.
+
+El servidor solo habla HTTPS si el entorno trae
+`PLO6_TLS_CERT` y `PLO6_TLS_KEY` (la unidad de systemd que
+escribe el instalador las trae puestas). Sin esas
+variables sirve HTTP como siempre: la copia local del
+programa no cambia en nada. Con las variables puestas y
+archivos que no cargan, el arranque **falla** con mensaje
+claro — nada de caer en silencio a HTTP.

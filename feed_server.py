@@ -41,6 +41,16 @@ Configuración: la misma del programa local —
 ``link_config.json`` (rol/puerto), y las variables
 ``PLO6_*`` de rutas (mesas, manos, feed, marchas, llaves).
 
+HTTPS (v2.12): si el entorno trae ``PLO6_TLS_CERT`` y
+``PLO6_TLS_KEY`` (rutas a los PEM), TODO el servicio —
+enchufe y panel, incluido el login — viaja por HTTPS con
+ese certificado propio, en el mismo puerto; el instalador
+de la caja lo genera y deja las variables puestas en la
+unidad de systemd. Sin las variables, HTTP plano como
+siempre (la copia local no cambia). Con las variables
+puestas y archivos que no cargan, el arranque FALLA con
+mensaje claro: nada de caer en silencio a HTTP.
+
 Uso en la caja:
 
     python feed_server.py --crear-mesa "Mesa del equipo"
@@ -61,6 +71,7 @@ from __future__ import annotations
 
 import json
 import os
+import ssl
 import sys
 import threading
 import urllib.parse
@@ -1144,6 +1155,40 @@ def _panel_crear_admin(usuario: str, forzar: bool) -> int:
     return 0
 
 
+def _wrap_tls(server) -> bool:
+    """Envuelve el socket del servidor en TLS si el entorno
+    trae ``PLO6_TLS_CERT`` y ``PLO6_TLS_KEY``.
+
+    Sin las dos variables: HTTP plano, como siempre (la
+    copia local del Ingeniero no cambia en nada). Con las
+    variables puestas pero archivos que no cargan, el
+    arranque FALLA con mensaje claro: con las rutas TLS
+    pedidas, nada de caer en silencio a HTTP.
+    """
+    cert = os.environ.get("PLO6_TLS_CERT")
+    key = os.environ.get("PLO6_TLS_KEY")
+    if not cert and not key:
+        return False
+    if not cert or not key:
+        raise SystemExit(
+            "PLO6_TLS_CERT y PLO6_TLS_KEY deben venir "
+            "juntas y falta una de las dos: el servidor "
+            "no arranca.")
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    try:
+        context.load_cert_chain(certfile=cert, keyfile=key)
+    except (OSError, ssl.SSLError) as exc:
+        raise SystemExit(
+            f"No pude cargar el certificado TLS "
+            f"(PLO6_TLS_CERT={cert}, PLO6_TLS_KEY={key}): "
+            f"{exc}. El servidor no arranca: con las rutas "
+            "TLS puestas, nada de caer en silencio a HTTP.")
+    server.socket = context.wrap_socket(server.socket,
+                                        server_side=True)
+    print(f"HTTPS activo (certificado propio): {cert}")
+    return True
+
+
 def main() -> int:
     args = sys.argv[1:]
     if args[:1] == ["--panel-crear-admin"]:
@@ -1216,8 +1261,10 @@ def main() -> int:
               "superadministrador; créela con "
               "--panel-crear-admin).")
     server = ThreadingHTTPServer((host, port), Handler)
+    tls_on = _wrap_tls(server)
+    scheme = "https" if tls_on else "http"
     print("Servidor del equipo (solo el cerebro, esperando datos)")
-    print(f"Escuchando en {host}:{port}")
+    print(f"Escuchando en {scheme}://{host}:{port}")
     if link_cfg and link_cfg["rol"] == "centro":
         ip = detect_center_ip()
         if ip:

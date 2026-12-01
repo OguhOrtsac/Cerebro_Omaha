@@ -23,11 +23,19 @@
 #      (solo si no existe ya: se detecta en el almacén de mesas).
 #   6. Genera las llaves de las pantallas A, B y C (solo si el
 #      archivo de llaves no existe) y las IMPRIME al final.
+#   6b. Genera el certificado propio de HTTPS (solo si no
+#      existe): /opt/cerebro/tls.crt + tls.key, con la IP
+#      pública como nombre válido. La unidad pasa las rutas
+#      al servidor por PLO6_TLS_CERT / PLO6_TLS_KEY y TODO
+#      el servicio (enchufe y panel, incluido el login)
+#      viaja por HTTPS. La huella SHA-256 se imprime al
+#      final: es la que se fija en la app de cada jugador.
 #   7. Instala la unidad systemd «cerebro» y la deja corriendo
 #      y habilitada (vuelve sola si la caja se reinicia).
 #   8. Abre el puerto en ufw si el cortafuegos está activo.
-#   9. Comprueba que el servicio vive (systemd + GET /salud);
-#      si algo falla, lo dice y sale con código distinto de 0.
+#   9. Comprueba que el servicio vive (systemd + GET /salud
+#      por HTTPS); si algo falla, lo dice y sale con código
+#      distinto de 0.
 #
 # Es IDEMPOTENTE: se puede correr de nuevo sin duplicar la
 # mesa, sin pisar las llaves ni la configuración del enlace.
@@ -36,6 +44,8 @@
 #   PLO6_TABLES_DB   = /opt/cerebro/data/tables.sqlite
 #   PLO6_FEED_KEYS   = /opt/cerebro/feed_keys.json
 #   PLO6_LINK_CONFIG = /opt/cerebro/link_config.json
+#   PLO6_TLS_CERT    = /opt/cerebro/tls.crt
+#   PLO6_TLS_KEY     = /opt/cerebro/tls.key
 # (Sin PLO6_TABLES_DB el almacén caería en data/tables.sqlite
 # del paquete, que es el mismo sitio; se fija por claridad.
 # Las llaves y el enlace SÍ necesitan la variable: su ruta por
@@ -54,6 +64,8 @@ export DEBIAN_FRONTEND=noninteractive
 export PLO6_TABLES_DB="$DEST/data/tables.sqlite"
 export PLO6_FEED_KEYS="$DEST/feed_keys.json"
 export PLO6_LINK_CONFIG="$DEST/link_config.json"
+export PLO6_TLS_CERT="$DEST/tls.crt"
+export PLO6_TLS_KEY="$DEST/tls.key"
 
 paso() { printf '\n==> %s\n' "$*"; }
 fallo() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
@@ -67,9 +79,9 @@ fallo() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
 # ---------------------------------------------------------------------
 # 1. Paquetes del sistema.
 # ---------------------------------------------------------------------
-paso "Instalando paquetes del sistema (python3, pip, git, curl)…"
+paso "Instalando paquetes del sistema (python3, pip, git, curl, openssl)…"
 apt-get update
-apt-get install -y python3 python3-pip git curl ca-certificates
+apt-get install -y python3 python3-pip git curl ca-certificates openssl
 
 # ---------------------------------------------------------------------
 # 2. La librería del motor. En Ubuntu 24.04 el pip del sistema es
@@ -157,6 +169,26 @@ fi
 chmod 600 "$PLO6_FEED_KEYS" || true
 
 # ---------------------------------------------------------------------
+# 6b. El certificado propio de HTTPS, SOLO si no existe: jamás se
+#     regenera uno que ya esté, porque su huella SHA-256 queda
+#     fijada en la app de cada jugador — cambiarla los dejaría
+#     fuera. Nombre válido: la IP pública de la caja (SAN).
+# ---------------------------------------------------------------------
+if [ -f "$PLO6_TLS_CERT" ] && [ -f "$PLO6_TLS_KEY" ]; then
+  paso "El certificado HTTPS ya existe ($PLO6_TLS_CERT): no se regenera."
+else
+  paso "Generando el certificado propio de HTTPS (CN=$IP_PUBLICA)…"
+  openssl req -x509 -newkey rsa:2048 \
+    -keyout "$PLO6_TLS_KEY" -out "$PLO6_TLS_CERT" \
+    -days 825 -nodes \
+    -subj "/CN=$IP_PUBLICA" \
+    -addext "subjectAltName=IP:$IP_PUBLICA"
+fi
+[ -f "$PLO6_TLS_CERT" ] && [ -f "$PLO6_TLS_KEY" ] \
+  || fallo "No quedó el certificado HTTPS en $DEST (tls.crt/tls.key)."
+chmod 600 "$PLO6_TLS_KEY" || true
+
+# ---------------------------------------------------------------------
 # 7. El servicio permanente (systemd).
 # ---------------------------------------------------------------------
 paso "Instalando el servicio «cerebro» (systemd)…"
@@ -173,6 +205,8 @@ ExecStart=/usr/bin/python3 $DEST/feed_server.py
 Environment=PLO6_TABLES_DB=$DEST/data/tables.sqlite
 Environment=PLO6_FEED_KEYS=$DEST/feed_keys.json
 Environment=PLO6_LINK_CONFIG=$DEST/link_config.json
+Environment=PLO6_TLS_CERT=$DEST/tls.crt
+Environment=PLO6_TLS_KEY=$DEST/tls.key
 Restart=on-failure
 RestartSec=3
 
@@ -212,14 +246,14 @@ fi
 
 SALUD=""
 for _ in $(seq 1 20); do
-  if SALUD="$(curl -fsS "http://127.0.0.1:$PUERTO/salud" 2>/dev/null)"; then
+  if SALUD="$(curl -kfsS "https://127.0.0.1:$PUERTO/salud" 2>/dev/null)"; then
     break
   fi
   sleep 1
 done
 if [ -z "$SALUD" ]; then
   journalctl -u cerebro -n 30 --no-pager || true
-  fallo "El servidor no respondió en http://127.0.0.1:$PUERTO/salud."
+  fallo "El servidor no respondió en https://127.0.0.1:$PUERTO/salud."
 fi
 paso "El servidor respondió: $SALUD"
 
@@ -244,10 +278,15 @@ with open(sys.argv[1], encoding="utf-8") as fh:
 for pantalla, llave in datos["pantallas"].items():
     print(f"  Pantalla {pantalla}: {llave}")
 PY
+HUELLA_TLS="$(openssl x509 -in "$PLO6_TLS_CERT" -noout -fingerprint -sha256 | cut -d= -f2-)"
 cat <<EOF
 =====================================================================
   El enchufe del equipo quedó escuchando en:
-      http://$IP_PUBLICA:$PUERTO
+      https://$IP_PUBLICA:$PUERTO
+  Huella SHA-256 del certificado HTTPS (se fija en la app
+  de cada jugador: la app solo confía en el servidor que
+  presente ESTA huella):
+      $HUELLA_TLS
   La mesa del equipo es la nº $MESA_ID
   (ese número va como «table» en cada evento del enchufe).
 
