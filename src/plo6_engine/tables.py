@@ -250,7 +250,7 @@ def build_table_state(table: dict, hand_snapshot: Optional[dict] = None) -> dict
     }
 
 
-_SCHEMA = """
+_SCHEMA_TABLES = """
 CREATE TABLE IF NOT EXISTS tables (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
@@ -262,8 +262,6 @@ CREATE TABLE IF NOT EXISTS tables (
     huella TEXT,
     num_seats INTEGER NOT NULL DEFAULT 6
 );
-CREATE UNIQUE INDEX IF NOT EXISTS idx_tables_huella
-    ON tables (huella) WHERE huella IS NOT NULL;
 CREATE TABLE IF NOT EXISTS seats (
     table_id INTEGER NOT NULL REFERENCES tables (id) ON DELETE CASCADE,
     seat INTEGER NOT NULL,
@@ -273,6 +271,17 @@ CREATE TABLE IF NOT EXISTS seats (
     stack_bb REAL NOT NULL DEFAULT 100.0,
     PRIMARY KEY (table_id, seat)
 );
+"""
+
+# Aparte de las tablas: el índice sobre huella SOLO puede crearse
+# cuando la columna existe. En una BD anterior a v2.13 la columna la
+# añade la migración de __init__; si el índice se creara antes,
+# fallaría con "no such column: huella" (visto en el despliegue a
+# Vultr, 2026-12-01: el endpoint /api/feed/source caía con
+# RemoteDisconnected hasta migrar la BD a mano).
+_SCHEMA_INDEX = """
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tables_huella
+    ON tables (huella) WHERE huella IS NOT NULL;
 """
 
 
@@ -290,7 +299,7 @@ class TableStore:
         self._conn = sqlite3.connect(str(self.db_path))
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
-        self._conn.executescript(_SCHEMA)
+        self._conn.executescript(_SCHEMA_TABLES)
         # Migración: bases creadas antes de la ciega configurable.
         cols = {r[1] for r in self._conn.execute("PRAGMA table_info(tables)")}
         if "big_blind" not in cols:
@@ -307,6 +316,9 @@ class TableStore:
                 "ALTER TABLE tables ADD COLUMN num_seats INTEGER "
                 "NOT NULL DEFAULT 6"
             )
+        # El índice sobre huella, DESPUÉS de las migraciones: en una
+        # BD anterior a v2.13 la columna no existe hasta migrar.
+        self._conn.executescript(_SCHEMA_INDEX)
         self._conn.commit()
 
     # -- ciclo de vida -------------------------------------------------
@@ -387,7 +399,7 @@ class TableStore:
         return self.get_table(table_id)
 
     def find_by_huella(self, huella: str) -> Optional[dict]:
-        """La mesa con esa huella («clubid:roomid»), o None si
+        """La mesa con esa huella (el roomid, como texto), o None si
         ninguna mesa la tiene: es la búsqueda del primer
         avistamiento de las mesas dinámicas."""
         clean = _clean_huella(huella)
