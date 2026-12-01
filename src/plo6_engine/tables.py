@@ -356,8 +356,8 @@ class TableStore:
         abrir y la referencia de subida se miden en ella.
         ``num_seats`` es el nº de asientos físicos (5, 6 o 7; 6
         como siempre si no se dice nada). ``huella`` es la
-        identidad de la mesa de la sala («clubid:roomid») de las
-        mesas dinámicas; es única: dos mesas no comparten huella.
+        identidad de la mesa de la sala (SOLO el roomid, de las
+        mesas dinámicas); es única: dos mesas no comparten huella.
         """
         clean_name = _clean_table_name(name)
         clean_variant = _clean_variant(variant)

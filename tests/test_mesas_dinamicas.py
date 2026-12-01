@@ -25,6 +25,10 @@ sys.path.insert(0, str(ROOT / "src"))
 
 import feed_server  # noqa: E402
 from feed_core import FeedHub  # noqa: E402
+from feed_union import (  # noqa: E402
+    public_fingerprint,
+    snapshot_is_roster_growth,
+)
 from gear_core import GearStore  # noqa: E402
 from mesas_dinamicas import (  # noqa: E402
     TableResolutionError,
@@ -225,6 +229,57 @@ class TestResolucion(unittest.TestCase):
         _, _, avisos = resolve_event_table(
             self.store, snapshot(table_key=303, tid=303))
         self.assertEqual(avisos, [])
+
+
+class TestCrecimientoElenco(unittest.TestCase):
+    """La regla de crecimiento de la unión, pura: un snapshot
+    que SOLO AÑADE asientos es un cambio de elenco, no una mala
+    lectura (v2.13)."""
+
+    def test_solo_anadir_asientos_es_crecimiento(self):
+        old = public_fingerprint(
+            snapshot(seats=asientos(5)))
+        self.assertTrue(snapshot_is_roster_growth(
+            old, snapshot(seats=asientos(7))))
+
+    def test_anadir_con_stacks_movidos_sigue_siendo_crecimiento(self):
+        # Los stacks cambian durante el juego y NO se comparan.
+        old = public_fingerprint(snapshot(seats=asientos(5)))
+        seats = asientos(7)
+        seats[0]["stack"] = 1800.0
+        seats[4]["stack"] = 2600.0
+        self.assertTrue(snapshot_is_roster_growth(
+            old, snapshot(seats=seats)))
+
+    def test_quitar_un_asiento_no_es_crecimiento(self):
+        old = public_fingerprint(snapshot(seats=asientos(5)))
+        self.assertFalse(snapshot_is_roster_growth(
+            old, snapshot(seats=asientos(4))))
+
+    def test_cambiar_un_nombre_no_es_crecimiento(self):
+        old = public_fingerprint(snapshot(seats=asientos(5)))
+        seats = asientos(5)
+        seats[2]["name"] = "Otro"
+        self.assertFalse(snapshot_is_roster_growth(
+            old, snapshot(seats=seats)))
+
+    def test_cambiar_el_descriptor_no_es_crecimiento(self):
+        old = public_fingerprint(snapshot(seats=asientos(5)))
+        self.assertFalse(snapshot_is_roster_growth(
+            old, snapshot(seats=asientos(7), bb=40.0)))
+
+    def test_mismo_elenco_solo_stacks_no_es_crecimiento(self):
+        old = public_fingerprint(snapshot(seats=asientos(5)))
+        seats = asientos(5)
+        seats[0]["stack"] = 1500.0
+        self.assertFalse(snapshot_is_roster_growth(
+            old, snapshot(seats=seats)))
+
+    def test_huella_rota_no_es_crecimiento(self):
+        self.assertFalse(snapshot_is_roster_growth(
+            "no-json", snapshot(seats=asientos(7))))
+        self.assertFalse(snapshot_is_roster_growth(
+            "", snapshot(seats=asientos(7))))
 
 
 class TestMesasDinamicasServidor(unittest.TestCase):
@@ -594,32 +649,224 @@ class TestMesasDinamicasServidor(unittest.TestCase):
         self.assertTrue(p2.get("applied"), p2)
         self.assertEqual(self._tabla(table_id)["num_seats"], 7)
 
-    def test_un_snapshot_distinto_despues_no_lo_aplica_la_union(self):
-        # PUNTO ABIERTO (regla preexistente de la unión, no de
-        # este cambio): un snapshot posterior cuya parte pública
-        # difiere de la ya aplicada es ALARMA
-        # (snapshot_publico_discrepa) y NO se aplica — la parte
-        # pública ya aplicada manda. Por eso una mesa que nace
-        # de 5 NO crece a 7 por un snapshot posterior en el flujo
-        # vivo: el crecimiento solo ocurre si la mesa NACE con
-        # los 7 asientos (primer snapshot) o si el snapshot llega
-        # al receptor por otra vía. Cerrar esto exige una regla
-        # nueva en la unión (p. ej. «un snapshot que solo AÑADE
-        # asientos es un cambio de elenco, no una mala lectura»),
-        # decisión del Ingeniero, no de este cambio.
+    def test_un_snapshot_que_solo_anade_asientos_si_se_aplica_y_crece(
+            self):
+        # Regla v2.13 (decisión del Ingeniero 2026-12-01): un
+        # snapshot posterior que SOLO AÑADE asientos es un cambio
+        # de elenco, no una mala lectura: SE APLICA y la mesa
+        # CRECE (antes era alarma snapshot_publico_discrepa y la
+        # mesa se quedaba en 5). Los stacks cambian durante el
+        # juego y no se comparan: el segundo snapshot trae los
+        # stacks movidos y aun así crece.
         status, p1 = self._post(
             snapshot(table_key=555, num_seats=5, seats=asientos(5),
                      session="ses-5", seq=1), "jugador1")
         self.assertEqual(status, 200, p1)
         table_id = p1["table"]
         self.assertEqual(self._tabla(table_id)["num_seats"], 5)
+        seats7 = asientos(7)
+        seats7[0]["stack"] = 1800.0
+        seats7[1]["stack"] = 2200.0
         status, p2 = self._post(
-            snapshot(table_key=555, seats=asientos(7),
+            snapshot(table_key=555, num_seats=7, seats=seats7,
                      session="ses-5", seq=2), "jugador1")
+        self.assertEqual(status, 200, p2)
+        self.assertTrue(p2.get("applied"), p2)
+        self.assertFalse(p2.get("union_discrepancy"), p2)
+        self.assertTrue(
+            (p2.get("detail") or {}).get("roster_growth"), p2)
+        self.assertEqual(self._tabla(table_id)["num_seats"], 7)
+        ocupados = [s for s in self._tabla(table_id)["seats"]
+                    if s["kind"] != "empty"]
+        self.assertEqual(len(ocupados), 7)
+
+    def test_mesa_nace_con_7_por_num_seats_con_solo_2_ocupados(self):
+        # El caso del Ingeniero: llegar el primero a la mesa y
+        # esperar a que lleguen más. La mesa se define por su nº
+        # de ASIENTOS físicos, no por cuántos jugadores hay
+        # sentados: el primer snapshot trae num_seats=7 (seatNum
+        # de la sala) con solo 2 ocupados y la mesa NACE con 7.
+        status, payload = self._post(
+            snapshot(table_key=559, num_seats=7, seats=asientos(2),
+                     session="ses-a", seq=1), "jugador1")
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("applied"), payload)
+        self.assertTrue(payload.get("mesa_creada"), payload)
+        self.assertEqual(payload.get("letra"), "A", payload)
+        tabla = self._tabla(payload["table"])
+        self.assertEqual(tabla["num_seats"], 7)
+        self.assertEqual(len(tabla["seats"]), 7)
+        ocupados = [s for s in tabla["seats"] if s["kind"] != "empty"]
+        self.assertEqual(len(ocupados), 2)
+        vacios = [s for s in tabla["seats"] if s["kind"] == "empty"]
+        self.assertEqual(len(vacios), 5)
+
+    def test_crecimiento_5_a_7_en_flujo_vivo_con_mano_y_consejo(self):
+        # La mesa nace de 5, crece a 7 por un segundo snapshot en
+        # el flujo vivo (con la unión), y después se juega una
+        # mano completa en la mesa crecida, con consejo.
+        status, p1 = self._post(
+            snapshot(table_key=561, num_seats=5, seats=asientos(5),
+                     session="ses-5-7", seq=1), "jugador1")
+        self.assertEqual(status, 200, p1)
+        table_id = p1["table"]
+        self.assertEqual(self._tabla(table_id)["num_seats"], 5)
+        status, p2 = self._post(
+            snapshot(table_key=561, num_seats=7, seats=asientos(7),
+                     session="ses-5-7", seq=2), "jugador1")
+        self.assertEqual(status, 200, p2)
+        self.assertTrue(p2.get("applied"), p2)
+        self.assertEqual(self._tabla(table_id)["num_seats"], 7)
+
+        def ev(seq, **extra):
+            event = {"session": "ses-5-7", "seq": seq,
+                     "source_screen": "jugador1", "table": table_id}
+            event.update(extra)
+            return event
+
+        for event in (
+                ev(3, type="hand_start", hand_id="h-g", button=5,
+                   hand_kind="normal"),
+                ev(4, type="action", seat=6, action="post",
+                   amount=10.0),
+                ev(5, type="action", seat=7, action="post",
+                   amount=20.0)):
+            status, payload = self._post(event, "jugador1")
+            self.assertEqual(status, 200, payload)
+            self.assertTrue(payload.get("applied"), payload)
+        status, hero = self._post(
+            ev(6, type="hero_cards", seat=1,
+               cards=["As", "Ah", "Kd", "Qc", "Js"]), "jugador1")
+        self.assertEqual(status, 200, hero)
+        self.assertTrue(hero.get("applied"), hero)
+        advice = hero.get("advice") or {}
+        self.assertTrue(advice.get("available"), hero)
+        self.assertIn(advice["decision"]["action"],
+                      ("CALL", "RAISE", "FOLD", "CHECK", "BET"))
+        status, payload = self._post(
+            ev(7, type="action", seat=1, action="call",
+               amount=20.0), "jugador1")
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("applied"), payload)
+        self.assertEqual(self._tabla(table_id)["num_seats"], 7)
+
+    def test_quitar_un_asiento_sigue_siendo_alarma(self):
+        # Quitar un asiento NO es crecimiento: la parte pública
+        # ya aplicada manda y el snapshot no se aplica.
+        status, p1 = self._post(
+            snapshot(table_key=556, num_seats=5, seats=asientos(5),
+                     session="ses-c", seq=1), "jugador1")
+        self.assertEqual(status, 200, p1)
+        table_id = p1["table"]
+        status, p2 = self._post(
+            snapshot(table_key=556, seats=asientos(4),
+                     session="ses-c", seq=2), "jugador1")
         self.assertEqual(status, 200, p2)
         self.assertFalse(p2.get("applied"), p2)
         self.assertTrue(p2.get("union_discrepancy"), p2)
         self.assertEqual(self._tabla(table_id)["num_seats"], 5)
+
+    def test_cambiar_un_jugador_presente_sigue_siendo_alarma(self):
+        # Cambiar el nombre de un asiento presente NO es
+        # crecimiento: el elenco ya aplicado manda.
+        status, p1 = self._post(
+            snapshot(table_key=557, num_seats=5, seats=asientos(5),
+                     session="ses-d", seq=1), "jugador1")
+        self.assertEqual(status, 200, p1)
+        table_id = p1["table"]
+        seats = asientos(5)
+        seats[2]["name"] = "Otro"
+        status, p2 = self._post(
+            snapshot(table_key=557, seats=seats,
+                     session="ses-d", seq=2), "jugador1")
+        self.assertEqual(status, 200, p2)
+        self.assertFalse(p2.get("applied"), p2)
+        self.assertTrue(p2.get("union_discrepancy"), p2)
+        self.assertEqual(self._tabla(table_id)["num_seats"], 5)
+
+    def test_cambiar_el_descriptor_sigue_siendo_alarma(self):
+        # Cambiar la ciega con el mismo elenco NO es crecimiento.
+        status, p1 = self._post(
+            snapshot(table_key=558, num_seats=5, seats=asientos(5),
+                     session="ses-bb", seq=1), "jugador1")
+        self.assertEqual(status, 200, p1)
+        table_id = p1["table"]
+        status, p2 = self._post(
+            snapshot(table_key=558, bb=40.0, seats=asientos(5),
+                     session="ses-bb", seq=2), "jugador1")
+        self.assertEqual(status, 200, p2)
+        self.assertFalse(p2.get("applied"), p2)
+        self.assertTrue(p2.get("union_discrepancy"), p2)
+        self.assertEqual(self._tabla(table_id)["num_seats"], 5)
+
+    def test_solo_cambio_de_stacks_sigue_siendo_alarma(self):
+        # Mismo elenco y mismo descriptor, solo stacks movidos:
+        # NO es crecimiento (no se añade ningún asiento) y la
+        # parte pública ya aplicada manda.
+        status, p1 = self._post(
+            snapshot(table_key=562, num_seats=5, seats=asientos(5),
+                     session="ses-st", seq=1), "jugador1")
+        self.assertEqual(status, 200, p1)
+        table_id = p1["table"]
+        seats = asientos(5)
+        seats[0]["stack"] = 1500.0
+        seats[4]["stack"] = 2600.0
+        status, p2 = self._post(
+            snapshot(table_key=562, seats=seats,
+                     session="ses-st", seq=2), "jugador1")
+        self.assertEqual(status, 200, p2)
+        self.assertFalse(p2.get("applied"), p2)
+        self.assertTrue(p2.get("union_discrepancy"), p2)
+        self.assertEqual(self._tabla(table_id)["num_seats"], 5)
+
+    def test_crecimiento_en_medio_de_mano_espera(self):
+        # El crecimiento no rebobina la mano: si llega en medio
+        # de una mano, NO se aplica (alarma con
+        # roster_growth_pending) y se aplica con el próximo
+        # snapshot entre manos.
+        status, p1 = self._post(
+            snapshot(table_key=560, num_seats=5, seats=asientos(5),
+                     session="ses-e", seq=1), "jugador1")
+        self.assertEqual(status, 200, p1)
+        table_id = p1["table"]
+
+        def ev(seq, **extra):
+            event = {"session": "ses-e", "seq": seq,
+                     "source_screen": "jugador1", "table": table_id}
+            event.update(extra)
+            return event
+
+        for event in (
+                ev(2, type="hand_start", hand_id="h-e", button=1,
+                   hand_kind="normal"),
+                ev(3, type="action", seat=2, action="post",
+                   amount=10.0),
+                ev(4, type="action", seat=3, action="post",
+                   amount=20.0)):
+            status, payload = self._post(event, "jugador1")
+            self.assertEqual(status, 200, payload)
+            self.assertTrue(payload.get("applied"), payload)
+        status, p2 = self._post(
+            snapshot(table_key=560, num_seats=7, seats=asientos(7),
+                     session="ses-e", seq=5), "jugador1")
+        self.assertEqual(status, 200, p2)
+        self.assertFalse(p2.get("applied"), p2)
+        self.assertTrue(p2.get("union_discrepancy"), p2)
+        self.assertTrue(p2.get("roster_growth_pending"), p2)
+        self.assertEqual(self._tabla(table_id)["num_seats"], 5)
+        status, payload = self._post(
+            ev(6, type="hand_end", hand_id="h-e", winners=[1]),
+            "jugador1")
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("applied"), payload)
+        status, p3 = self._post(
+            snapshot(table_key=560, num_seats=7, seats=asientos(7),
+                     session="ses-e", seq=7), "jugador1")
+        self.assertEqual(status, 200, p3)
+        self.assertTrue(p3.get("applied"), p3)
+        self.assertTrue(
+            (p3.get("detail") or {}).get("roster_growth"), p3)
+        self.assertEqual(self._tabla(table_id)["num_seats"], 7)
 
     def test_asiento_8_se_rechaza(self):
         seats = asientos(7) + [{"seat": 8, "kind": "rival",

@@ -114,31 +114,67 @@ de 6 asientos: no es el camino del feed y no se tocó.
 | `HUELLA_NO_COINCIDE` | 409 | El evento trae huella Y nº de mesa y no coinciden: la huella manda. |
 | `MESA_NO_EXISTE` | 404 | Un evento que no es `snapshot` trae una huella que aún no se ha visto: el flujo debe abrirse con un `snapshot`. |
 
+## El crecimiento de la mesa (regla v2.13)
+
+La mesa se define por su nº de ASIENTOS físicos (5, 6 o 7),
+no por cuántos jugadores hay sentados (decisión del
+Ingeniero, 2026-12-01): un jugador puede llegar el primero y
+esperar a que lleguen más. Dos caminos, en este orden:
+
+1. **El snapshot ya trae la capacidad.** El primer snapshot
+   declara `num_seats` (el `seatNum` de la sala, que el
+   alimentador ya manda) y la mesa NACE con esa capacidad,
+   aunque solo haya 2 ocupados: llegar primero y esperar a
+   que lleguen más ya funciona. Un snapshot posterior que
+   declare una capacidad mayor también crece la mesa (aunque
+   el asiento nuevo aún esté vacío).
+2. **Regla de la unión: solo añadir asientos es un cambio de
+   elenco, no una mala lectura.** Un snapshot posterior cuya
+   parte pública difiere de la ya aplicada SOLO por añadir
+   asientos SE APLICA y la mesa crece. «Solo añadir»
+   significa, con precisión (`snapshot_is_roster_growth` en
+   `app_local/feed_union.py`):
+   - mismo descriptor: variante, boards, formato, sb, bb y
+     `special_hands` idénticos;
+   - mismo elenco: cada asiento ya aplicado sigue presente
+     con el MISMO nombre (la identidad de un asiento es su
+     nº + su nombre);
+   - solo asientos NUEVOS añadidos: al menos uno más que
+     antes, ninguno quitado, ningún nombre cambiado.
+   - Lo que NO se compara: los stacks y la mano. La huella
+     pública SÍ los incluye, pero cambian durante el juego:
+     un snapshot posterior a una mano trae stacks distintos
+     aunque el elenco sea el mismo. El `kind` tampoco se
+     compara: la huella lo excluye por diseño (cada pantalla
+     llama «yo» a SU asiento; es privado, no público).
+
+   Cualquier otra diferencia — asiento quitado, nombre
+   cambiado, descriptor distinto, solo stacks movidos — sigue
+   siendo alarma (`snapshot_publico_discrepa`) como antes: la
+   parte pública ya aplicada manda.
+
+   Un matiz: el crecimiento NO rebobina la mano. Si el
+   snapshot de crecimiento llega en medio de una mano, NO se
+   aplica (alarma con `roster_growth_pending` en la
+   respuesta) y se aplica con el próximo snapshot entre
+   manos. La respuesta del crecimiento aplicado lleva
+   `detail.roster_growth: true`.
+
 ## Límites declarados
 
-- **Una mesa que nace de 5 no crece a 7 por un snapshot
-  posterior en el flujo vivo.** Es una regla preexistente de
-  la unión, no de este cambio: un snapshot cuya parte pública
-  difiere de la ya aplicada es alarma
-  (`snapshot_publico_discrepa`) y NO se aplica — la parte
-  pública ya aplicada manda. El crecimiento SÍ existe en el
-  receptor (`_ev_snapshot` hace crecer la mesa cuando un
-  snapshot le trae un asiento más alto) y está probado por la
-  vía interna, pero en el flujo vivo la unión no deja llegar
-  ese snapshot. Cerrar esto exige una regla nueva en la unión
-  (p. ej. «un snapshot que solo AÑADE asientos, manteniendo
-  los ya aplicados, es un cambio de elenco, no una mala
-  lectura»), decisión del Ingeniero, no de este cambio. En la
-  práctica: la mesa nace con los asientos que el primer
-  snapshot reporta — si la sala se llena después, ese
-  crecimiento hoy no se refleja.
 - **Sin verificar en vivo:** que `roomid == tid` en tráfico
   real (los mocks usan 101 por construcción) y la unicidad
   global del `roomid` (por eso la huella es el roomid solo,
   sin clubid: si dos mesas distintas compartieran roomid, se
-  mezclarían). Tampoco está verificado en vivo que el primer
-  snapshot traiga siempre todos los asientos ocupados desde
-  el primer momento.
+  mezclarían). Tampoco está verificado en vivo que
+  `RoomInfo.seatNum` sea el nº de asientos físicos de la
+  mesa: si no lo fuera, el camino 1 (nacer con la capacidad)
+  fallaría y la regla de crecimiento (camino 2) es el
+  respaldo — la mesa nace con los asientos que el primer
+  snapshot reporta y crece cuando se sienta alguien más.
+  Tampoco está verificado en vivo que el primer snapshot
+  traiga siempre todos los asientos ocupados desde el primer
+  momento.
 - El login y el latido ya no asignan letra (solo la
   refrescan si ya existe, manual o de un avistamiento
   anterior). El candado conserva su asignación automática
@@ -150,16 +186,22 @@ de 6 asientos: no es el camino del feed y no se tocó.
 
 ## Pruebas
 
-`tests/test_mesas_dinamicas.py` (30 pruebas): la huella
+`tests/test_mesas_dinamicas.py` (44 pruebas): la huella
 (roomid solo, clubid ignorado, forma antigua rechazada),
 resolución y creación al primer avistamiento, A/B/C por
 orden de llegada, misma mesa desde clubes distintos, huella
 distinta → mesa distinta con su A, cuarto jugador sin letra,
 login y latido sin asignar, compatibilidad con mesas
 precreadas, mano completa en mesa de 7 con consejo,
-crecimiento 5→7 por la vía interna, el bloqueo de la unión
-ante un snapshot distinto, `tid` distinto (aviso) y los
-errores 404/409. Correr:
+crecimiento 5→7 por la vía interna, la regla de crecimiento
+de la unión (solo añadir asientos se aplica y crece; quitar
+un asiento, cambiar un jugador o el descriptor, o solo
+mover stacks, siguen siendo alarma; el crecimiento en medio
+de una mano espera al próximo snapshot entre manos), mesa
+que nace con 7 por `num_seats` con solo 2 ocupados,
+crecimiento 5→7 en el flujo vivo con mano completa y consejo
+después, `tid` distinto (aviso) y los errores 404/409.
+Correr:
 
 ```
 python3 -m unittest discover -s tests
@@ -174,7 +216,11 @@ python3 -m unittest discover -s tests
 - `src/plo6_engine/table_session.py`: la sesión sigue el
   `num_seats` de su mesa.
 - `app_local/feed_core.py`: posiciones para 7, crecimiento
-  en `_ev_snapshot`, asientos validados por mesa.
+  en `_ev_snapshot` (asiento más alto o `num_seats`
+  declarado), asientos validados por mesa, regla de
+  crecimiento en `_union_snapshot` (`roster_growth`).
+- `app_local/feed_union.py`: `snapshot_is_roster_growth`
+  (la comparación exacta de «solo añadir asientos»).
 - `feed_server.py`: resolución antes del candado, letra al
   sentarse, login/latido sin asignar, campos nuevos en la
   respuesta y en el panel.
