@@ -254,10 +254,13 @@
           <p class="detalle">La versión y el enlace que el login les anuncia a las
             aplicaciones. Cuando la versión de aquí es más nueva que la instalada,
             la app muestra el botón de actualizar y la baja de ese enlace.
-            Deja los dos campos vacíos para no anunciar ninguna actualización.</p>
-          <label>Versión más reciente (por ejemplo 2.0.3)</label>
+            El enlace se arma solo con la versión (siempre sigue el mismo
+            patrón de la Release de GitHub); lo puedes cambiar a mano si
+            hace falta. Deja los dos campos vacíos para no anunciar
+            ninguna actualización.</p>
+          <label>Versión más reciente (por ejemplo 2.0.5)</label>
           <input id="act-version" autocomplete="off">
-          <label>Enlace de descarga (https, por ejemplo el de la Release de GitHub)</label>
+          <label>Enlace de descarga (se arma solo con la versión)</label>
           <input id="act-url" autocomplete="off">
           <div style="margin-top:12px;">
             <button class="acento" id="act-guardar" style="width:100%;">Guardar anuncio</button>
@@ -710,16 +713,40 @@ async function cargarEstadisticas() {
 }
 
 /* ---------- actualización de la app ---------- */
+/* El enlace de descarga siempre sigue el mismo patrón: solo cambia la
+   versión (etiqueta v2.0.N y archivo PokerX_v1.0.00NN_mod.apk, con
+   NN = 30 + N por la numeración de builds). Se arma solo con la versión;
+   el campo del enlace sigue siendo editable por si el nombre cambia. */
+function urlParaVersion(v) {
+  const m = /^2\.0\.(\d+)$/.exec((v || "").trim());
+  if (!m) return null;
+  const build = String(30 + parseInt(m[1], 10)).padStart(4, "0");
+  return "https://github.com/OguhOrtsac/Sensor_poker/releases/download/v" + v.trim() +
+    "/PokerX_v1.0." + build + "_mod.apk";
+}
+let ultimoUrlAuto = "";
 async function cargarActualizacion() {
   const data = await api("GET", "/panel/api/admin/actualizacion");
   $("act-version").value = data.update_version || "";
   $("act-url").value = data.update_url || "";
+  const auto = urlParaVersion(data.update_version || "");
+  ultimoUrlAuto = (auto && data.update_url === auto) ? auto : "";
 }
+$("act-version").addEventListener("input", () => {
+  const auto = urlParaVersion($("act-version").value);
+  if (auto && ($("act-url").value.trim() === "" || $("act-url").value.trim() === ultimoUrlAuto)) {
+    $("act-url").value = auto;
+    ultimoUrlAuto = auto;
+  }
+});
 $("act-guardar").addEventListener("click", async () => {
   try {
+    const version = $("act-version").value.trim();
+    let url = $("act-url").value.trim();
+    if (version && !url) url = urlParaVersion(version) || "";
     const r = await api("POST", "/panel/api/admin/actualizacion", {
-      update_version: $("act-version").value.trim() || null,
-      update_url: $("act-url").value.trim() || null,
+      update_version: version || null,
+      update_url: url || null,
     });
     $("act-version").value = r.update_version || "";
     $("act-url").value = r.update_url || "";
