@@ -67,6 +67,17 @@
   .punto{width:9px; height:9px; border-radius:50%; background:var(--ok);
     display:inline-block;}
   .punto.fuera{background:var(--mal);}
+  @keyframes parpadeo{0%,100%{opacity:1;} 50%{opacity:.25;}}
+  .punto.parpadea{animation:parpadeo 1.2s infinite;}
+  .carta{display:inline-flex; align-items:center; justify-content:center;
+    min-width:44px; height:60px; padding:2px 6px; margin:2px;
+    background:#f5f1e6; color:#1a1a1a; border-radius:8px;
+    font-weight:800; font-size:22px; border:1px solid #c9c2ae;}
+  .carta.roja{color:#c81e2b;}
+  .asiento{display:inline-block; min-width:22px; text-align:center;
+    padding:1px 6px; margin-right:6px; border-radius:10px;
+    background:var(--acento); color:#fff; font-weight:800; font-size:13px;}
+  .mano-id{font-weight:800; font-size:15px;}
   .chip{
     font-size:11px; border:1px solid var(--borde); border-radius:999px;
     padding:2px 8px; color:var(--tenue); white-space:nowrap;
@@ -201,6 +212,13 @@
         <button class="card-head">🔤 Letras y modelos <span class="chev">▾</span></button>
         <div class="card-body" id="mesa-asignar">
           <p class="vacio">Elige una mesa.</p>
+        </div>
+      </div>
+      <div class="card" data-card>
+        <button class="card-head">🃏 Mesas activas — cartas en vivo <span class="chev">▾</span></button>
+        <div class="card-body">
+          <div id="vivo-lista"><p class="vacio">Cargando…</p></div>
+          <div id="vivo-mesa" class="oculto"></div>
         </div>
       </div>
     </section>
@@ -542,6 +560,117 @@ async function cargarMesa() {
   });
 }
 
+/* ---------- mesas activas — cartas en vivo ---------- */
+// El refresco vive SOLO mientras la vista en vivo está abierta Y
+// la página en primer plano: al salir de la mesa, al cambiar de
+// sección o al pasar la página a segundo plano, el intervalo se
+// detiene por completo (tráfico CERO cuando nadie está mirando).
+let vivoMesa = null;
+let vivoTimer = null;
+
+const PALOS = { s: "♠", h: "♥", d: "♦", c: "♣" };
+function cartaHTML(carta) {
+  const texto = String(carta || "");
+  const palo = PALOS[texto.slice(-1)] || "";
+  let rango = texto.slice(0, -1) || texto;
+  if (rango === "T") rango = "10";
+  const roja = texto.slice(-1) === "h" || texto.slice(-1) === "d";
+  return `<span class="carta${roja ? " roja" : ""}">${esc(rango)}${palo}</span>`;
+}
+function cartasHTML(cartas) {
+  if (!cartas || !cartas.length)
+    return '<span class="detalle">sin cartas conocidas</span>';
+  return cartas.map(cartaHTML).join("");
+}
+
+async function cargarMesasActivas() {
+  const data = await api("GET", "/panel/api/admin/mesas-activas");
+  const lista = $("#vivo-lista");
+  if (!data.mesas.length) {
+    lista.innerHTML = '<p class="vacio">No hay mesas creadas.</p>';
+    return;
+  }
+  lista.innerHTML = data.mesas.map(m =>
+    `<div class="fila" data-vivo="${m.id}" style="cursor:pointer;">` +
+    `<span class="punto${m.activa ? " parpadea" : " fuera"}"></span>` +
+    `<div class="crece"><span class="nombre">${esc(m.name)}</span> ` +
+    `<span class="detalle">nº ${m.id} · ${esc(m.variant)} · ` +
+    (m.activa ? "mano en curso" : "sin mano") + `</span>` +
+    `<div class="detalle">${m.jugadores} jugadores · ${m.rivales} rivales · ` +
+    `${m.con_cartas} con cartas conocidas</div></div>` +
+    `<span class="chev">›</span></div>`).join("");
+  $$("#vivo-lista [data-vivo]").forEach(fila => {
+    fila.addEventListener("click", () => entrarVivo(Number(fila.dataset.vivo)));
+  });
+}
+
+async function cargarVivo() {
+  if (vivoMesa === null) return;
+  const data = await api("GET", `/panel/api/admin/mesa-en-vivo?table=${vivoMesa}`);
+  const zona = $("#vivo-mesa");
+  const boards = (data.boards || []).map((b, i) =>
+    `<div class="fila"><div class="crece"><span class="nombre">Board ${i + 1}</span>` +
+    `<div style="margin-top:4px;">${(b || []).length ? cartasHTML(b)
+      : '<span class="detalle">sin cartas todavía</span>'}</div></div></div>`
+  ).join("");
+  zona.innerHTML =
+    `<div style="margin:8px 0;"><button id="vivo-volver">← Volver a la lista</button></div>` +
+    `<p><span class="nombre">${esc(data.mesa.name)}</span> ` +
+    `<span class="detalle">· ${esc(data.mesa.variant)} · ` +
+    (data.fase === "hand"
+      ? `mano en curso · calle ${esc(data.calle || "—")}`
+      : "sin mano en curso") + `</span></p>` +
+    `<p>${data.hand_id
+      ? `<span class="mano-id">Mano: ${esc(data.hand_id)}</span>`
+      : '<span class="detalle">Sin mano en curso</span>'}</p>` +
+    boards +
+    (data.jugadores || []).map(j =>
+      `<div class="fila"><span class="punto${j.folded ? " fuera" : " parpadea"}"></span>` +
+      `<div class="crece"><span class="asiento">${j.seat}</span>` +
+      `<span class="nombre">${esc(j.etiqueta)}</span>` +
+      (j.usuario && j.usuario !== j.etiqueta
+        ? ` <span class="detalle">@${esc(j.usuario)}</span>` : "") +
+      `<div class="detalle">Asiento ${j.seat}</div>` +
+      `<div style="margin-top:4px;">${cartasHTML(j.cartas)}</div></div></div>`).join("");
+  $("#vivo-volver").addEventListener("click", pararVivo);
+}
+
+function pararVivo() {
+  if (vivoTimer !== null) { clearInterval(vivoTimer); vivoTimer = null; }
+  vivoMesa = null;
+  $("#vivo-mesa").classList.add("oculto");
+  $("#vivo-mesa").innerHTML = "";
+  $("#vivo-lista").classList.remove("oculto");
+}
+
+async function entrarVivo(id) {
+  pararVivo();
+  vivoMesa = id;
+  $("#vivo-lista").classList.add("oculto");
+  $("#vivo-mesa").classList.remove("oculto");
+  try {
+    await cargarVivo();
+  } catch (e) {
+    pararVivo();
+    aviso(e.message, true);
+    return;
+  }
+  if (document.visibilityState === "visible") {
+    vivoTimer = setInterval(() => { cargarVivo().catch(() => {}); }, 5000);
+  }
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (vivoMesa === null) return;
+  if (document.visibilityState === "hidden") {
+    if (vivoTimer !== null) { clearInterval(vivoTimer); vivoTimer = null; }
+  } else if (vistaActual === "mesa" && !$("#app").classList.contains("oculto")) {
+    cargarVivo().catch(() => {});
+    if (vivoTimer === null)
+      vivoTimer = setInterval(() => { cargarVivo().catch(() => {}); }, 5000);
+  }
+});
+
 /* ---------- estadísticas ---------- */
 function bloqueStats(t) {
   return `<span class="num">${fmt(t.manos)} manos</span> · ` +
@@ -628,12 +757,16 @@ $("#perfil-guardar").addEventListener("click", async () => {
 
 /* ---------- refresco ---------- */
 async function refrescar() {
+  // Al salir de la sección Mesa se detiene por completo el
+  // refresco de cartas en vivo (tráfico CERO fuera de la vista).
+  if (vistaActual !== "mesa") pararVivo();
   try {
     if (vistaActual === "conectados") await cargarConectados();
     else if (vistaActual === "usuarios") await cargarUsuarios();
     else if (vistaActual === "mesa") {
       if (!usuariosCache.length) await cargarUsuarios();
       await cargarMesas();
+      await cargarMesasActivas();
     } else if (vistaActual === "estadisticas") await cargarEstadisticas();
     else if (vistaActual === "perfil") await cargarPerfil();
     else if (vistaActual === "actualizacion") await cargarActualizacion();

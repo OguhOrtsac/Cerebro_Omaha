@@ -75,6 +75,14 @@ nueve hechos:
    sembrar la cuenta del admin al instalar
    (`--panel-crear-admin`); sin esa siembra, `/panel`
    es 404. Detalle: `docs/panel_super_reporte.md`.
+   En la sección «Mesa» vive además la vista
+   **«Mesas activas — cartas en vivo»**: el board y las
+   cartas por asiento de cada mesa con mano en curso,
+   solo con lo que el cerebro YA tiene del feed (nada
+   nuevo se captura; sin apuestas, sin bote, sin
+   stacks), con semáforo por jugador y refresco cada 5 s
+   solo mientras se está mirando. Detalle:
+   `docs/panel_administrador.md`.
 9. **Estado al 2026-12-01**: contrato del enchufe
    v2.12 (Hold'em desde v2.9, capa de torneo ICM y
    burbuja desde v2.10, Super Panel desde v2.11, todo
@@ -623,7 +631,7 @@ está en `docs/guia_red_privada.md`.
 | Archivo | Qué es |
 |---|---|
 | `feed_server.py` | LA ENTRADA: el servidor HTTP que solo sirve el enchufe. Aquí se arranca todo. |
-| `panel.html` | La página del Super Panel (una sola, vanilla): login del admin, conectados, usuarios, mesa, estadísticas y Mi perfil, con barra inferior siempre visible. |
+| `panel.html` | La página del Super Panel (una sola, vanilla): login del admin, conectados, usuarios, mesa (con «Mesas activas — cartas en vivo»), estadísticas y Mi perfil, con barra inferior siempre visible. |
 | `README.md` | Este informe. |
 | `LEEME-SERVIDOR.md` | Instalación y arranque en la caja, paso a paso. |
 | `iniciar-servidor.sh` | Arranque a mano. |

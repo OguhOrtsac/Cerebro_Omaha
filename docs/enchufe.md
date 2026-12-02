@@ -1267,3 +1267,70 @@ Checklist exacta; con esto tu alimentador y el programa se entienden:
 
 Nada más. Del resto — validar, seguir la mano, calcular el consejo y
 guardar la bitácora — se encarga el programa.
+
+## 10. La vista de cartas en vivo (lo que el panel muestra)
+
+El Super Panel tiene una vista «Mesas activas — cartas en vivo»
+que muestra, por mesa, el board y las cartas de cada asiento. Es
+solo una VISTA de lo que el cerebro ya tiene: **no se captura
+nada nuevo** y el alimentador no tiene que mandar nada extra.
+
+Lo que usa, todo del feed que ya llega por este contrato:
+
+- **El board** (o los dos boards en variantes `*_DB`): del
+  `board`/`boards` de la mano del snapshot (sección 5.2) y de los
+  eventos `board` (sección 5.5).
+- **Las cartas de cada asiento**: de `known_cards` de la mano
+  del snapshot y de los eventos `hero_cards` (sección 5.4),
+  fusionadas por la unión multialimentador: cada pantalla aporta
+  solo las cartas de SU héroe; el resto de asientos del equipo
+  se conocen cuando su propia pantalla las declara. Un asiento
+  sin cartas conocidas se muestra como «sin cartas conocidas»:
+  las cartas tapadas de los rivales nunca llegan al cerebro.
+- **La calle y quién sigue en la mano**: de la foto de la
+  sesión de la mano en curso (`street` y `folded` por asiento).
+- **El nombre y el tipo de cada asiento** (`yo`/`compañero`/
+  `rival`): del elenco del snapshot (sección 5.1).
+
+**Sin apuestas en ningún nivel**: ni stack, ni `street_bet` /
+`hand_bet`, ni bote, ni montos — ni en la vista ni en el JSON
+que la alimenta. El método que la sirve es
+`FeedHub.cards_view(table_id)` (`app_local/feed_core.py`).
+
+Endpoints (solo sesión del administrador del panel; sin
+sesión → 401):
+
+- `GET /panel/api/admin/mesas-activas` → las mesas con sus
+  conteos, activas primero (activa = hay mano en curso):
+
+```json
+{"mesas": [{"id": 1, "name": "Mesa 101", "variant": "PLO5",
+            "big_blind": 20.0, "activa": true, "fase": "hand",
+            "hand_id": "mano-vivo-1", "jugadores": 3,
+            "rivales": 1, "con_cartas": 2}]}
+```
+
+- `GET /panel/api/admin/mesa-en-vivo?table=N` → la mesa en
+  vivo (404 si la mesa no existe):
+
+```json
+{"mesa": {"id": 1, "name": "Mesa 101", "variant": "PLO5",
+          "big_blind": 20.0},
+ "calle": "flop", "fase": "hand", "hand_id": "mano-vivo-1",
+ "rivales": 1, "boards": [["Kh", "9d", "4c"]],
+ "jugadores": [
+   {"seat": 1, "name": "Hugo", "kind": "yo",
+    "usuario": "jugador1", "etiqueta": "Hugo",
+    "cartas": ["As", "Ah", "Kd", "Qc", "Js"], "folded": false},
+   {"seat": 2, "name": "Compa", "kind": "compañero",
+    "usuario": "jugador2", "etiqueta": "Compa",
+    "cartas": ["Ts", "9h", "8d", "7c", "6s"], "folded": false},
+   {"seat": 3, "name": "RivalX", "kind": "rival",
+    "usuario": null, "etiqueta": "Rival 1",
+    "cartas": null, "folded": true}]}
+```
+
+Los del equipo llevan su `usuario` del panel (resuelto por la
+pantalla que declaró ese asiento: letra → asignación →
+usuario); los rivales llevan `usuario: null` y etiqueta
+«Rival 1», «Rival 2»… numerados en orden de asiento.
