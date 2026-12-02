@@ -43,6 +43,8 @@ Nunca se puede asignar un modelo de otro juego, y PLO5 no se confunde con PLO6.
 
 En la pestaña «Actualización» el superadministrador pone la versión más reciente de la app y su enlace de descarga (una Release pública de GitHub, por ejemplo). Esa información viaja en la respuesta del login de cada jugador (`update_version` y `update_url`); la app la guarda y muestra el botón de actualizar solo cuando la anunciada es mayor que la instalada. Con los dos campos vacíos no se anuncia ninguna actualización. El enlace debe estar público mientras alguien lo descarga: si el repo es privado, la app no lo puede bajar.
 
+El enlace no hay que escribirlo a mano: al escribir la versión, el panel lo arma solo, porque siempre sigue el mismo patrón (`https://github.com/OguhOrtsac/Sensor_poker/releases/download/v2.0.N/PokerX_v1.0.00NN_mod.apk`, con NN = 30 + N). El campo del enlace sigue siendo editable por si el nombre del archivo cambia algún día; para versiones fuera del patrón 2.0.x hay que escribir el enlace a mano.
+
 ## Vista de conectados
 
 El panel muestra en todo momento quién está conectado, qué letra tiene asignada cada quien y con qué modelo está jugando, y quién está conectado todavía sin letra.
