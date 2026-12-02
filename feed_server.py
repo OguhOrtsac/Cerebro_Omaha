@@ -100,6 +100,7 @@ ROOT = _find_root()
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "app_local"))
 
+from cc_ingest import CcTranslator, load_card_map  # noqa: E402
 from cc_server import CCBridge  # noqa: E402
 from feed_core import FeedHub  # noqa: E402
 from feed_keys import (  # noqa: E402
@@ -435,12 +436,17 @@ def _panel_try_auto_assign(user, table_id):
 # avistamiento, no del login ni de la creación a mano.
 # ---------------------------------------------------------------------
 
-def _resolver_evento(body, headers):
+def _resolver_evento(body, headers, usuario=None):
     """Resuelve la mesa y la letra de un evento del feed ANTES
     del candado (el candado exige mesa y letra, así que esto va
     primero) y devuelve ``(table_id, creada, table_key, letra,
     avisos)`` o None si el evento no trae huella ni usuario del
     panel (camino de siempre: llave + nº de mesa).
+
+    ``usuario`` es el usuario del panel de la pantalla CC (su
+    deviceId del CSLogin): la ingesta CC no tiene token de sesión,
+    así que el usuario se resuelve por nombre en vez de por token.
+    Sin ``usuario`` el comportamiento es el de siempre.
 
     - Con huella (``table_key`` del snapshot): busca la mesa
       por huella y, si no existe y el evento es un snapshot,
@@ -459,6 +465,10 @@ def _resolver_evento(body, headers):
     """
     key = table_key_of(body)
     user = _panel_token_user(headers, body)
+    if user is None and usuario and _PANEL is not None:
+        # Ingesta CC: la pantalla se identifica por su usuario del
+        # panel (deviceId del CSLogin), sin token de sesión.
+        user = _PANEL.user_for_usuario(usuario)
     if key is None and user is None:
         return None
     store = _open_store()
@@ -769,6 +779,8 @@ def _start_cc(host):
         fuel = int(os.environ.get("CC_FUEL_COINS", "1000000"))
         _CC = CCBridge(host, port, fuel_coins=fuel,
                        action_delay_ms=delay)
+        _cc_card_codec()  # mapa de cartas PPP, si CC_CARD_MAP apunta a uno
+        _CC.on_cspacket = _cc_ingest_packet
         _CC.start()
         print(f"Puente CC activo en {host}:{port} "
               "(el consejo llega a la APK como SCAction).")
@@ -822,6 +834,113 @@ def _cc_send_advice(table_id, screen, advice):
               f"{'enviado' if sent else 'SIN CONEXIÓN CC'}")
     except Exception:
         pass
+
+
+# ---------------------------------------------------------------------
+# Ingesta CC: el tráfico de mesa llega como CSPacket (tipo 6)
+# ---------------------------------------------------------------------
+
+# device_id (usuario del panel) -> CcTranslator de esa pantalla. El
+# traductor sobrevive a las reconexiones del CC: su sesión
+# («cc:<usuario>») y su seq no se reinician porque el APK se
+# reconecte; solo mueren con el proceso del cerebro (y con él, el
+# estado en memoria del feed, así que la sesión nueva es coherente).
+_CC_TRANSLATORS: dict = {}
+_CC_CARD_CODEC = None
+_CC_CARD_CODEC_LOADED = False
+
+
+def _cc_card_codec():
+    """El codec de cartas PPP (opcional, variable CC_CARD_MAP).
+
+    Sin mapa, hero_cards/board quedan pendientes de codec (el
+    traductor no inventa cartas): el resto del flujo (snapshot,
+    hand_start, acciones, hand_end) funciona igual. Se carga una
+    sola vez; si el archivo no carga, se avisa y se sigue sin mapa.
+    """
+    global _CC_CARD_CODEC, _CC_CARD_CODEC_LOADED
+    if not _CC_CARD_CODEC_LOADED:
+        _CC_CARD_CODEC_LOADED = True
+        path = os.environ.get("CC_CARD_MAP", "").strip()
+        if path:
+            try:
+                _CC_CARD_CODEC = load_card_map(path)
+                print(f"Mapa de cartas PPP cargado "
+                      f"({len(_CC_CARD_CODEC.mapping)} códigos): {path}")
+            except Exception as exc:
+                print(f"AVISO: no se pudo cargar CC_CARD_MAP ({path}): "
+                      f"{exc} — las cartas quedan pendientes de codec.")
+    return _CC_CARD_CODEC
+
+
+def _cc_apply_event(device_id, event):
+    """Aplica UN evento de la ingesta CC por el mismo camino interno
+    que el POST /api/feed/event: resolutor de mesas dinámicas (con
+    el usuario del panel, no con token), unión, consejo y SCAction.
+
+    Devuelve el payload de aplicar el evento, con letra/table_key/
+    mesa_creada/avisos del resolutor cuando intervino. Nunca lanza:
+    un fallo aquí se devuelve como payload de error y el traductor
+    lo registra (el CC no se rompe por un evento malo)."""
+    try:
+        with _LOCK:
+            try:
+                resuelto = _resolver_evento(event, {}, usuario=device_id)
+            except TableResolutionError as exc:
+                return {"ok": False,
+                        "error": {"code": exc.code,
+                                  "message": exc.message}}
+            if resuelto is not None:
+                event["table"] = resuelto[0]
+            table_id = event.get("table")
+            if _PANEL is not None and table_id is not None:
+                _panel_sync_gears(table_id)
+            status, payload = _FEED.apply_event(event)
+            if _PANEL is not None and table_id is not None \
+                    and status == 200:
+                _panel_sync_gears(table_id)
+                if event.get("type") == "hand_end" \
+                        and payload.get("applied"):
+                    _panel_attribute(table_id)
+                screen = _panel_screen_of({}, event, table_id)
+                payload = _panel_block_advice(payload, table_id, screen)
+                _cc_send_advice(table_id, screen, payload.get("advice"))
+            if resuelto is not None:
+                payload = dict(payload)
+                payload["letra"] = resuelto[3]
+                if resuelto[2] is not None:
+                    payload["table_key"] = resuelto[2]
+                if resuelto[1]:
+                    payload["mesa_creada"] = True
+                if resuelto[4]:
+                    payload["avisos"] = list(resuelto[4])
+            return payload
+    except Exception as exc:
+        return {"ok": False,
+                "error": {"code": "INGESTA_CC",
+                          "message": f"{type(exc).__name__}: {exc}"}}
+
+
+def _cc_ingest_packet(device_id, packet):
+    """Un CSPacket del APK (tipo 6): tráfico de mesa hacia el feed.
+
+    Es el callback que el puente CC llama en el hilo de la conexión
+    de ese dispositivo. Todo corre bajo _LOCK (el mismo que el POST
+    del feed), así que la ingesta y el HTTP no se pisan. Nunca lanza:
+    un paquete malo se registra en el traductor y se descarta.
+    """
+    try:
+        with _LOCK:
+            translator = _CC_TRANSLATORS.get(device_id)
+            if translator is None:
+                translator = CcTranslator(
+                    device_id=device_id, apply=_cc_apply_event,
+                    card_codec=_cc_card_codec())
+                _CC_TRANSLATORS[device_id] = translator
+            translator.feed_packet(packet)
+    except Exception as exc:
+        print(f"CC ingest: paquete de {device_id} descartado: "
+              f"{type(exc).__name__}: {exc}")
 
 
 def _panel_attribute(table_id):

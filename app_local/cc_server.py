@@ -42,10 +42,13 @@ Protocolo (verificado en estático contra el DEX decompilado;
   el APK manda ``CSSettings`` (tipo 14) con el modo elegido; el
   puente lo guarda por dispositivo y le devuelve un
   ``SCSettings`` con esa selección, para que el marcado no se
-  pierda en la siguiente sincronización periódica del overlay. El tráfico de
-  mesa llega como ``CSPacket`` (tipo 6, JSON): se registra y se
-  ignora (el feed HTTP sigue siendo el camino de entrada).
-  La orden es ``SCAction`` (tipo 4): ``type`` (enum ACTION),
+  pierda en la siguiente sincronización periódica del overlay.
+  El tráfico de mesa llega como ``CSPacket`` (tipo 6, JSON): se
+  entrega al callback de ingesta registrado en
+  ``CCBridge.on_cspacket`` (``app_local/cc_ingest.py``), que lo
+  traduce y lo mete al feed por el mismo camino interno que el
+  POST /api/feed/event; sin callback registrado, solo se cuenta
+  (el comportamiento anterior). La orden es ``SCAction`` (tipo 4): ``type`` (enum ACTION),
   ``subtype``, ``delay`` (ms), ``amount`` (float32, fichas a
   AÑADIR), ``message`` (texto que el overlay muestra antes de
   ejecutar) y ``arguments`` (JSON, vacío en jugadas normales).
@@ -383,6 +386,51 @@ def parse_scaction(data: bytes) -> dict:
     return out
 
 
+# Campos de Messages$CSPacket (messages.proto del DEX, verificado
+# contra CCServerController.sendMessage y Messages.java):
+# direction=1 (enum DIRECTION: NONE=0, IN=1, OUT=2), format=2
+# (int32), type=3 (string), data=4 (bytes), deviceId=5 (string).
+# Lo que la APK pone en cada uno (sendMessage(String), ~línea 1149
+# del smali): type = el «PacketId» del JSON de tráfico; direction =
+# OUT(2) si «PacketDirection» es «ClientToServer» y si no IN(1);
+# format = 1; data = el JSON ENTERO de toLogString en UTF-8 (salvo
+# PacketId con «PokerBros», que manda solo «PacketData»); deviceId
+# NO se fija en este camino (queda vacío: el puente usa el deviceId
+# del CSLogin de la conexión, que es el usuario del panel).
+def parse_cspacket(data: bytes) -> dict:
+    """Los campos de un CSPacket (tipo 6)."""
+    out: dict = {"direction": 0, "format": 0, "type": "",
+                 "data": b"", "device_id": ""}
+    for field, wire, value in _parse_protobuf(data):
+        if field == 1 and wire == 0:
+            out["direction"] = int(value)
+        elif field == 2 and wire == 0:
+            out["format"] = int(value)
+        elif field == 3 and wire == 2:
+            out["type"] = bytes(value).decode("utf-8", "replace")
+        elif field == 4 and wire == 2:
+            out["data"] = bytes(value)
+        elif field == 5 and wire == 2:
+            out["device_id"] = bytes(value).decode("utf-8", "replace")
+    return out
+
+
+def encode_cspacket(*, packet_type: str, direction: int = 1,
+                    format: int = 1, data: bytes = b"",
+                    device_id: str = "") -> bytes:
+    """CSPacket (tipo 6), como lo arma la APK en
+    ``CCServerController.sendMessage(String)``. Solo se usa en
+    pruebas (el emisor real es la APK); el decodificador es
+    ``parse_cspacket``."""
+    out = _var_field(1, int(direction))
+    out += _var_field(2, int(format))
+    out += _str_field(3, str(packet_type))
+    out += _tag(4, 2) + _varint(len(bytes(data))) + bytes(data)
+    if device_id:
+        out += _str_field(5, device_id)
+    return out
+
+
 # ---------------------------------------------------------------------
 # Servidor
 # ---------------------------------------------------------------------
@@ -418,6 +466,14 @@ class CCBridge:
         self._server: socketserver.ThreadingTCPServer | None = None
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        # Callback de ingesta de tráfico de mesa:
+        # ``on_cspacket(device_id, packet)`` con el CSPacket ya
+        # decodificado (``parse_cspacket``). Lo registra quien
+        # arranca el puente (feed_server.py, con la ingesta de
+        # app_local/cc_ingest.py). Sin callback, los CSPacket
+        # solo se cuentan. Un fallo del callback o un paquete
+        # malformado NUNCA rompe la conexión CC.
+        self.on_cspacket = None
         # device_id -> {"conn", "lock", "connected_at",
         #               "last_ping", "logins", "packets",
         #               "working_mode", "game_type"}
@@ -611,8 +667,18 @@ class CCBridge:
                         info = self._clients.get(device_id)
                         if info is not None:
                             info["packets"] += 1
-                    # Tráfico de mesa hacia el cerebro: el feed
-                    # HTTP ya lo cubre; aquí solo se cuenta.
+                    # Tráfico de mesa hacia el cerebro (el camino
+                    # de datos por CC): se entrega al callback de
+                    # ingesta si hay uno registrado. El callback
+                    # corre en el hilo de ESTA conexión; un paquete
+                    # malformado o un fallo suyo no rompe nada: se
+                    # traga y la conexión sigue viva.
+                    handler = self.on_cspacket
+                    if handler is not None:
+                        try:
+                            handler(device_id, parse_cspacket(data))
+                        except Exception:
+                            pass
                 elif pkg_type in (CS_SETTINGS, SC_SETTINGS):
                     # El APK avisa qué modo eligió el usuario en
                     # el overlay: {code: "SETTINGS",

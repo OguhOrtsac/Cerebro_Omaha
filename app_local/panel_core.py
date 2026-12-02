@@ -714,6 +714,21 @@ class PanelStore:
                 return None
             return self._user_public(row)
 
+    def user_for_usuario(self, usuario) -> dict | None:
+        """El usuario por su nombre de login, o None si no
+        existe o la cuenta está desactivada. Es la identidad
+        que trae el canal CC: la APK se identifica en su
+        CSLogin con el usuario del panel (su deviceId) y no
+        lleva token, así que la ingesta CC resuelve el usuario
+        por nombre en vez de por token."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM usuarios WHERE usuario = ?",
+                (str(usuario or "").strip(),)).fetchone()
+            if row is None or not row["activo"]:
+                return None
+            return self._user_public(row)
+
     def heartbeat(self, token: str, *, table_id=None) -> dict:
         with self._lock:
             row = self._session_user(token)

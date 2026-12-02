@@ -9,13 +9,13 @@ llega como `SCAction` (overlay, retardo, receptor por
 plataforma). Lo que faltaba era el servidor CC del lado del
 cerebro; ahora vive en el mismo proceso que el feed.
 
-## La cadena completa
+## La cadena completa (desde el 2026-12-02: por el CC)
 
 ```
-Mesa (PPP) -> APK (módulo) -> alimentador -> POST /api/feed/event
+Mesa (PPP) -> APK (módulo) -> 17770 -> MyService -> CSPacket (tipo 6)
+  -> puente CC del cerebro -> traductor -> POST interno /api/feed/event
   -> cerebro calcula el consejo (hero_cards, seq 5)
-  -> la respuesta del POST lleva el consejo (como siempre)
-  -> Y ADEMÁS el cerebro manda SCAction por TCP al APK
+  -> el cerebro manda SCAction por TCP al APK
   -> APK: overlay «CALL 20» -> retardo -> ejecuta en el juego
 ```
 
@@ -24,6 +24,84 @@ alimentador lo ve y lo registra); el envío CC es adicional y
 nunca rompe el feed: si el CC falla o la APK no está
 conectada, la respuesta del POST sale igual y solo queda el
 aviso en el registro del servidor.
+
+**Por qué no por el 17770.** El lector del laboratorio se
+conectaba al 17770 del emulador esperando el tráfico del
+juego, pero ese servidor (`NetServerLocal`, dentro del
+proceso de la APK) NO reenvía el tráfico a sus clientes TCP:
+el tag `"traffic"` va solo a `MyService.onTrafficReceived`,
+y los únicos llamadores de `NetServerLocal.sendMessage` son
+`Session.sendBroadcastFromMain` (tag `"broadcast"`) y
+`Session.sendCCMessage` (tag `"cc"`). Verificado en el
+smali de la 2.0.5 y en vivo: un lector en el 17770 recibió
+3 frames PkgLocal serializados en Java (tag `"cc"`, uno con
+el JSON del SCSettings) y 0 de tráfico. El tráfico del
+juego sale de la APK solo por el canal CC, como `CSPacket`
+(tipo 6). Por eso ya no hace falta ningún programa
+alimentador en el PC del usuario para los datos: la APK
+misma los manda por su canal CC, que ya está conectado
+siempre.
+
+## Los datos de la mesa por el CC (CSPacket)
+
+`CSPacket` (tipo 6) — verificado en el smali de la APK
+2.0.5 (`CCServerController.sendMessage`, ~línea 1149, y el
+descriptor de `Messages$CSPacket`):
+
+| Campo protobuf | N.º | Qué lleva |
+|---|---|---|
+| `direction` | 1 | enum DIRECTION: IN=1 (del servidor al juego) u OUT=2 (del juego al servidor); el tráfico de mesa es IN (el JSON dice `"PacketDirection": "ServerToClient"`) |
+| `format` | 2 | int32, siempre **1** |
+| `type` | 3 | string: el **`PacketId`** del registro (p. ej. `"RoomInfo"`, `"TableStatus"`, `"ActionBRC"`) |
+| `data` | 4 | bytes: **el JSON entero de `toLogString` en UTF-8** (`{"Date","Pid","Uuid","PacketId","PacketDirection","PacketData","location","Json":{...}}`); solo cuando el PacketId contiene `"PokerBros"`, `data` es el `PacketData` como cadena |
+| `deviceId` | 5 | string: **vacío** en este camino (la APK no lo pone) — el puente usa el `deviceId` del `CSLogin` de la conexión (el usuario del panel) |
+
+El puente (`app_local/cc_server.py`) decodifica cada
+`CSPacket` con el codec protobuf que ya tenía y lo entrega
+a un callback de ingesta registrado (`CCBridge.on_cspacket`),
+junto con el `deviceId` de la conexión. Un paquete
+malformado (protobuf roto o `data` que no es JSON de
+tráfico) se registra y se descarta SIN romper la conexión
+CC ni el feed: el callback nunca lanza.
+
+El traductor (`app_local/cc_ingest.py`, `CcTranslator`)
+convierte cada registro de tráfico en los 6 eventos del
+contrato del feed (`snapshot`, `hand_start`, `hero_cards`,
+`board`, `action`, `hand_end`) con las mismas reglas que el
+traductor del laboratorio (`feeder/ppp_translator.py`): el
+descriptor del snapshot va **plano** en el evento (no
+anidado), las variantes en mayúsculas del cerebro
+(`gameMode` 0/200 -> `HOLDEM`, 10/210 -> `PLO5`, 18/211 ->
+`PLO6`), el formato por `roomType` (2/3/10/11 -> `torneo`,
+el resto -> `cash`), y el `seq` desde 1 sin huecos por
+sesión (una sesión por dispositivo: `cc:<usuario>`). Los
+registros de salas que no son PPP o de paquetes
+desconocidos se descartan con registro. Un evento
+rechazado por el receptor se registra y NO es fatal: la
+mano siguiente no queda bloqueada.
+
+El cableado (`feed_server.py`, `_cc_ingest_packet` y
+`_cc_apply_event`) mete cada evento ingerido por el MISMO
+camino interno que usa el handler de `POST /api/feed/event`:
+el resolutor de mesas dinámicas (el primer snapshot crea
+la mesa por su huella `roomid` y asigna la letra desde el
+usuario del panel), la unión, el consejo y el envío por
+`_cc_send_advice`. El consejo vuelve por el CC como
+`SCAction` a la APK de esa pantalla, sin envíos duplicados:
+la ingesta usa el mismo `_cc_send_advice` que el POST, y
+nunca dispara un envío por sí sola fuera de ese camino.
+Todo corre bajo el mismo `_LOCK` del feed, porque el
+puente atiende cada conexión en su propio hilo.
+
+El mapa de cartas (`CC_CARD_MAP`, ruta a un JSON
+`{"int_to_card": {"12": "As", ...}}`, variable de
+entorno) se carga una sola vez al arrancar el puente. Sin
+mapa, `hero_cards` y `board` quedan pendientes y el resto
+del flujo (snapshot, hand_start, acciones, hand_end)
+sigue: las cartas nunca se inventan. **El codec real de
+PPP sigue sin confirmarse** (solo se cerrará con tráfico
+en vivo, correlacionando los enteros de la captura con
+las cartas conocidas de la mesa).
 
 ## Protocolo CC (verificado en estático contra el DEX)
 
@@ -88,6 +166,7 @@ El puente arranca solo con el servidor (`feed_server.py`,
 | `CC_PORT` | `19001` | Puerto TCP del servidor CC. |
 | `CC_ACTION_DELAY_MS` | `800` | Retardo del SCAction (ms). |
 | `CC_FUEL_COINS` | `1000000` | Saldo que se responde al ping. |
+| `CC_CARD_MAP` | *(vacío)* | Ruta a un JSON `{"int_to_card": {...}}` con el mapa de enteros PPP a cartas (p. ej. `{"12": "As"}`). Sin él, las cartas quedan pendientes y el resto del flujo sigue. Se carga una sola vez al arrancar el puente. |
 
 Al arrancar, el registro dice: `Puente CC activo en
 0.0.0.0:19001 (el consejo llega a la APK como SCAction).`
@@ -155,12 +234,22 @@ esto: nadie en la APK lo conecta con el selector de modo.
 `tests/test_cc_server.py` (13 pruebas, cliente simulado haciendo
 de APK: handshake, ping, SCAction, reconexión, rechazo de
 codec, SCSettings tras el login, CSSettings y su eco) y
+`tests/test_cc_ingest.py` (11 pruebas: CSPacket encode -> parse
+-> traducido -> aplicado; el mock del laboratorio da 11 eventos
+con seq 1..11; una mano PLO5 completa por el camino interno
+crea la mesa con huella «101», asigna la letra A a jugador1 y
+produce SCAction; paquete malformado y JSON desconocido no
+tumban nada; sin mapa de cartas, `hero_cards`/`board` quedan
+pendientes y el resto aplica; un CSPacket malformado no cierra
+la conexión CC del puente real) y
 `tests/test_cc_wiring.py` (4 pruebas del enganche
 feed -> CC con dobles falsos). Correr:
 
 ```
 python3 -m unittest discover -s tests
 ```
+
+La suite completa está en 95 pruebas en verde.
 
 ## Límites declarados
 
@@ -177,6 +266,20 @@ python3 -m unittest discover -s tests
   el emulador (los informes del laboratorio difieren en si el
   CALL lleva el monto o 0); el puente manda el `amount` del
   cerebro tal cual.
-- `CSPacket` (tipo 6, tráfico de mesa desde la APK) solo se
-  cuenta por ahora; el feed HTTP sigue siendo el camino de
-  entrada de los eventos.
+- `CSPacket` (tipo 6, tráfico de mesa desde la APK) ahora es
+  el camino de entrada de los datos de la mesa (ver la
+  sección de arriba). El feed HTTP sigue aceptando eventos
+  POST como antes, y el alimentador del laboratorio sigue
+  sirviendo para pruebas, pero ya no hace falta en el PC del
+  usuario para jugar.
+- La ingesta por CC NO hace latido del panel (no hay token
+  en ese canal): la presencia («último latido») de un jugador
+  sigue quedando en su hora de login. Y confía en el
+  `deviceId` del `CSLogin` como usuario, igual que ya hacía
+  el puente para el `SCAction`: quien conecte al 19001 con
+  un `deviceId` podría inyectar tráfico como ese usuario; no
+  se añadió autenticación nueva a este canal.
+- El codec real de cartas de PPP, el `hand_id` y la
+  semántica de `ActionBRC.chips` (incluido el valor de fichas
+  de un CALL) siguen sin verificarse: solo se cierran con
+  tráfico en vivo.
