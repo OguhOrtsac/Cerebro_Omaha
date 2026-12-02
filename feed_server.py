@@ -855,6 +855,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._require_admin()
                 self._send_json(200, {"usuario": _admin_usuario()})
                 return
+            if path == "/panel/api/admin/actualizacion":
+                self._require_admin()
+                self._send_json(200, _PANEL.get_update_info())
+                return
             if path == "/panel/api/admin/usuarios":
                 self._require_admin()
                 self._send_json(
@@ -1027,6 +1031,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             # De aquí en adelante, todo es del superadministrador.
             self._require_admin()
+            if path == "/panel/api/admin/actualizacion":
+                # «Actualización de la app»: la versión más
+                # reciente y su enlace de descarga. El login
+                # de jugador los anuncia y la app muestra el
+                # botón de actualizar cuando la anunciada es
+                # mayor que la instalada.
+                info = _PANEL.set_update_info(
+                    body.get("update_version"),
+                    body.get("update_url"))
+                self._send_json(200, dict(info, ok=True))
+                return
             if path == "/panel/api/admin/usuarios":
                 user = _PANEL.create_user(
                     str(body.get("usuario") or ""),
