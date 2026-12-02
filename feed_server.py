@@ -516,6 +516,103 @@ def _panel_assignment_view(table, assignment):
 
 
 # ---------------------------------------------------------------------
+# Cartas en vivo (vista «Mesas activas» del Super Panel)
+# ---------------------------------------------------------------------
+
+def _mesas_activas():
+    """Mesas con sus conteos de cartas en vivo, activas primero:
+    una mesa está activa cuando tiene mano en curso. Los conteos
+    salen de ``FeedHub.cards_view`` (lo que el cerebro YA tiene
+    del feed); una mesa sin seguimiento cuenta como inactiva."""
+    store = _open_store()
+    try:
+        tables = store.list_tables()
+    finally:
+        store.close()
+    out = []
+    for t in tables:
+        table_id = int(t["id"])
+        vista = None
+        if _FEED is not None:
+            try:
+                vista = _FEED.cards_view(table_id)
+            except Exception:
+                vista = None
+        if vista is None:
+            activa, fase, hand_id = False, "idle", None
+            jugadores = rivales = con_cartas = 0
+        else:
+            jugadores = len(vista["jugadores"])
+            rivales = sum(1 for j in vista["jugadores"]
+                          if j["kind"] == "rival")
+            con_cartas = sum(1 for j in vista["jugadores"]
+                             if j["cartas"])
+            activa = vista["fase"] == "hand"
+            fase = vista["fase"]
+            hand_id = vista["hand_id"]
+        out.append({"id": table_id, "name": t["name"],
+                    "variant": t["variant"],
+                    "big_blind": t["big_blind"],
+                    "activa": activa, "fase": fase,
+                    "hand_id": hand_id, "jugadores": jugadores,
+                    "rivales": rivales, "con_cartas": con_cartas})
+    out.sort(key=lambda m: (not m["activa"], m["id"]))
+    return out
+
+
+def _mesa_en_vivo_view(table_id, vista):
+    """La vista de cartas en vivo con las etiquetas del panel.
+
+    Los del equipo llevan su nombre (o su usuario del panel si
+    no hay nombre); los rivales, «Rival 1», «Rival 2»… numerados
+    en ORDEN DE ASIENTO (solo rivales). El usuario del equipo
+    sale de la pantalla que declaró ese asiento: la pantalla
+    firma con su letra (tras el primer avistamiento) o con su
+    usuario; sin unión y con una sola asignación, esa cae en el
+    asiento «yo», como en ``_panel_assignment_view``.
+    """
+    seat_usuario: dict[int, str] = {}
+    if _PANEL is not None:
+        for screen, seat in _screen_seats(table_id).items():
+            if screen in ("A", "B", "C"):
+                asign = _PANEL.assignment_for_letter(table_id, screen)
+                if asign is not None:
+                    seat_usuario[int(seat)] = asign["usuario"]
+            elif screen:
+                seat_usuario[int(seat)] = screen
+        if not seat_usuario:
+            asignaciones = _PANEL.assignments(table_id)
+            if len(asignaciones) == 1:
+                for j in vista["jugadores"]:
+                    if j["kind"] == "yo":
+                        seat_usuario[j["seat"]] = asignaciones[0][
+                            "usuario"]
+                        break
+    rival_n = 0
+    jugadores = []
+    for j in vista["jugadores"]:
+        if j["kind"] == "rival":
+            rival_n += 1
+            etiqueta = f"Rival {rival_n}"
+            usuario = None
+        else:
+            usuario = seat_usuario.get(j["seat"])
+            etiqueta = j["name"] or usuario or ""
+        jugadores.append({
+            "seat": j["seat"], "name": j["name"],
+            "kind": j["kind"], "usuario": usuario,
+            "etiqueta": etiqueta, "cartas": j["cartas"],
+            "folded": j["folded"],
+        })
+    return {
+        "mesa": vista["mesa"], "calle": vista["calle"],
+        "fase": vista["fase"], "hand_id": vista["hand_id"],
+        "rivales": rival_n, "boards": vista["boards"],
+        "jugadores": jugadores,
+    }
+
+
+# ---------------------------------------------------------------------
 # El candado (las mismas reglas que en el programa local)
 # ---------------------------------------------------------------------
 
@@ -928,6 +1025,26 @@ class Handler(BaseHTTPRequestHandler):
                         _panel_assignment_view(table, a)
                         for a in _PANEL.assignments(table_id)],
                 })
+                return
+            if path == "/panel/api/admin/mesa-en-vivo":
+                self._require_admin()
+                try:
+                    table_id = int(query.get("table", ["0"])[0])
+                except (TypeError, ValueError):
+                    table_id = 0
+                table = _get_table(table_id)
+                if table is None:
+                    self._send_json(
+                        404, {"error": f"No existe la mesa nº "
+                                       f"{table_id}."})
+                    return
+                vista = _FEED.cards_view(table_id)
+                self._send_json(
+                    200, _mesa_en_vivo_view(table_id, vista))
+                return
+            if path == "/panel/api/admin/mesas-activas":
+                self._require_admin()
+                self._send_json(200, {"mesas": _mesas_activas()})
                 return
             if path == "/panel/api/admin/estadisticas":
                 self._require_admin()

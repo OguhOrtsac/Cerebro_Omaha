@@ -448,6 +448,16 @@ def _pattern_alerts(declared: str, log) -> list:
     return alerts
 
 
+def _street_for_board(board: list) -> str | None:
+    """La calle que corresponde a la longitud de un board
+    acumulado (0/3/4/5 → preflop/flop/turn/river), o None si
+    la longitud no es una calle válida. Respaldo de
+    ``cards_view`` cuando la sesión no está a mano: la misma
+    regla que ``TableSession._street_index_for_length``."""
+    return {0: "preflop", 3: "flop", 4: "turn", 5: "river"}.get(
+        len(board) if isinstance(board, list) else -1)
+
+
 class FeedHub:
     """El receptor del enchufe: un estado de seguimiento por mesa.
 
@@ -571,6 +581,77 @@ class FeedHub:
                 rec["hub_errors"] = self._recorder_errors
                 result["recorder"] = rec
             return result
+
+    def cards_view(self, table_id: int) -> dict:
+        """Cartas en vivo de una mesa: SOLO lo que el cerebro YA
+        tiene del feed (nada nuevo se captura).
+
+        Mesa (id, nombre, variante, ciega grande), calle, fase,
+        hand_id, boards (uno por board) y, por asiento ocupado,
+        su nombre, su tipo (yo/compañero/rival), sus cartas
+        conocidas (o None si no las hay) y si ya se retiró. La
+        calle y los retirados salen de la foto pública de la
+        sesión de la mano en curso (su «street» y su «folded»
+        por asiento); sin mano en curso, calle None, retirados
+        en falso y cartas None (con el elenco si lo hay).
+
+        SIN ninguna clave de apuestas: ni stack, ni street_bet /
+        hand_bet, ni bote. Mesa inexistente → 404.
+        """
+        table_id = int(table_id)
+        with self._lock:
+            table = self._get_table(table_id)
+            if table is None:
+                raise FeedError(
+                    "MESA_NO_EXISTE",
+                    f"No existe la mesa nº {table_id} en el programa.",
+                    status=404)
+            feed = self._feed(table_id)
+            # Sin mano en curso no hay boards que mostrar (el
+            # seguimiento guarda un board vacío por defecto).
+            boards = ([list(b) for b in feed.boards]
+                      if feed.phase == "hand" else [])
+            calle = None
+            retirados: dict[int, bool] = {}
+            if feed.phase == "hand":
+                try:
+                    foto = self._get_session(table).snapshot()
+                    calle = foto.get("street")
+                    for row in foto.get("seats") or []:
+                        if isinstance(row, dict) \
+                                and isinstance(row.get("seat"), int):
+                            retirados[int(row["seat"])] = bool(
+                                row.get("folded"))
+                except Exception:
+                    calle = None
+                if calle not in STREET_NAMES:
+                    # La sesión no está a mano: la calle se deriva
+                    # de la longitud del primer board (0/3/4/5).
+                    calle = _street_for_board(
+                        boards[0] if boards else [])
+            jugadores = []
+            for row in table["seats"]:
+                if row.get("kind") == "empty":
+                    continue
+                seat = int(row["seat"])
+                cartas = feed.known_cards.get(seat)
+                jugadores.append({
+                    "seat": seat,
+                    "name": row.get("name") or "",
+                    "kind": row.get("kind"),
+                    "cartas": list(cartas) if cartas else None,
+                    "folded": bool(retirados.get(seat, False)),
+                })
+            return {
+                "mesa": {"id": table["id"], "name": table["name"],
+                         "variant": table["variant"],
+                         "big_blind": _money(table["big_blind"])},
+                "calle": calle,
+                "fase": feed.phase,
+                "hand_id": feed.hand_id,
+                "boards": boards,
+                "jugadores": jugadores,
+            }
 
     def _descriptor(self, table_id: int, feed: _TableFeed) -> dict:
         """El descriptor de la mesa (v2): qué mesa es.
