@@ -108,11 +108,54 @@ letra A usuario jugador1 -> enviado` (o `SIN CONEXIÓN CC`).
   si está apagado, la APK muestra «Bot moves disabled» y no
   ejecuta.
 
+## Los modos del overlay (SCSettings)
+
+El overlay solo muestra los botones de juego y de modo
+(PLO5/PLO6, Manual/Semiautomático/Automático) cuando el
+servidor CC le envía un `SCSettings` (tipo 11) con
+`code == "SETTINGS"`. `Overlay.syncModes()` apaga los 16
+botones en cada pasada si no hay ese mensaje: por eso en la
+prueba del 2026-12-02 el cuadrito solo mostraba el
+interruptor y el tráfico, sin los tres modos. No fue un bug
+de la APK: el login original tampoco alimentaba los modos,
+siempre venían del servidor CC del operador.
+
+El puente manda el `SCSettings` tras cada `CSLogin` (y en
+cada reconexión), con este payload (JSON en el campo `data`,
+protobuf campo 1):
+
+```json
+{"code": "SETTINGS", "gameTypes": {"options": {
+  "ALL": ["plo5", "plo6", "manual", "semiautomatic", "automatic"],
+  "selectedGameType": "plo5",
+  "selectedMode": "semiautomatic"}}}
+```
+
+Los nombres del arreglo `ALL` van en minúscula (el overlay
+los pasa por `toLowerCase` antes de resolver el ID del
+layout); `selectedMode` debe coincidir en caso con su
+entrada del arreglo. Si los botones aparecen pero ninguno
+queda marcado como activo, probar `selectedMode` en
+mayúsculas.
+
+Cuando el usuario toca un modo en el overlay, la APK manda
+`CSSettings` (tipo 14) con `{code: "SETTINGS",
+settings: {game_type, working_mode}}`. El puente lo guarda
+por dispositivo (visible en `connected_devices()` como
+`working_mode` / `game_type`) y le devuelve un `SCSettings`
+con esa selección, para que el marcado no se pierda en la
+siguiente sincronización del overlay. El modo elegido
+sobrevive a la reconexión del mismo dispositivo.
+
+El `workMode=2` del `SCLogin` NO tiene nada que ver con
+esto: nadie en la APK lo conecta con el selector de modo.
+
 ## Pruebas
 
-`tests/test_cc_server.py` (9 pruebas, cliente simulado haciendo
+`tests/test_cc_server.py` (13 pruebas, cliente simulado haciendo
 de APK: handshake, ping, SCAction, reconexión, rechazo de
-codec) y `tests/test_cc_wiring.py` (4 pruebas del enganche
+codec, SCSettings tras el login, CSSettings y su eco) y
+`tests/test_cc_wiring.py` (4 pruebas del enganche
 feed -> CC con dobles falsos). Correr:
 
 ```

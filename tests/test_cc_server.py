@@ -5,6 +5,7 @@ CSLogin, pings y recibe SCAction. Solo stdlib; sin APK, sin
 servidor en vivo, sin red externa (todo en 127.0.0.1).
 """
 
+import json
 import socket
 import sys
 import time
@@ -20,13 +21,17 @@ from cc_server import (  # noqa: E402
     CS_LOGIN,
     CS_PACKET,
     CS_PING,
+    CS_SETTINGS,
     SC_ACTION,
     SC_FUEL_BALANCE,
     SC_LOGIN,
+    SC_SETTINGS,
     _parse_protobuf,
     encode_cslogin,
+    encode_scsettings,
     frame_package,
     parse_scaction,
+    parse_settings_json,
     read_package,
 )
 
@@ -38,6 +43,7 @@ class MockApk:
         self.sock = socket.create_connection(("127.0.0.1", port))
         self.sock.settimeout(5)
         self.seq = 0
+        self.last_settings = {}
 
     def send(self, pkg_type, data=b""):
         self.seq += 1
@@ -52,6 +58,11 @@ class MockApk:
         pkg_type, data = self.recv()
         assert pkg_type == SC_LOGIN, pkg_type
         fields = dict((f, v) for f, _w, v in _parse_protobuf(data))
+        # Tras el SCLogin el puente manda los ajustes
+        # (SCSettings): sin ellos el overlay deja los modos en GONE.
+        pkg_type, data = self.recv()
+        assert pkg_type == SC_SETTINGS, pkg_type
+        self.last_settings = parse_settings_json(data)
         return fields
 
     def ping(self):
@@ -100,6 +111,64 @@ class TestCCBridge(unittest.TestCase):
             self.assertEqual(fuel.get(1), 1_000_000)  # coinsQty
         finally:
             apk.close()
+
+    def test_login_envia_scsettings_con_los_modos(self):
+        # Sin SCSettings el overlay deja los modos en GONE.
+        apk = MockApk(self.port)
+        try:
+            apk.login("jugador1")
+            settings = apk.last_settings
+            self.assertEqual(settings.get("code"), "SETTINGS")
+            options = settings["gameTypes"]["options"]
+            for name in ("plo5", "plo6", "manual", "semiautomatic",
+                         "automatic"):
+                self.assertIn(name, options["ALL"])
+            self.assertEqual(options["selectedMode"],
+                             "semiautomatic")
+        finally:
+            apk.close()
+
+    def test_send_settings_sin_conexion_devuelve_false(self):
+        self.assertFalse(self.bridge.send_settings("nadie"))
+
+    def test_cs_settings_guarda_el_modo_y_devuelve_eco(self):
+        # El usuario toca un modo en el overlay: el APK manda
+        # CSSettings; el puente lo guarda y le devuelve un
+        # SCSettings con esa selección.
+        apk = MockApk(self.port)
+        try:
+            apk.login("jugador1")
+            apk.send(CS_SETTINGS, encode_scsettings(json.dumps({
+                "code": "SETTINGS",
+                "settings": {"game_type": "plo6",
+                             "working_mode": "manual"}})))
+            pkg_type, data = apk.recv()
+            self.assertEqual(pkg_type, SC_SETTINGS)
+            echo = parse_settings_json(data)
+            options = echo["gameTypes"]["options"]
+            self.assertEqual(options["selectedMode"], "manual")
+            self.assertEqual(options["selectedGameType"], "plo6")
+            devices = self.bridge.connected_devices()
+            self.assertEqual(devices["jugador1"]["working_mode"],
+                             "manual")
+            self.assertEqual(devices["jugador1"]["game_type"],
+                             "plo6")
+        finally:
+            apk.close()
+
+    def test_reconexion_reenvia_scsettings(self):
+        apk1 = MockApk(self.port)
+        apk1.login("jugador1")
+        apk2 = MockApk(self.port)
+        try:
+            apk2.login("jugador1")
+            self.assertEqual(apk2.last_settings.get("code"),
+                             "SETTINGS")
+            devices = self.bridge.connected_devices()
+            self.assertEqual(devices["jugador1"]["logins"], 2)
+        finally:
+            apk1.close()
+            apk2.close()
 
     def test_send_decision_llega_como_scaction(self):
         apk = MockApk(self.port)

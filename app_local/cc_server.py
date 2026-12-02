@@ -30,7 +30,19 @@ Protocolo (verificado en estático contra el DEX decompilado;
   ``CSPing`` (tipo 7, vacío) cada 3 s; el servidor responde con
   ``SCFuelBalance`` (tipo 5, ``coinsQty`` alto), que es lo que el
   APK usa para medir el ping y para el saldo del overlay (con
-  ``coinsQty`` alto no aparece la etiqueta «LB»). El tráfico de
+  ``coinsQty`` alto no aparece la etiqueta «LB»). Tras cada
+  ``CSLogin`` el servidor manda además ``SCSettings`` (tipo 11):
+  el overlay solo muestra los botones de juego y de modo
+  (PLO5/PLO6, Manual/Semiautomático/Automático) cuando recibe ese
+  mensaje con ``code == "SETTINGS"``; sin él, ``syncModes()``
+  los deja en GONE (ese fue el bug del 2026-12-02: los modos no
+  aparecían porque el puente no mandaba este mensaje). El
+  payload es JSON en el campo ``data`` (protobuf campo 1) de
+  ``SCSettings``. Cuando el usuario toca un modo en el overlay,
+  el APK manda ``CSSettings`` (tipo 14) con el modo elegido; el
+  puente lo guarda por dispositivo y le devuelve un
+  ``SCSettings`` con esa selección, para que el marcado no se
+  pierda en la siguiente sincronización periódica del overlay. El tráfico de
   mesa llega como ``CSPacket`` (tipo 6, JSON): se registra y se
   ignora (el feed HTTP sigue siendo el camino de entrada).
   La orden es ``SCAction`` (tipo 4): ``type`` (enum ACTION),
@@ -54,6 +66,8 @@ feed HTTP, en su propio puerto TCP (19001 por defecto).
 
 from __future__ import annotations
 
+import copy
+import json
 import socket
 import socketserver
 import struct
@@ -228,6 +242,52 @@ def encode_fuel_balance(coins_qty: int, device_id: str = "") -> bytes:
     return out
 
 
+# Ajustes que el puente manda tras cada CSLogin (SCSettings,
+# tipo 11). El overlay solo enciende los botones cuando recibe
+# este JSON con code == "SETTINGS" (Overlay.syncModes() apaga
+# todo en cada pasada si no lo hay). Los nombres del arreglo
+# ALL van en minúscula porque Overlay.getResIdByString los pasa
+# por toLowerCase antes de resolver el ID del layout; el modo
+# seleccionado debe coincidir en caso con su entrada del
+# arreglo (la comparación es equals sensible a mayúsculas).
+# Si con minúsculas los botones aparecen pero ninguno queda
+# marcado como activo, probar selectedMode en mayúsculas.
+DEFAULT_SETTINGS = {
+    "code": "SETTINGS",
+    "gameTypes": {
+        "options": {
+            "ALL": ["plo5", "plo6", "manual", "semiautomatic",
+                    "automatic"],
+            "selectedGameType": "plo5",
+            "selectedMode": "semiautomatic",
+        },
+    },
+}
+
+
+def encode_scsettings(data: str, device_id: str = "") -> bytes:
+    """SCSettings (tipo 11). ``data`` es el JSON de ajustes
+    (protobuf campo 1); el campo 2 lleva el deviceId."""
+    out = _str_field(1, str(data))
+    if device_id:
+        out += _str_field(2, device_id)
+    return out
+
+
+def parse_settings_json(data: bytes) -> dict:
+    """El JSON del campo data (protobuf campo 1) de un
+    SCSettings/CSSettings. {} si no es JSON válido."""
+    fields = _parse_protobuf(data)
+    raw = _field_str(fields, 1)
+    if not raw:
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def encode_cslogin(*, device_id: str, password: str = "cc",
                    version: str = "", lang: str = "",
                    bundle_identifier: str = "pppoker",
@@ -344,16 +404,23 @@ class CCBridge:
     def __init__(self, host: str = "0.0.0.0",
                  port: int = DEFAULT_PORT, *,
                  fuel_coins: int = DEFAULT_FUEL_COINS,
-                 action_delay_ms: int = DEFAULT_ACTION_DELAY_MS):
+                 action_delay_ms: int = DEFAULT_ACTION_DELAY_MS,
+                 settings: dict | None = None):
         self.host = host
         self.port = int(port)
         self.fuel_coins = int(fuel_coins)
         self.action_delay_ms = int(action_delay_ms)
+        # Ajustes SCSettings que se mandan tras cada CSLogin.
+        # Copia profunda: cada puente tiene la suya.
+        self.settings = (copy.deepcopy(settings)
+                         if settings is not None
+                         else copy.deepcopy(DEFAULT_SETTINGS))
         self._server: socketserver.ThreadingTCPServer | None = None
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         # device_id -> {"conn", "lock", "connected_at",
-        #               "last_ping", "logins", "packets"}
+        #               "last_ping", "logins", "packets",
+        #               "working_mode", "game_type"}
         self._clients: dict[str, dict] = {}
         self._seq = 0
 
@@ -395,6 +462,45 @@ class CCBridge:
                          if k != "conn" and k != "lock"}
                 for device, info in self._clients.items()
             }
+
+    def send_settings(self, device_id: str, *,
+                      settings: dict | None = None) -> bool:
+        """SCSettings a un APK conectado. False si ese
+        dispositivo no tiene conexión CC viva. Sin
+        ``settings`` manda los ajustes por defecto del puente
+        (los modos del overlay aparecen)."""
+        with self._lock:
+            info = self._clients.get(str(device_id))
+            if info is None:
+                return False
+            conn = info["conn"]
+            clock = info["lock"]
+        payload = settings if settings is not None else self.settings
+        data = encode_scsettings(
+            json.dumps(payload, separators=(",", ":")),
+            str(device_id))
+        try:
+            self._send(conn, clock, SC_SETTINGS, data)
+            return True
+        except (OSError, ConnectionError):
+            self._drop(str(device_id), conn)
+            return False
+
+    def _settings_for_device(self, device_id: str) -> dict:
+        """Los ajustes de un dispositivo, con su modo y juego
+        seleccionados (si los eligió tocando el overlay)."""
+        settings = copy.deepcopy(self.settings)
+        with self._lock:
+            info = self._clients.get(str(device_id))
+            mode = (info or {}).get("working_mode")
+            game = (info or {}).get("game_type")
+        options = settings["gameTypes"]["options"]
+        allowed = [str(x).lower() for x in options.get("ALL", [])]
+        if isinstance(mode, str) and mode.lower() in allowed:
+            options["selectedMode"] = mode.lower()
+        if isinstance(game, str) and game.lower() in allowed:
+            options["selectedGameType"] = game.lower()
+        return settings
 
     def send_decision(self, device_id: str, decision: dict, *,
                       delay_ms: int | None = None,
@@ -474,6 +580,11 @@ class CCBridge:
                             "last_ping": None,
                             "logins": (old or {}).get("logins", 0) + 1,
                             "packets": 0,
+                            # El modo elegido sobrevive a la
+                            # reconexión del mismo dispositivo.
+                            "working_mode": (old or {}).get(
+                                "working_mode"),
+                            "game_type": (old or {}).get("game_type"),
                         }
                     if old is not None and old["conn"] is not conn:
                         try:
@@ -481,6 +592,12 @@ class CCBridge:
                         except OSError:
                             pass
                     self._send(conn, lock, SC_LOGIN, encode_sclogin())
+                    # Sin este mensaje el overlay deja los modos
+                    # en GONE: Overlay.syncModes solo enciende
+                    # con code == "SETTINGS".
+                    self.send_settings(
+                        device_id,
+                        settings=self._settings_for_device(device_id))
                 elif pkg_type == CS_PING:
                     self._send(conn, lock, SC_FUEL_BALANCE,
                                encode_fuel_balance(self.fuel_coins,
@@ -497,7 +614,29 @@ class CCBridge:
                     # Tráfico de mesa hacia el cerebro: el feed
                     # HTTP ya lo cubre; aquí solo se cuenta.
                 elif pkg_type in (CS_SETTINGS, SC_SETTINGS):
-                    pass  # Ajustes: el prototipo no los usa.
+                    # El APK avisa qué modo eligió el usuario en
+                    # el overlay: {code: "SETTINGS",
+                    # settings: {game_type, working_mode}}.
+                    # Se guarda por dispositivo y se le devuelve
+                    # un SCSettings con esa selección, para que
+                    # el marcado no se pierda en la siguiente
+                    # sincronización periódica del overlay.
+                    settings = parse_settings_json(data)
+                    chosen = settings.get("settings") or {}
+                    if isinstance(chosen, dict) and device_id:
+                        mode = chosen.get("working_mode")
+                        game = chosen.get("game_type")
+                        with self._lock:
+                            info = self._clients.get(device_id)
+                            if info is not None:
+                                if isinstance(mode, str) and mode:
+                                    info["working_mode"] = mode
+                                if isinstance(game, str) and game:
+                                    info["game_type"] = game
+                        self.send_settings(
+                            device_id,
+                            settings=self._settings_for_device(
+                                device_id))
                 else:
                     # Tipos sin handler (screenshots, TES...):
                     # se ignoran, la conexión sigue viva.
