@@ -228,6 +228,30 @@
       </div>
     </section>
 
+    <!-- ================= ACTUALIZACIÓN ================= -->
+    <section class="vista" id="vista-actualizacion">
+      <div class="card" data-card>
+        <button class="card-head">⬆️ Actualización de la app <span class="chev">▾</span></button>
+        <div class="card-body">
+          <p class="detalle">La versión y el enlace que el login les anuncia a las
+            aplicaciones. Cuando la versión de aquí es más nueva que la instalada,
+            la app muestra el botón de actualizar y la baja de ese enlace.
+            Deja los dos campos vacíos para no anunciar ninguna actualización.</p>
+          <label>Versión más reciente (por ejemplo 2.0.3)</label>
+          <input id="act-version" autocomplete="off">
+          <label>Enlace de descarga (https, por ejemplo el de la Release de GitHub)</label>
+          <input id="act-url" autocomplete="off">
+          <div style="margin-top:12px;">
+            <button class="acento" id="act-guardar" style="width:100%;">Guardar anuncio</button>
+          </div>
+          <p class="detalle" style="margin-top:10px;">El anuncio vale desde el
+            siguiente login de cada pantalla. El enlace debe estar público
+            mientras alguien lo descarga: si el repo es privado, la app no
+            lo puede bajar.</p>
+        </div>
+      </div>
+    </section>
+
     <!-- ================= ESTADÍSTICAS ================= -->
     <section class="vista" id="vista-estadisticas">
       <div class="card" data-card>
@@ -251,6 +275,7 @@
     <button data-vista="mesa"><span class="ico">🪑</span>Mesa</button>
     <button data-vista="estadisticas"><span class="ico">📈</span>Estadísticas</button>
     <button data-vista="perfil"><span class="ico">👤</span>Mi perfil</button>
+    <button data-vista="actualizacion"><span class="ico">⬆️</span>Actualización</button>
   </nav>
 </div>
 
@@ -555,6 +580,26 @@ async function cargarEstadisticas() {
         data.limites.map(esc).join("<br>") + `</p>` : "");
 }
 
+/* ---------- actualización de la app ---------- */
+async function cargarActualizacion() {
+  const data = await api("GET", "/panel/api/admin/actualizacion");
+  $("act-version").value = data.update_version || "";
+  $("act-url").value = data.update_url || "";
+}
+$("act-guardar").addEventListener("click", async () => {
+  try {
+    const r = await api("POST", "/panel/api/admin/actualizacion", {
+      update_version: $("act-version").value.trim() || null,
+      update_url: $("act-url").value.trim() || null,
+    });
+    $("act-version").value = r.update_version || "";
+    $("act-url").value = r.update_url || "";
+    aviso(r.update_version
+      ? `Anunciada la versión ${r.update_version}: las apps la verán al entrar.`
+      : "Anuncio quitado: ya no se anuncia ninguna actualización.");
+  } catch (e) { aviso(e.message, true); }
+});
+
 /* ---------- mi perfil ---------- */
 async function cargarPerfil() {
   const data = await api("GET", "/panel/api/admin/perfil");
@@ -591,6 +636,7 @@ async function refrescar() {
       await cargarMesas();
     } else if (vistaActual === "estadisticas") await cargarEstadisticas();
     else if (vistaActual === "perfil") await cargarPerfil();
+    else if (vistaActual === "actualizacion") await cargarActualizacion();
   } catch (e) {
     if (String(e.message).includes("401") ||
         String(e.message).includes("Sesión") ||

@@ -39,6 +39,10 @@ A cada letra se le asigna el modelo con el que el cerebro aconseja a ese jugador
 
 Nunca se puede asignar un modelo de otro juego, y PLO5 no se confunde con PLO6.
 
+## Actualización de la app
+
+En la pestaña «Actualización» el superadministrador pone la versión más reciente de la app y su enlace de descarga (una Release pública de GitHub, por ejemplo). Esa información viaja en la respuesta del login de cada jugador (`update_version` y `update_url`); la app la guarda y muestra el botón de actualizar solo cuando la anunciada es mayor que la instalada. Con los dos campos vacíos no se anuncia ninguna actualización. El enlace debe estar público mientras alguien lo descarga: si el repo es privado, la app no lo puede bajar.
+
 ## Vista de conectados
 
 El panel muestra en todo momento quién está conectado, qué letra tiene asignada cada quien y con qué modelo está jugando, y quién está conectado todavía sin letra.

@@ -299,6 +299,12 @@ CREATE TABLE IF NOT EXISTS admin_cuenta (
     password_hash TEXT NOT NULL,
     actualizado_en REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS actualizacion (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    update_version TEXT NOT NULL DEFAULT '',
+    update_url TEXT NOT NULL DEFAULT '',
+    actualizado_en REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS asignaciones (
     table_id INTEGER NOT NULL,
     letra TEXT NOT NULL,
@@ -489,6 +495,57 @@ class PanelStore:
             return {"admin_usuario": row["usuario"],
                     "admin_password_hash": row["password_hash"]}
 
+    # ------------------------------------------------------------------
+    # actualización de la app (lo que el login le anuncia)
+    # ------------------------------------------------------------------
+    def get_update_info(self) -> dict:
+        """La versión más reciente y su enlace de descarga, o
+        dos cadenas vacías si aún no hay nada anunciado."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT update_version, update_url FROM "
+                "actualizacion WHERE id = 1").fetchone()
+            if row is None:
+                return {"update_version": "",
+                        "update_url": ""}
+            return {"update_version": row["update_version"] or "",
+                    "update_url": row["update_url"] or ""}
+
+    def set_update_info(self, update_version,
+                        update_url) -> dict:
+        """Guarda la versión y el enlace que el login les
+        anuncia a las apps. Con la versión vacía se borra el
+        anuncio (las dos van juntas: sin versión no hay
+        enlace). El enlace debe ser https: la app lo baja
+        con su cliente seguro y un http plano no pasa."""
+        version = (update_version or "").strip()
+        url = (update_url or "").strip()
+        if not version:
+            if url:
+                raise PanelError(
+                    "ACTUALIZACION_INCOMPLETA",
+                    "Sin versión no hay enlace: vacía los dos "
+                    "campos para quitar el anuncio.")
+            version = ""
+            url = ""
+        elif not url.startswith("https://"):
+            raise PanelError(
+                "ACTUALIZACION_URL",
+                "El enlace de descarga debe empezar por "
+                "https:// (la app lo baja con su cliente "
+                "seguro).")
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO actualizacion (id, update_version, "
+                "update_url, actualizado_en) VALUES (1, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET update_version = "
+                "excluded.update_version, update_url = "
+                "excluded.update_url, actualizado_en = "
+                "excluded.actualizado_en",
+                (version, url, _now()))
+            self._conn.commit()
+            return {"update_version": version, "update_url": url}
+
     def _effective_admin(self, config) -> dict | None:
         """La cuenta que MANDA: la de la base si existe; si
         no, la de la configuración (entorno/archivo)."""
@@ -622,10 +679,21 @@ class PanelStore:
                 "VALUES (?, ?, ?, ?, NULL)",
                 (token, row["id"], _now(), _now()))
             self._conn.commit()
-            return {"token": token,
-                    "usuario": self._user_public(row),
-                    "asignaciones": self.assignments_for_user(
-                        row["id"])}
+            result = {"token": token,
+                      "usuario": self._user_public(row),
+                      "asignaciones": self.assignments_for_user(
+                          row["id"])}
+            # La app se entera de que hay versión nueva por
+            # aquí: si el superadministrador anunció una,
+            # viaja en la misma respuesta del login y la app
+            # guarda update_version/update_url en sus
+            # preferencias (el botón de actualizar aparece
+            # solo cuando la anunciada es mayor que la
+            # instalada). Sin anuncio, no viaja nada.
+            info = self.get_update_info()
+            if info["update_version"]:
+                result.update(info)
+            return result
 
     def _session_user(self, token):
         if not token:
