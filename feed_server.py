@@ -1278,6 +1278,24 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/panel" or path.startswith("/panel/"):
             self._panel_post(path)
             return
+        if path == "/main/account/logout":
+            # Logout de la APK (2.0.4): la app POSTea
+            # {"serial": <AndroidID>} y al responder borra sus
+            # prefs y se cierra. Sin sesión ni llave: la APK no
+            # manda token aquí. Se lee y se descarta el cuerpo
+            # (el serial no se guarda ni se registra) y se
+            # responde 200 para que el cierre de sesión funcione.
+            # Es el destino del getLogoutUrl() fijo de la APK,
+            # que antes apuntaba al servidor viejo de depuración
+            # (http://5.135.36.6:8081) en HTTP plano.
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > 0:
+                    self.rfile.read(length)
+            except (ValueError, OSError):
+                pass
+            self._send_json(200, {"ok": True})
+            return
         if path not in ("/api/feed/event", "/api/feed/source"):
             self._send_json(404, {"error": "Servidor del equipo: "
                                            "aquí solo vive el enchufe."})
