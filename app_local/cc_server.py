@@ -439,6 +439,18 @@ def _iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class _ReuseAddressTCPServer(socketserver.ThreadingTCPServer):
+    """ThreadingTCPServer con SO_REUSEADDR.
+
+    ``allow_reuse_address`` tiene que ser atributo de CLASE:
+    el constructor enlaza el puerto antes de que una
+    asignación posterior al objeto surta efecto. Sin él, un
+    reinicio inmediato tras una conexión CC reciente fallaba
+    con «[Errno 98] Address already in use» (el socket
+    quedaba en TIME_WAIT)."""
+    allow_reuse_address = True
+
+
 class CCBridge:
     """Servidor CC: acepta APKs y les entrega SCAction.
 
@@ -493,10 +505,9 @@ class CCBridge:
             def handle(self):
                 bridge._handle(self.request)
 
-        server = socketserver.ThreadingTCPServer(
+        server = _ReuseAddressTCPServer(
             (self.host, self.port), Handler)
         server.daemon_threads = True
-        server.allow_reuse_address = True
         self._server = server
         self._thread = threading.Thread(
             target=server.serve_forever, daemon=True,

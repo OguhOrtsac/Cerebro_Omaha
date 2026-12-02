@@ -79,6 +79,16 @@ class MockApk:
             pass
 
 
+def _puerto_libre():
+    """Un puerto TCP libre en 127.0.0.1 (para probar el
+    reinicio en el MISMO puerto)."""
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()
+    return port
+
+
 class TestCCBridge(unittest.TestCase):
     def setUp(self):
         self.bridge = CCBridge("127.0.0.1", 0,
@@ -169,6 +179,56 @@ class TestCCBridge(unittest.TestCase):
         finally:
             apk1.close()
             apk2.close()
+
+    def test_reinicio_inmediato_reusa_el_puerto(self):
+        # Regresión (2026-12-02, 4 de 6 reinicios en el
+        # servidor): al reiniciar el servicio con un APK
+        # conectado, el puente no levantaba el puerto 19001
+        # («[Errno 98] Address already in use»). Causa: el
+        # socket se enlazaba sin SO_REUSEADDR, porque
+        # ``allow_reuse_address`` se asignaba DESPUÉS de
+        # construir el servidor. El servidor cierra primero
+        # la conexión (como al reiniciar el servicio) y el
+        # socket queda en TIME_WAIT; el reinicio inmediato
+        # en el mismo puerto debe levantar y seguir sirviendo.
+        port = _puerto_libre()
+        bridge = CCBridge("127.0.0.1", port,
+                          fuel_coins=1_000_000,
+                          action_delay_ms=800)
+        try:
+            bridge.start()
+            apk = MockApk(port)
+            try:
+                login = apk.login("jugador1")
+                self.assertEqual(login.get(1), 1)  # loginSuccess
+                # SO_REUSEADDR activo en el socket que escucha:
+                # sin él, el reinicio de abajo fallaba.
+                self.assertTrue(
+                    bridge._server.allow_reuse_address)
+                self.assertEqual(
+                    bridge._server.socket.getsockopt(
+                        socket.SOL_SOCKET, socket.SO_REUSEADDR),
+                    1)
+                # El servidor cierra la conexión primero.
+                conn = bridge._clients["jugador1"]["conn"]
+                conn.shutdown(socket.SHUT_RDWR)
+                conn.close()
+                time.sleep(0.3)
+            finally:
+                apk.close()
+            bridge.stop()
+            # Reinicio inmediato, mismo puerto: antes fallaba
+            # con [Errno 98] Address already in use.
+            bridge.start()
+            apk2 = MockApk(port)
+            try:
+                login2 = apk2.login("jugador1")
+                self.assertEqual(login2.get(1), 1)  # loginSuccess
+                self.assertEqual(login2.get(5), 2)  # SEMIAUTOMATIC
+            finally:
+                apk2.close()
+        finally:
+            bridge.stop()
 
     def test_send_decision_llega_como_scaction(self):
         apk = MockApk(self.port)
