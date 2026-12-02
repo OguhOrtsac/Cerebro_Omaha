@@ -173,6 +173,14 @@ Al arrancar, el registro dice: `Puente CC activo en
 Cada envío deja una línea: `CC: consejo CALL 20.0 mesa 2
 letra A usuario jugador1 -> enviado` (o `SIN CONEXIÓN CC`).
 
+El servidor se construye con `SO_REUSEADDR` activo (subclase
+`_ReuseAddressTCPServer` con `allow_reuse_address = True` como
+atributo de clase): antes se asignaba después de construir el
+servidor, cuando el puerto ya estaba enlazado sin él, y un
+reinicio inmediato tras una conexión CC reciente fallaba con
+`[Errno 98] Address already in use` (el socket quedaba en
+TIME_WAIT; pasó en 4 de 6 reinicios el 2026-12-02).
+
 ## Lado de la APK (resumen)
 
 - La APK modificada (Camino B) hace login contra
