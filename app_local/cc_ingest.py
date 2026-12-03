@@ -3691,6 +3691,15 @@ class CcTranslator:
         self._button = button
         self._folded = set()
         self._hero_cards = None
+        # La bandera de cartas emitidas TAMBIÉN es de ESTA mano:
+        # sin resetearla, una mano anterior que dejó hero_cards_sent
+        # en True (hand_start rechazado y mano nunca cerrada
+        # limpiamente, vivo 2026-12-03 mesa 6 mano 259/260) hace
+        # que el HandCardRSP de la mano nueva se descarte como
+        # duplicado y el cerebro juegue con las cartas obsoletas
+        # de la anterior (en la 260 foldeó un trío mayor en el
+        # turn con las cartas de la 259).
+        self.hero_cards_sent = False
         self._board_parcial = {}
         # Acciones pre-mano retenidas (posteos que llegaron antes de
         # que se abriera la mano): se reemiten ahora, en orden, para
@@ -4441,6 +4450,15 @@ class CcTranslator:
                 self._siembra_roster(_as_int(cp.get("seatid")),
                                      _as_int(cp.get("uid")))
         if not self.hand_active:
+            # La mano terminó sin abrirse (hand_start rechazado o
+            # sin llegar): las cartas del héroe retenidas para ella
+            # son obsoletas y no deben filtrarse a la mano
+            # siguiente. Sin esto, el _start_hand de la mano nueva
+            # emite las retenidas como si fueran suyas (vivo
+            # 2026-12-03 mesa 6: las de la 259 salieron para la
+            # 260) y el HandCardRSP real de la nueva se descarta
+            # como duplicado.
+            self.pending_hero_cards = None
             self._skip(record, "WinnerRSP sin mano activa (falta hand_start)")
             return
         winners = []

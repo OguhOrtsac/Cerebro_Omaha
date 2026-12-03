@@ -580,24 +580,39 @@ class TableSession:
         max_raise_to = _money(st.street_bet + max_additional)
         min_raise_to = _money(st.street_bet + call_amount + min_increment)
         all_in_to = _money(st.street_bet + st.stack)
-        can_raise = (
-            not st.folded
-            and st.stack > call_amount
-            and max_raise_to > self.current_bet
-        )
-        # A-007 / docs/allin_corto.md §4 — claves INFORMATIVAS de stack
-        # efectivo (aviso, NO bloqueo): la subida por encima de lo que
-        # nadie puede igualar sigue siendo legal (el excedente vuelve
-        # en el reparto por capas); estas claves solo dan el dato.
+        # A-007 / docs/allin_corto.md §4 — claves de stack efectivo.
         # ``max_matchable_to``: mayor total de calle que algún rival
         # vivo, no foldeado y con fichas puede igualar por completo
         # (su apuesta de calle + su stack); None si no hay ninguno.
+        # Es INFORMATIVO para el tope efectivo (una subida por encima
+        # de lo que nadie puede igualar sigue siendo legal: el
+        # excedente vuelve en el reparto por capas), PERO decide si
+        # subir es posible en absoluto (ver ``can_raise`` abajo).
         matchable = [
             _money(other.street_bet + other.stack)
             for other_seat, other in self._seats.items()
             if other_seat != seat and not other.folded and other.stack > 0
         ]
         max_matchable_to = max(matchable) if matchable else None
+        # Subir exige a QUIÉN subirle (Hugo 2026-12-03, mano #297,
+        # mesa 6): si todos los rivales que quedan están ALL-IN
+        # (sin fichas) o foldeados, no hay nadie que pueda igualar
+        # una subida — no hay apuesta posible. Antes ``can_raise``
+        # solo miraba el stack del héroe y el tope pot-limit, así
+        # que con el rival all-in decía que sí se podía subir y el
+        # consejo mandaba RAISE 436 (el bote) en el turn/river,
+        # que la app no puede ejecutar (solo botón call). Con
+        # ``max_matchable_to is None`` no se puede subir: la única
+        # jugada legal es igualar (si hay algo que igualar) o
+        # pasar. El recorte del consejo (``clip_raise_to_legal``)
+        # ya cae a CALL/CHECK cuando ``can_raise`` es falso y el
+        # tope es None — aquí es donde se le dice la verdad.
+        can_raise = (
+            not st.folded
+            and st.stack > call_amount
+            and max_raise_to > self.current_bet
+            and max_matchable_to is not None
+        )
         # ``effective_max_raise_to``: tope práctico de subida contra
         # este campo. Si nadie puede ni igualar completa la apuesta
         # vigente, vale la apuesta vigente (subir no gana nada).

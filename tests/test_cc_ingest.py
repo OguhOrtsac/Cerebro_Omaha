@@ -5027,5 +5027,163 @@ class TestCambioMesa(unittest.TestCase):
         self.assertEqual(translator.table, 5)
 
 
+class TestCartasObsoletasMano260(TestIngestaServidor):
+    """Mano 260, mesa 6 (vivo 2026-12-03): el cerebro jugó la mano
+    con las cartas obsoletas de la 259 y foldeó un trío mayor en el
+    turn.
+
+    Secuencia viva (roomid 15099991, PLO5, 5 asientos ocupados
+    [1,2,3,4,5], héroe Triniux en el asiento 1):
+    - 21:58:27 mano 259: hand_start RECHAZADO (botón 6 inválido,
+      el del botón se salió) + HandCardRSP [Td,5d,9s,7h,6h].
+    - 21:59:19 WinnerRSP mano 259 (la mano termina).
+    - 21:59:24 mano 260: DealerInfoRSP (botón 1) + HandCardRSP
+      [Ac,4h,7h,Ad,2h] DESCARTADO como duplicado («hero_cards ya
+      emitidas en esta mano»).
+    - El cerebro jugó la 260 con [Td,5d,9s,7h,6h] (pareja de 5s)
+      y foldeó ante la apuesta de 120 en el turn (board
+      5s 6s Kh Ah), cuando con sus cartas reales (trío mayor,
+      81% de equity) jamás foldea ante un solo apostador.
+    La base lo confirma: la 260 (id 325) tiene boards_json
+    [["5s","6s","Kh","Ah"]] (correcto) pero cartas_json
+    {"1": ["Td","5d","9s","7h","6h"]} (las de la 259).
+
+    Causa raíz: `hero_cards_sent` solo se reseteaba en
+    `_reset_mesa`, `_force_close_local_hand` y el cierre de mano;
+    `_start_hand` NO lo reseteaba, y las cartas retenidas de una
+    mano que nunca se abrió se filtraban a la siguiente. El
+    arreglo resetea la bandera al abrir mano nueva y descarta las
+    cartas retenidas obsoletas cuando la mano termina sin abrirse.
+    """
+
+    def test_mano260_juega_con_sus_cartas_reales_y_no_foldea_trio(self):
+        # Codec con los códigos PPP reales de las dos manos y del
+        # board (palo*256+rango; verificado con
+        # carta_ppp_desde_codigo).
+        codigos = [266, 261, 1033, 775, 774,  # 259: Td 5d 9s 7h 6h
+                   526, 772, 270, 770,        # 260: Ac 4h 7h Ad 2h
+                   1029, 1030, 781, 782]      # board: 5s 6s Kh Ah
+        mapa = {c: carta_ppp_desde_codigo(c) for c in codigos}
+        feed_server._CC_CARD_CODEC = PppCardCodec(mapa)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        stacks = [457, 248, 286, 300, 725]
+        nombres = ["Hero", "Villain1", "Villain2", "Villain3",
+                   "Villain4"]
+        room = {"roomid": 15099991, "roomName": "Mesa 6", "blind": 2,
+                "ante": 0, "seatNum": 5, "roomType": 1, "gameMode": 10,
+                "roomMode": 3, "bombpotType": 0,
+                "cycleBombpotHands": 10, "cycleBombpotSeconds": 0,
+                "handsToBombpot": 7, "isInBombpot": False,
+                "additionalBoard": 0, "bombpotAdditionalBoard": 0,
+                "minBombTimes": 2, "maxBombTimes": 5, "clubid": 7,
+                "clubName": "Club Lab"}
+        asientos = [{"seatid": i,
+                     "player": {"uid": 1001 + i, "name": nombres[i]},
+                     "handChips": stacks[i], "destopChips": stacks[i],
+                     "hasCard": False, "status": 0, "isEmpty": False,
+                     "isInGame": True} for i in range(5)]
+        mesa = {"isPlaying": False, "actionIdx": 0, "dIdx": 0,
+                "sbIdx": 1, "bbIdx": 2, "seat": asientos, "pool": [0],
+                "stage": 1, "board": [], "tid": 15099991,
+                "gameid": "261203052616-15099991-0000259-1"}
+
+        def start_info(chips):
+            return [{"seatid": i, "chips": c, "isInGame": True}
+                    for i, c in enumerate(chips)]
+
+        def dealer(gameid, dealer_seatid):
+            return {"dealer": dealer_seatid, "smallBlind": 1,
+                    "bigBlind": 2, "gameid": gameid,
+                    "handsToBombpot": 7, "isInSquidRound": False,
+                    "startInfo": start_info(stacks)}
+
+        def handcard(c1, c2, c3, c4, c5):
+            return {"card1": c1, "card2": c2, "card3": c3, "card4": c4,
+                    "card5": c5, "canViewHand": True}
+
+        def accion(seatid, tipo, chips, hand_chips=None):
+            js = {"seatid": seatid, "actionType": tipo, "chips": chips}
+            if hand_chips is not None:
+                js["handChips"] = hand_chips
+            return js
+
+        def ronda(stage, board, cur_blind):
+            return {"stage": stage, "board": board,
+                    "curBlind": cur_blind, "secondBoard": []}
+
+        profit = [{"seatid": i, "uid": 1001 + i, "current_profit": 0}
+                  for i in range(5)]
+        secuencia = [
+            # Snapshot de la mesa (RoomInfo + TableStatus).
+            rec("m6-room", "RoomInfo", dict(room)),
+            rec("m6-mesa", "TableStatus", dict(mesa)),
+            # Mano 259: hand_start RECHAZADO (botón 6, asientos
+            # ocupados [1,2,3,4,5]) + HandCardRSP retenidas.
+            rec("m259-dealer", "DealerInfoRSP",
+                dealer("261203052616-15099991-0000259-1", 5)),
+            rec("m259-hc", "HandCardRSP",
+                handcard(266, 261, 1033, 775, 774)),
+            rec("m259-win", "WinnerRSP",
+                {"winner": [{"seatid": 4, "uid": 1005, "chips": 100}],
+                 "current_profit": profit}),
+            # Mano 260: botón 1 (héroe) + sus cartas reales.
+            rec("m260-dealer", "DealerInfoRSP",
+                dealer("261203052616-15099991-0000260-1", 0)),
+            rec("m260-hc", "HandCardRSP",
+                handcard(526, 772, 775, 270, 770)),
+            # Preflop (montos de la base, bote 120): SB 2, BB 4,
+            # asiento 4 post 8, asiento 5 call 8, héroe bet 38,
+            # SB/BB fold, asientos 4 y 5 call 30.
+            rec("m260-rs1", "RoundStartBRC", ronda(1, [], 2)),
+            rec("m260-sb", "ActionBRC", accion(1, 8, 2, 246)),
+            rec("m260-bb", "ActionBRC", accion(2, 9, 4, 282)),
+            rec("m260-p8", "ActionBRC", accion(3, 8, 8, 292)),
+            rec("m260-c8", "ActionBRC", accion(4, 3, 8, 717)),
+            rec("m260-b38", "ActionBRC", accion(0, 7, 38, 419)),
+            rec("m260-f2", "ActionBRC", accion(1, 1, 0)),
+            rec("m260-f3", "ActionBRC", accion(2, 1, 0)),
+            rec("m260-c30a", "ActionBRC", accion(3, 3, 30, 262)),
+            rec("m260-c30b", "ActionBRC", accion(4, 3, 30, 687)),
+            # Flop 5s 6s Kh: checks.
+            rec("m260-rs2", "RoundStartBRC",
+                ronda(2, [1029, 1030, 781], 4)),
+            rec("m260-fc4", "ActionBRC", accion(3, 2, 0)),
+            rec("m260-fc5", "ActionBRC", accion(4, 2, 0)),
+            rec("m260-fc1", "ActionBRC", accion(0, 2, 0)),
+            # Turn Ah (board 5s 6s Kh Ah): asiento 4 check,
+            # asiento 5 bet 120, turno del héroe.
+            rec("m260-rs3", "RoundStartBRC",
+                ronda(3, [1029, 1030, 781, 782], 4)),
+            rec("m260-tc4", "ActionBRC", accion(3, 2, 0)),
+            rec("m260-tb5", "ActionBRC", accion(4, 7, 120, 567)),
+            rec("m260-notify", "ActionNotifyBRC",
+                {"seatid": 0, "call_need_chips": 120,
+                 "min_chipin": 120, "max_chipin": 500}),
+        ]
+        for registro in secuencia:
+            feed_server._cc_ingest_packet(
+                "jugador1", paquete_cspacket(registro))
+        translator = feed_server._CC_TRANSLATORS["jugador1"]
+        stats = translator.stats()
+        # El hand_start de la 259 fue rechazado (botón 6); solo
+        # el de la 260 se emitió.
+        self.assertEqual(stats["sent_by_type"].get("hand_start"), 1,
+                         stats)
+        self.assertTrue(any(
+            "ASIENTO_INVALIDO" in (u.get("reason") or "")
+            for u in stats["untranslated"]), stats)
+        # Las cartas del héroe en la 260 son las REALES, no las
+        # obsoletas de la 259.
+        self.assertEqual(translator._hero_cards,
+                         ["Ac", "4h", "7h", "Ad", "2h"], stats)
+        # El consejo en el turn (trío mayor, 81% de equity, ante
+        # un solo apostador con apuesta de 120 al bote de 120)
+        # NO es fold: paga o sube.
+        self.assertTrue(self.bridge.sent, stats)
+        ultimo = self.bridge.sent[-1][1]
+        self.assertIn(ultimo["action"], ("CALL", "RAISE", "BET"),
+                      (ultimo, stats))
+
+
 if __name__ == "__main__":
     unittest.main()
