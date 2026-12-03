@@ -1156,7 +1156,7 @@ mismo `seq`.
 | `DESCRIPTOR_INVALIDO` | 400 | El descriptor de mesa está mal formado: `boards` que no es 1 ni 2, `format` que no es `cash`/`torneo`, `sb` que no es un monto en fichas > 0 y menor que la ciega grande, o `bb` y `big_blind` que no coinciden entre sí. | Corrige el descriptor según la sección 5.1. |
 | `MESA_SIN_HEROE` | 400 | La mesa (o el snapshot) no tiene EXACTAMENTE un asiento `yo`. | Sienta un único «yo». |
 | `SNAPSHOT_INVALIDO` | 400 | El snapshot está mal formado: elenco incompleto, stacks inválidos, board que no cuadra con la calle, variante o ciega distintas de las de la mesa, `seats_state` incompleto… El mensaje dice el detalle. | Corrige el snapshot según el mensaje. |
-| `MANO_ACTIVA` | 409 | `hand_start` con otra mano en curso (o con un bote sin cerrar en la sesión). | Cierra la mano con `hand_end` o resincroniza con `snapshot`. |
+| `MANO_ACTIVA` | 409 | RETIRADO como bloqueo (2026-12-03, rama `mano-atorada`): un `hand_start` de una mano NUEVA (`hand_id` distinto) cierra a la fuerza la anterior — se anota `mano_cerrada_a_la_fuerza` y `CIERRE_FORZADO` en la bitácora, no se otorga bote, los stacks se corrigen con el siguiente snapshot/resync — y abre la nueva; el mismo `hand_id` es idempotente (devuelve la mano ya abierta). Solo queda como red de seguridad si `begin_hand` falla por sí mismo. | — |
 | `SIN_MANO` | 409 | El evento necesita una mano en curso y no la hay. | Manda antes `hand_start` (o un `snapshot` con la mano). |
 | `MANO_DISTINTA` | 409 | El `hand_id` del evento no es el de la mano en curso. | Usa el `hand_id` de la mano abierta o ciérrala y abre la nueva. |
 | `ASIENTO_INVALIDO` | 400 | Asiento fuera de 1..nº de asientos de la mesa (5, 6 o 7) o no ocupado (en una acción o en el botón). | Corrige el asiento según el elenco. |
@@ -1175,7 +1175,7 @@ mismo `seq`.
 | `MONTO_NO_COINCIDE` | 400 | En `call`, el `amount` no es exactamente lo que el asiento añade para igualar. | Manda el añadido exacto (o omite `amount` y el programa cobra lo exacto). |
 | `MONTO_EXCEDE_STACK` | 400 | El monto supera lo que el asiento puede poner con su stack. | Revisa el stack: si tu lectura difiere, resincroniza con `snapshot`. |
 | `SUBIDA_ILEGAL` | 400 | La subida sale de los límites pot-limit del spot (ni supera la apuesta vigente, o pasa el máximo, o queda bajo el mínimo). El mensaje trae los límites. | Ajusta el monto al spot real. |
-| `GANADORES_INVALIDOS` | 400 | `hand_end` sin ganadores válidos (asiento no sentado, foldeado, o bote en 0). | Corrige los ganadores. |
+| `GANADORES_INVALIDOS` | 400 | RETIRADO (2026-12-03, rama `mano-atorada`): un `hand_end` con ganadores inválidos (asiento no sentado, foldeado, o bote en 0) ya no deja la mano abierta — se cierra a la fuerza (respuesta `hand_end: forced_close` con el motivo y los ganadores rechazados; la anomalía queda en la bitácora como `CIERRE_FORZADO`) y la mano siguiente se abre normal. El código ya no se emite. | — |
 | `MODO_INVALIDO` | 400 | Modo de fuente desconocido en `POST /api/feed/source`. | Usa `manual`, `prueba` o `externa`. |
 
 Todo rechazo queda anotado en la **bitácora del enchufe** (en la
