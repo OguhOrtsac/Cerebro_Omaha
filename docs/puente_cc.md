@@ -680,8 +680,8 @@ forma camelCase, esa manda.
 No llegó ningún `RoomInfo` ni `TableStatus` en toda la ventana,
 pero sí `DealerInfoRSP` 4x, `HandCardRSP` 2x, `RoundStartBRC` 5x
 y `ActionBRC` 22x: los eventos de mano fluyen, los descriptores
-de mesa no se re-emiten durante el juego. **No se puede construir
-un snapshot de esta ventana**: sin `RoomInfo` no hay roomid
+de mesa no se re-emiten durante el juego. **Con solo esa ventana
+no se podía construir un snapshot**: sin `RoomInfo` no hay roomid
 (huella), variante ni seatNum; sin `TableStatus` no hay asientos
 con uid (el `startInfo` de DealerInfoRSP no trae uid/name). La
 lista de salas de `ClubRoomRSP.info[]` es el lobby, no la mesa
@@ -690,6 +690,13 @@ sentada: no se usa como mesa. No se inventa snapshot.
 vuelve a entrar mirando la tarjeta del panel — si al entrar llegan
 `RoomInfo`/`TableStatus`, el snapshot se construye desde ahí
 (llegan al entrar, no durante el juego).
+
+**Segundo plegado (muestras líneas 76-143 de la misma captura,
+2026-12-02): el snapshot SÍ se puede construir por indicios desde
+la segunda mano** — ver «Snapshot por indicios» más abajo. La
+primera mano en arranque en frío sigue sin snapshot; el button
+sigue sin fuente en esa vía. La prueba de re-entrar a la mesa
+sigue siendo la decisora del camino limpio.
 
 Otros datos de la captura: 0/293 registros sin Json (todos JSON
 completo, números JSON, nunca strings); Uuid solo 14070159 y
@@ -706,21 +713,36 @@ muestra); `SeatStatus` top-level 0 (solo anidado, cerrado);
 `pendiente_muestra`, `roster_sin_snapshot`, `roster_sin_evento`):
 
 - Club/lobby: `ClubRoomREQ/RSP`, `ClubActivityInfoREQ/RSP`,
-  `ClubStormInfoREQ/RSP`, `CheckUserRoomREQ/RSP`, `ReportGPS`.
+  `ClubStormInfoREQ/RSP`, `CheckUserRoomREQ/RSP`. (`ReportGPS`
+  ya no va aquí: es un reporte GPS del dispositivo, motivo
+  `gps_reporte`; ver el segundo plegado.)
 - Latido: `HeartBeatREQ/RSP`.
 - `ChipsBackBRC`: fichas devueltas, sin evento del contrato (no
   se ajustan los stacks: no se sabe cuándo se devuelven).
-- PENDING-SAMPLE (Json no visto, sin handler): `ZoomFoldBRC`,
-  `MultipleTableHoldCardRSP`, `SquidMarkInfoBRC`,
-  `RoundHintMultipleTableRSP`, `ShowHandRSP`, `ShowStraddleRSP`,
-  `RiskNotifyBRC`, `RunItMultiTimesAcceptRSP`, `RiskEndBRC`,
-  `RebuyNotifyRSP`, `WaitListInfoBRC`.
+- PENDING-SAMPLE, decidido en el segundo plegado (muestras
+  líneas 76-143; ya ninguno es `pendiente_muestra`):
+  `ZoomFoldBRC` → `zoom_fold_vacio`; `MultipleTableHoleCardRSP`
+  → `multimesa_protobuf` (Json `{}` con PacketData: las cartas
+  de multimesa viven en protobuf, sin tabla en el decodificador);
+  `SquidMarkInfoBRC` → `squid_marca`; `ShowStraddleRSP` →
+  `straddle_ok`; `RiskNotifyBRC`, `RunItMultiTimesAcceptRSP`,
+  `RiskEndBRC` → `run_it_multi` (negociación run-it-multiple
+  times / EV chop); `RebuyNotifyRSP` → `rebuy_aviso`;
+  `ReportGPS` → `gps_reporte`; `RoundHintMultipleTableRSP` →
+  `pista_mesa` (ahora con handler: pista de mesa, ver abajo);
+  `WaitListInfoBRC` → `lista_espera` (ahora con handler);
+  `ShowHandRSP` → `sin_snapshot` sin snapshot, con snapshot
+  guarda las cartas mostradas pendientes del mapa (ahora con
+  handler).
 - Roster (`SitDownBRC` / `StandUpBRC` / `OtherLeaveRoomBRC`):
-  sin snapshot → `roster_sin_snapshot`; con snapshot → se
-  registra sin aplicar (`roster_sin_evento`): su Json no está en
-  el material ni en la captura, así que no se sabe qué campo
-  identifica el asiento. En cuanto llegue la muestra, ahí se
-  actualiza la caché de asientos.
+  sin snapshot → `roster_sin_snapshot` (el dato queda retenido
+  en la caché del traductor, ya no se pierde); con snapshot →
+  se registra sin aplicar (`roster_sin_evento`). Su Json SÍ está
+  en las muestras del segundo plegado: `SitDownBRC` trae
+  `brief {uid, name, icon_url, certification}` y
+  `status.player {uid, name, ...}` + `seatid` + `chips`; el
+  roster guarda uid/nombre por asiento y `StandUpBRC` /
+  `OtherLeaveRoomBRC` lo quitan.
 
 Dos correcciones del encaminamiento que trajo la captura:
 
@@ -731,6 +753,106 @@ Dos correcciones del encaminamiento que trajo la captura:
 - Los REQ de club que llegan como `ClientToServer` siguen siendo
   eco (`eco_cliente_servidor`); el descarte explícito es para
   los RSP.
+
+### Snapshot por indicios (segundo plegado, muestras 76-143)
+
+Las muestras de la segunda mitad de la captura (2026-12-02,
+juego real, `~/workspace/apk_lab/output/capturas/`) cambian la
+decisión del snapshot: **sin `RoomInfo` ni `TableStatus` el
+snapshot se puede construir por indicios desde la segunda mano**
+(`_ensure_snapshot_pista` en `cc_ingest.py`, solo cuando falta
+al menos uno de los dos descriptores; si ambos están, manda la
+vía clásica). La primera mano en arranque en frío sigue sin
+snapshot: el roster solo se completa al cerrar una mano
+(`WinnerRSP`) o al sentarse alguien.
+
+Piezas del indicio (mesa sentada, roomid 15070724,
+"Clubinho 30", PLO5, ciega 10, 6 asientos):
+
+- **Roomid**: el `gameid` de `DealerInfoRSP` lo incrusta como
+  segundo segmento (`261202103924-15070724-0000152-1`) y lo
+  corroboran `RoundHintMultipleTableRSP.roomid` y
+  `WaitListInfoBRC.roomid` (tres fuentes coinciden). El roomid
+  del lobby (`ClubRoomRSP.info[0].roomid` 15088005) nunca es la
+  huella. Sin corroboración (gameid de una mesa y RoundHint de
+  otra) no hay roomid: no se inventa huella. Ojo: RoundHint es
+  "MultipleTable" y su roomid podría ser otra mesa del mismo
+  jugador; por eso el gameid (que pertenece a la mano
+  repartida) es la fuente primaria y el RoundHint solo
+  corrobora.
+- **Variante**: `RoundHintMultipleTableRSP.game_mode` es un
+  STRING (`"GAME_MODE_PLO_5_CARDS_CALLTIME"` → PLO5 vía el
+  `_game_mode_variant` existente), no el int 210 de
+  `ClubRoomRSP`. Un game_mode string desconocido no inventa
+  variante.
+- **Ciegas y asientos**: `RoundHint` trae `blind` 10 y
+  `seat_num` 6; `RoundStartBRC` trae `cur_blind` 5 en PRE_FLOP
+  (la ciega chica cuando la grande es el doble: 10 == 2*5);
+  `DealerInfoRSP.startInfo` trae los 6 asientos con sus fichas
+  (560/134/5244/3690/536/5154). Siguen aplicando las reglas del
+  snapshot: sin asientos con stack 0, exactamente un héroe.
+- **Roster**: `SitDownBRC` guarda uid/nombre por asiento;
+  `WinnerRSP.current_profit` (del PacketData decodificado, el
+  Json del archivo está truncado) siembra los 6 asientos con su
+  uid al cerrar la mano — héroe 14070811 en el asiento 0.
+  `StandUpBRC` y `OtherLeaveRoomBRC` quitan del roster.
+- **El button sigue sin fuente en esta vía**: el PacketData de
+  `DealerInfoRSP` no trae dealer ni smallBlind/bigBlind
+  (verificado por volcado protobuf) y no hay `TableStatus.dIdx`.
+  El snapshot se emite, pero el `hand_start` queda retenido por
+  "sin button" (el candidato a hand_id se conserva para el
+  reintento). Candidato documentado, no implementado: inferir el
+  button de los blind posts (`ActionBRC` ACTION_SB/ACTION_BB →
+  "post"), que llegan antes del hand_start y habría que
+  amortiguar.
+- **El pozo sí llega como campo**: `RoundOverBRC {"pool":
+  [150]}`; se anota en `stats()["pistas"]["ultimo_pozo"]`.
+
+`stats()` añade el bloque `"pistas"` (`roomid_confirmado`,
+`roomid_gameid`, `roomid_pista`, `variante_pista`,
+`roster_asientos`, `asiento_heroe`, `ultimo_pozo`) y
+`cartas_pendientes_ahora` añade `"showdown"` (hay cartas del
+showdown pendientes del mapa).
+
+#### Hipótesis del código de carta (NO confirmada)
+
+Los 15 enteros de carta observados (5 del héroe en
+`HandCardRSP` + 10 del showdown en `ShowHandRSP`) encajan con
+**palo*256+rango** (palo 1-4, rango 2-13 visto; sin duplicados
+dentro de ninguna mano): 770=3*256+2, 1029=4*256+5, 1034=4*256+10,
+1026=4*256+2, 515=2*256+3, 780=3*256+12, 265=1*256+9,
+775=3*256+7, 777=3*256+9, 774=3*256+6, 776=3*256+8,
+778=3*256+10, 523=2*256+11, 781=3*256+13, 1030=4*256+6.
+Documentada en `cc_ingest.py` como `CODIGO_CARTA_HIPOTESIS` /
+`hipotesis_codigo_carta` (fixtures de test) y NO cableada al
+codec: el orden de los palos y el valor del As (1 o 14) se
+deciden con una comprobación en vivo (el mapa de cartas de la
+sesión en vivo). No hay mapa confirmado.
+
+#### Tabla por PacketId (muestras 76-143)
+
+| PacketId | Decisión |
+|---|---|
+| `HandCardRSP` | Cartas del héroe (5 ints); quedan pendientes del mapa. |
+| `ShowHandRSP` | Con snapshot guarda las cartas mostradas por asiento pendientes del mapa; sin snapshot `sin_snapshot`. |
+| `SitDownBRC` | Roster: guarda uid/nombre por asiento. |
+| `StandUpBRC` / `OtherLeaveRoomBRC` | Roster: quitan el asiento / el uid. |
+| `RoundHintMultipleTableRSP` | Pista de mesa (roomid/variante/ciegas/asientos); intenta el snapshot por indicios. |
+| `WaitListInfoBRC` | Lista de espera; anota su roomid (corrobora). |
+| `RoundOverBRC` | Anota `pool`; sin evento del contrato. |
+| `WinnerRSP` | Sin mano activa: siembra el roster desde `winner[]` + `current_profit[]`; con mano activa cierra la mano. |
+| `RoundStartBRC` | Anota `cur_blind` en PRE_FLOP (pista de ciega chica); reintenta el hand_start si hay snapshot. |
+| `ActionNotifyBRC` | Notificación de turno (sin evento). |
+| `ZoomFoldBRC` | Descarte explícito `zoom_fold_vacio` (Json `{}` y PacketData vacíos). |
+| `MultipleTableHoleCardRSP` | Descarte explícito `multimesa_protobuf` (Json `{}` con PacketData; cartas multimesa en protobuf, sin tabla). |
+| `SquidMarkInfoBRC` | Descarte explícito `squid_marca`. |
+| `ShowStraddleRSP` | Descarte explícito `straddle_ok`. |
+| `RiskNotifyBRC` / `RunItMultiTimesAcceptRSP` / `RiskEndBRC` | Descarte explícito `run_it_multi`. |
+| `RebuyNotifyRSP` | Descarte explícito `rebuy_aviso`. |
+| `ReportGPS` | Descarte explícito `gps_reporte` (reporte GPS del dispositivo, no lobby). |
+| `HeartBeatREQ/RSP` | Latido (Json `{}` confirmado). |
+| `ShowMyCardBRC` | Sigue 0 en la ventana: sigue sin muestra. |
+| `TableGameOverRSP` / `JackPotMultiBoardBRC` | Siguen 0: siguen pendientes. |
 
 ### El decodificador protobuf NO se cablea (decisión)
 
