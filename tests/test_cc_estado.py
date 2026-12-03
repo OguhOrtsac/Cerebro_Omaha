@@ -808,6 +808,87 @@ class TestEndpointCcEstado(unittest.TestCase):
         self.assertEqual(ing["table_key"], "101")
         self.assertTrue(ing["mesa_creada"])
 
+    def test_cc_estado_forma_que_usa_la_tarjeta_del_panel(self):
+        """La tarjeta «Puente CC — datos en vivo» lee estos campos
+        tal cual: si cambia la forma, la tarjeta se rompe en
+        silencio. Sin valores de carta en ningún campo."""
+        self._jugar_mano_por_cc()
+        status, cuerpo = self._call_get_admin(
+            "/panel/api/admin/cc-estado")
+        self.assertEqual(status, 200, cuerpo)
+        sin_cartas(cuerpo)
+        self.assertIsInstance(cuerpo["puente"]["activo"], bool)
+        self.assertEqual(cuerpo["puente"]["puerto"], self.port)
+        self.assertIsInstance(cuerpo["mapa_cartas"]["cargado"], bool)
+        self.assertIsInstance(cuerpo["mapa_cartas"]["codigos"], int)
+        self.assertIsInstance(cuerpo["ingesta"]["paquetes"], int)
+        self.assertIsInstance(cuerpo["ingesta"]["excepciones"], int)
+        self.assertIsNotNone(cuerpo["desde"])
+        self.assertEqual(len(cuerpo["dispositivos"]), 1, cuerpo)
+        dev = cuerpo["dispositivos"][0]
+        for clave in ("device_id", "conectado", "last_ping_hace_s",
+                      "last_packet_hace_s", "last_login_hace_s",
+                      "last_scaction_hace_s", "logins", "packets",
+                      "pings", "scactions", "working_mode",
+                      "game_type", "ingesta"):
+            self.assertIn(clave, dev, dev)
+        self.assertIsInstance(dev["device_id"], str)
+        self.assertIsInstance(dev["conectado"], bool)
+        self.assertIsInstance(dev["packets"], int)
+        self.assertIsInstance(dev["pings"], int)
+        self.assertIsInstance(dev["scactions"], int)
+        self.assertIn(dev["working_mode"],
+                      (None, "manual", "semiautomatic", "automatic"))
+        ing = dev["ingesta"]
+        self.assertIsNotNone(ing)
+        for clave in ("paquetes", "registros", "eventos_aplicados",
+                      "sent_by_type", "descartados",
+                      "descartados_por_motivo", "ultimos_descartes",
+                      "cartas_pendientes_codec",
+                      "cartas_pendientes_ahora", "last_applied_at",
+                      "last_rejected_at", "snapshot_sent",
+                      "warnings", "letra", "table", "table_key",
+                      "mesa_creada"):
+            self.assertIn(clave, ing, ing)
+        self.assertIsInstance(ing["eventos_aplicados"], int)
+        self.assertIsInstance(ing["descartados"], int)
+        self.assertIsInstance(ing["sent_by_type"], dict)
+        self.assertIsInstance(ing["descartados_por_motivo"], dict)
+        self.assertIsInstance(ing["ultimos_descartes"], list)
+        for d in ing["ultimos_descartes"]:
+            self.assertIsInstance(d["packet_id"], str)
+            self.assertIsInstance(d["reason"], str)
+        self.assertIsInstance(ing["cartas_pendientes_codec"], int)
+        self.assertIsInstance(ing["cartas_pendientes_ahora"], dict)
+        self.assertIsInstance(ing["snapshot_sent"], bool)
+        self.assertTrue(ing["snapshot_sent"], ing)
+        self.assertIsInstance(ing["warnings"], list)
+        self.assertIsInstance(ing["table"], int)
+        self.assertIsInstance(ing["table_key"], str)
+        self.assertIsInstance(ing["mesa_creada"], bool)
+
+    def test_cc_estado_solo_login_sin_paquetes_ingesta_nula(self):
+        """Solo login + ping, sin CSPacket: la tarjeta muestra el
+        dispositivo conectado pero «sin datos de juego todavía»
+        (ingesta None, último paquete None)."""
+        apk = MockApk(self.port)
+        try:
+            apk.login("jugador1")
+            apk.ping()
+            status, cuerpo = self._call_get_admin(
+                "/panel/api/admin/cc-estado")
+            self.assertEqual(status, 200, cuerpo)
+            self.assertEqual(len(cuerpo["dispositivos"]), 1, cuerpo)
+            dev = cuerpo["dispositivos"][0]
+            self.assertEqual(dev["device_id"], "jugador1")
+            self.assertTrue(dev["conectado"], dev)
+            self.assertEqual(dev["packets"], 0, dev)
+            self.assertEqual(dev["pings"], 1, dev)
+            self.assertIsNone(dev["last_packet_hace_s"], dev)
+            self.assertIsNone(dev["ingesta"], dev)
+        finally:
+            apk.close()
+
     def test_cc_estado_sin_sesion_401(self):
         status, cuerpo = self._call_get_sin_sesion(
             "/panel/api/admin/cc-estado")
