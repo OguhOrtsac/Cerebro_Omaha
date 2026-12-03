@@ -80,6 +80,31 @@ desconocidos se descartan con registro. Un evento
 rechazado por el receptor se registra y NO es fatal: la
 mano siguiente no queda bloqueada.
 
+**Resolución del héroe (corrección del 2026-12-02).** `Uuid`
+es `gameData.uuid`: vale **0** hasta que el juego procesa su
+`UserLoginREQ`, y el registro de tráfico de ese mismo
+`UserLoginREQ` se manda **antes** de extraer el uid. El
+traductor fijaba `hero_uid` con el `Uuid` del primer registro
+y nunca lo volvía a resolver: si ese primer registro traía
+`Uuid: 0`, el snapshot quedaba retenido para siempre (ningún
+asiento tiene uid 0) con el tráfico fluyendo — la app mandaba
+~2,5 MB por el CC y cero mesas. Ahora: (1) un `Uuid == 0`
+nunca fija `hero_uid` (se trata como aún no resuelto, igual
+que ausente); (2) si el snapshot lleva retenido sin héroe, el
+traductor lo re-resuelve de los asientos del `TableStatus`
+actual: el último `Uuid` distinto de 0 que coincida con un
+asiento sentado, o el único asiento con `isSeeCard` true (esta
+segunda vía solo cuando aún no hay ningún héroe candidato, no
+reemplaza un `hero_uid` ya fijado). **Diagnóstico:** el
+traductor imprime en el journal, una sola vez por clave, el
+motivo cuando retiene un snapshot (`snapshot retenido de
+<usuario>: hero_uid no resuelto` / `se esperaba exactamente un
+héroe (uid=...)`), cuando un CSPacket no trae JSON de tráfico
+y cuando el receptor rechaza un evento con su código
+(`receptor rechazó <tipo> seq=<n> de <usuario> (<código>)`); el
+detalle de cada rechazo queda en `stats()` (`untranslated`,
+`warnings`, `last_uuid`).
+
 El cableado (`feed_server.py`, `_cc_ingest_packet` y
 `_cc_apply_event`) mete cada evento ingerido por el MISMO
 camino interno que usa el handler de `POST /api/feed/event`:
