@@ -1391,5 +1391,117 @@ class TestMultisesionCc(unittest.TestCase):
                          "jugador1-bbb222")
 
 
+class TestMensajePantallaPuntaAPunta(TestMultisesionCc):
+    """El mensaje del SCAction en números de PANTALLA, de punta a
+    punta: mano real por el feed, RoundHint TARDÍO (después del
+    snapshot, como llega en vivo) y el mensaje REAL que saldría al
+    overlay, leído del socket CC.
+
+    La PR #19 solo probaba la conversión aislada (screen_amount
+    con el factor ya puesto): la suite estaba en verde y el overlay
+    seguía diciendo «CALL 2» porque el factor nunca llegaba a la
+    mesa — el snapshot se construye antes del primer RoundHint y
+    el descriptor nace sin display_factor (mesa 6, 2026-12-03:
+    snapshot 17:31:49, primer RoundHint 17:33:10). Estas pruebas
+    alimentan la mano en ese orden y afirman el TEXTO del mensaje.
+    """
+
+    def _round_hint(self, roomid, blind):
+        return rec("rh-1", "RoundHintMultipleTableRSP",
+                   {"roomid": roomid, "blind": blind,
+                    "game_mode": "GAME_MODE_PLO_5_CARDS",
+                    "seatNum": 6})
+
+    def _mesa_con_factor_tardio(self, apk, registros, roomid, blind,
+                                device_key):
+        """Alimenta una mano hasta el snapshot (sin RoundHint) y
+        luego el RoundHint tardío + una acción: el factor debe
+        viajar en el evento y quedar declarado en la mesa.
+        Devuelve el nº de mesa del programa."""
+        self._alimentar(apk, registros[:5])
+        self.assertTrue(_esperar_hasta(
+            lambda: self._tabla_de(device_key) is not None, 10.0))
+        table_id = self._tabla_de(device_key)
+        self.assertTrue(self._esperar_letras(table_id, 1))
+        self._alimentar(apk, [self._round_hint(roomid, blind)])
+        self._alimentar(apk, registros[5:6])
+        # Se espera un poco al factor (en el código actual NO llega:
+        # es el bug) pero no se exige aquí: cada prueba afirma el
+        # factor y el mensaje por separado.
+        _esperar_hasta(
+            lambda: feed_server._FEED.display_factor(table_id)
+            is not None, 2.0)
+        return table_id
+
+    def _mensaje_de(self, apk, table_id, letra, decision):
+        """Manda un consejo por el camino real (feed -> puente CC
+        -> socket) y devuelve el mensaje del SCAction que llegaría
+        al overlay."""
+        apk.drenar_hasta_fuel()
+        feed_server._cc_send_advice(
+            table_id, letra,
+            {"available": True, "decision": dict(decision)})
+        recibidos = apk.drenar_hasta_fuel()
+        self.assertEqual(len(recibidos), 1, recibidos)
+        return recibidos[0].get("message"), recibidos[0].get("amount")
+
+    def test_call2_en_mesa6_dice_call_007(self):
+        a = self._conectar("aaa111")
+        table_id = self._mesa_con_factor_tardio(
+            a, mano_plo5_legal(), 101, 35, "jugador1-aaa111")
+        mensaje, amount = self._mensaje_de(
+            a, table_id, "A", {"action": "CALL", "amount": 2.0})
+        self.assertEqual(mensaje, "CALL 0.07")
+        self.assertEqual(amount, 2.0)
+        self.assertAlmostEqual(
+            feed_server._FEED.display_factor(table_id), 0.035)
+
+    def test_call8_en_plo5_dice_call_028(self):
+        a = self._conectar("aaa111")
+        table_id = self._mesa_con_factor_tardio(
+            a, mano_plo5_legal(), 101, 35, "jugador1-aaa111")
+        mensaje, amount = self._mensaje_de(
+            a, table_id, "A", {"action": "CALL", "amount": 8.0})
+        self.assertEqual(mensaje, "CALL 0.28")
+        self.assertEqual(amount, 8.0)
+        self.assertAlmostEqual(
+            feed_server._FEED.display_factor(table_id), 0.035)
+
+    def test_raise7_en_doble_dice_raise_021(self):
+        b = self._conectar("bbb222")
+        # Segunda mesa (roomid 202) con el factor de la doble
+        # (0.03): ciega chica 10 en fichas, RoundHint blind 30.
+        table_id = self._mesa_con_factor_tardio(
+            b, self._snapshot_segunda_pantalla(roomid=202), 202, 30,
+            "jugador1-bbb222")
+        mensaje, amount = self._mensaje_de(
+            b, table_id, "A", {"action": "RAISE", "amount": 7.0})
+        self.assertEqual(mensaje, "RAISE 0.21")
+        self.assertEqual(amount, 7.0)
+        self.assertAlmostEqual(
+            feed_server._FEED.display_factor(table_id), 0.03)
+
+    def test_pozo_60_en_pantalla_es_21(self):
+        a = self._conectar("aaa111")
+        table_id = self._mesa_con_factor_tardio(
+            a, mano_plo5_legal(), 101, 35, "jugador1-aaa111")
+        # Preflop completo (bote 60 en fichas) + flop: el héroe
+        # tiene turno con el bote en 60. Se espera a que el flop
+        # esté aplicado (el puente procesa en otro hilo).
+        self._alimentar(a, mano_plo5_legal()[6:11])
+        self.assertTrue(_esperar_hasta(
+            lambda: feed_server._FEED.advice(table_id).get(
+                "available"), 10.0))
+        consejo = feed_server._FEED.advice(table_id)
+        self.assertTrue(consejo.get("available"), consejo)
+        self.assertAlmostEqual(consejo.get("display_pot"), 2.1)
+        decision = consejo.get("decision") or {}
+        self.assertIsNotNone(decision.get("display_factor"))
+        if decision.get("amount"):
+            self.assertAlmostEqual(
+                decision.get("display_amount"),
+                round(decision["amount"] * 0.035, 2))
+
+
 if __name__ == "__main__":
     unittest.main()

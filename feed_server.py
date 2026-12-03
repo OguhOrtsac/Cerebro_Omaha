@@ -566,12 +566,23 @@ def _resolver_evento(body, headers, usuario=None, dispositivo=None):
 def _panel_assignment_view(table, assignment):
     """La asignación con su estado de aplicación: a qué
     asiento cayó (si la pantalla ya declaró el suyo) y qué
-    marcha quedó puesta en el selector."""
+    marcha quedó puesta en el selector.
+
+    La mesa puede venir SIN «seats» (list_tables no los trae:
+    los asientos viven en el estado vivo del feed, no en el
+    dict de la mesa del panel). Antes, con una sola asignación
+    y la letra sin asiento declarado, el acceso a table["seats"]
+    tronaba la vista con KeyError (2026-12-03: Hugo asignó una
+    letra manual y ya no pudo ver las mesas en vivo). Sin
+    asientos, el asiento queda en None y la marcha cae al
+    default del equipo (solo), sin tronar.
+    """
     variant = table["variant"]
     screen_seat = _screen_seats(table["id"])
     seat = screen_seat.get(assignment["letra"])
+    seats = table.get("seats") or []
     if seat is None and len(_PANEL.assignments(table["id"])) == 1:
-        for row in table["seats"]:
+        for row in seats:
             if row.get("kind") == "yo":
                 seat = int(row["seat"])
                 break
@@ -580,14 +591,13 @@ def _panel_assignment_view(table, assignment):
     aplicada = False
     if seat is not None and gear is not None:
         aplicada = _GEARS.selection(
-            table["id"], seat, table["seats"]) == gear
+            table["id"], seat, seats) == gear
     view = dict(assignment)
     view.update({
         "seat": seat,
         "gear": gear,
         "modelo_desde_marcha": model_for_gear(
-            variant, _GEARS.selection(table["id"], seat,
-                                      table["seats"]))
+            variant, _GEARS.selection(table["id"], seat, seats))
         if seat is not None else None,
         "aplicada": aplicada,
     })

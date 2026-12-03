@@ -816,17 +816,53 @@ class FeedHub:
             return None
         return float(factor)
 
+    def _anotar_factor_pantalla(self, table_id: int,
+                                event: dict) -> None:
+        """Declara el factor de pantalla de la mesa desde un evento
+        que lo trae (el traductor lo anota en cada evento en cuanto
+        se puede calcular). El primero vale; un factor inválido no
+        se anota y nunca rompe nada."""
+        factor = event.get("display_factor")
+        if isinstance(factor, bool) \
+                or not isinstance(factor, (int, float)) \
+                or float(factor) <= 0:
+            return
+        try:
+            feed = self._feed(int(table_id))
+        except Exception:
+            return
+        if feed.declared.get("display_factor") is None:
+            feed.declared["display_factor"] = float(factor)
+
+    def _display_pot(self, feed, snap) -> float | None:
+        """Pozo en unidad de pantalla (2.1, no 60), si la mesa
+        tiene el factor. El pozo interno sigue en fichas del
+        tráfico; hacia afuera va convertido."""
+        factor = feed.declared.get("display_factor")
+        if factor is None:
+            return None
+        try:
+            return round(float(snap["pot_total"]) * float(factor), 2)
+        except (TypeError, ValueError):
+            return None
+
     @staticmethod
     def _decision_display(feed, decision: dict) -> dict:
-        """El dict de decisión con su ``display_factor``, si la
-        mesa lo tiene: el puente CC muestra la cantidad en unidad
-        de pantalla y ejecuta en fichas del tráfico. Sin factor,
+        """El dict de decisión con su ``display_factor`` y su
+        ``display_amount`` (la cantidad en unidad de pantalla), si
+        la mesa tiene el factor: el puente CC muestra la cantidad
+        en pantalla y ejecuta en fichas del tráfico. Sin factor,
         el dict sale tal cual (el mensaje cae a las fichas)."""
         factor = feed.declared.get("display_factor")
         if factor is None:
             return decision
         out = dict(decision)
         out["display_factor"] = float(factor)
+        amount = out.get("amount")
+        if isinstance(amount, (int, float)) \
+                and not isinstance(amount, bool) and amount:
+            out["display_amount"] = round(
+                float(amount) * float(factor), 2)
         return out
 
     def _feed(self, table_id: int) -> _TableFeed:
@@ -916,6 +952,15 @@ class FeedHub:
         # emisor); sin ese campo, el camino es el de siempre.
         screen = None if internal else source_screen_of(event)
         with self._lock:
+            # Factor de pantalla que viaja en el evento (2026-12-03,
+            # mesa 6): el traductor lo anota en cada evento en cuanto
+            # se puede calcular; aquí se declara en la mesa (el
+            # primero vale) para que el consejo salga en números de
+            # pantalla aunque el snapshot naciera sin él. Se anota
+            # ANTES de aplicar el evento, para que quede declarado
+            # aunque el evento se rechace después. Nunca rompe la
+            # aplicación.
+            self._anotar_factor_pantalla(table_id, event)
             try:
                 if screen is not None:
                     result = self._apply_union_locked(
@@ -2447,8 +2492,19 @@ class FeedHub:
         # La sesión abre con la lista de boards de la variante:
         # una lista vacía por board, por separado (§12, punto 7).
         empty_boards = [[] for _ in range(num_boards)]
+        # Repartidos de ESTA mano (2026-12-03, mesa 6 mano 22): el
+        # hand_start trae «dealt» (asientos del contrato con
+        # is_in_game=true en el DealerInfoRSP). Sin la lista
+        # (alimentadores viejos), todos los ocupados, como siempre.
+        dealt = event.get("dealt")
+        if isinstance(dealt, list):
+            dealt = [int(s) for s in dealt
+                     if isinstance(s, int) and not isinstance(s, bool)]
+        else:
+            dealt = None
         try:
-            result = session.begin_hand(button=button, boards=empty_boards)
+            result = session.begin_hand(
+                button=button, boards=empty_boards, dealt=dealt)
         except TableSessionError as exc:
             raise FeedError("MANO_ACTIVA", str(exc), status=409) from exc
         feed.phase = "hand"
@@ -2790,7 +2846,17 @@ class FeedHub:
             raise FeedError(
                 "ASIENTO_FOLDEADO",
                 f"El asiento {seat} ya se retiró en esta mano.")
-        if session.turn_seat is not None and seat != session.turn_seat:
+        if session.turn_seat is not None and seat != session.turn_seat \
+                and action != "post":
+            # FORCE_BB (2026-12-03, mesa 7 mano #30): un posteo
+            # fuera de turno por diseño — el jugador que se acaba
+            # de sentar postea la ciega para que lo repartan (y lo
+            # mismo el ante y el straddle, que se postean fuera de
+            # turno). Se acepta y suma al pozo SIN mover el turno;
+            # el turno solo avanza con fold/check/call/bet/raise y
+            # con los posteos de SB/BB en orden. (El «post» que sí
+            # es su turno — SB/BB en orden — pasa por aquí igual y
+            # avanza el turno como siempre.)
             raise FeedError(
                 "FUERA_DE_TURNO",
                 f"Actúa el asiento {session.turn_seat} y el evento "
@@ -2798,7 +2864,10 @@ class FeedHub:
                 "la mesa, una por turno (las ciegas también, en su "
                 "turno de posteo).",
                 status=409)
-        if seat == hero and not feed.hero_cards:
+        if seat == hero and not feed.hero_cards \
+                and action != "post":
+            # Un posteo no es una decisión: no necesita las cartas
+            # del héroe (el FORCE_BB se postea ANTES de repartir).
             raise FeedError(
                 "CARTAS_HEROE_AUSENTES",
                 "Es acción del héroe y el programa no conoce sus "
@@ -2821,7 +2890,14 @@ class FeedHub:
                         "MONTO_EXCEDE_STACK",
                         f"El asiento {seat} pone {float(amount):.2f} pero "
                         f"su stack es {snap_seat['stack']:.2f}.")
-                result = session.post(seat, float(amount))
+                # Posteo fuera de turno (FORCE_BB): suma al pozo
+                # SIN mover el turno (mesa 7, mano #30). El posteo
+                # en turno (SB/BB en orden) avanza el turno como
+                # siempre.
+                result = session.post(
+                    seat, float(amount),
+                    advance_turn=(session.turn_seat is None
+                                  or seat == session.turn_seat))
             elif action == "check":
                 limits = session.legal_limits(seat)
                 if limits["to_call"] > 0:
@@ -3308,6 +3384,13 @@ class FeedHub:
                 "explanation": ex,
             }),
         }
+        # Pozo en unidad de pantalla (2026-12-03, Hugo: el pozo
+        # 2.1 en pantalla debe reportarse 2.1, no 60): el pozo
+        # interno sigue en fichas del tráfico; hacia afuera va
+        # convertido con el factor de la mesa, si se conoce.
+        display_pot = self._display_pot(feed, snap)
+        if display_pot is not None:
+            result["display_pot"] = display_pot
         if ex.get("tournament") is not None:
             result["tournament"] = {
                 **ex["tournament"],
@@ -3450,6 +3533,9 @@ class FeedHub:
                 "explanation": ex,
             }),
         }
+        display_pot = self._display_pot(feed, snap)
+        if display_pot is not None:
+            result["display_pot"] = display_pot
         if torneo_info is not None:
             result["tournament"] = torneo_info
         if self._gear_store is not None:
@@ -3478,6 +3564,9 @@ class FeedHub:
         base = {"hand_kind": "pozo_fold", "street": street,
                 "double_board": num_boards == 2,
                 "boards": [list(b) for b in feed.boards]}
+        display_pot = self._display_pot(feed, snap)
+        if display_pot is not None:
+            base["display_pot"] = display_pot
         if street != "flop":
             note = (
                 "Mano pozo o fold: el preflop es posteo forzado, "

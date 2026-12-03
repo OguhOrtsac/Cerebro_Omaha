@@ -4294,5 +4294,103 @@ class TestStandUpMediaMano(TestIngestaServidor):
                          payload)
 
 
+class TestCambioMesa(unittest.TestCase):
+    """Cambio de mesa sin reconectar el CC (2026-12-03, mesa 7):
+    jugador2 pasó de 15123201 a 15106763 y el cerebro nunca creó
+    mesa para la nueva (el snapshot se emite una sola vez por
+    sesión; al entrar a otro roomid se avisaba pero se seguía la
+    mesa anterior). Al entrar a un roomid distinto sin mano
+    activa, el traductor resetea el estado de mesa y emite un
+    snapshot nuevo para la mesa nueva."""
+
+    def test_enter_room_otro_roomid_reemite_snapshot(self):
+        aplicados = []
+
+        def falso_apply(device_id, event):
+            aplicados.append(event)
+            # La mesa la dice el evento (table) o, en el snapshot,
+            # su huella (table_key): 101 -> mesa 5, 202 -> mesa 8.
+            table = event.get("table")
+            if table is None:
+                key = event.get("table_key")
+                table = 5 if key == 101 else 8
+            return {"ok": True, "applied": True, "table": table,
+                    "letra": "A",
+                    "table_key": event.get("table_key")}
+
+        codec = load_card_map_text(json.dumps(
+            {"int_to_card": MAPA_PRUEBA}))
+        translator = CcTranslator(device_id="jugador1",
+                                  apply=falso_apply, card_codec=codec)
+        # Mano completa en la mesa 101 (snapshot + mano + cierre).
+        for registro in mano_plo5_legal():
+            translator.feed_packet(paquete_cspacket(registro))
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("snapshot"), 1)
+        self.assertEqual(translator.table, 5)
+        self.assertEqual(translator.snapshot_roomid, 101)
+        self.assertFalse(translator.hand_active)
+        # Entrada a otra mesa (roomid 202) sin mano activa.
+        room202 = {"roomid": 202, "roomName": "Mesa CC 202",
+                   "blind": 10, "ante": 0, "seatNum": 6,
+                   "roomType": 1, "gameMode": 10, "roomMode": 3}
+        translator.feed_packet(paquete_cspacket(
+            TestDobleBoard._enter_room("e-202", room202)))
+        self.assertFalse(translator.snapshot_sent)
+        self.assertIsNone(translator.snapshot_roomid)
+        self.assertIsNone(translator.table)
+        # La mesa nueva trae su RoomInfo/TableStatus/DealerInfoRSP.
+        base = mano_plo5_legal()
+        room_info = json.loads(json.dumps(base[0]["Json"]))
+        room_info["roomid"] = 202
+        table_status = json.loads(json.dumps(base[1]["Json"]))
+        table_status["tid"] = 202
+        dealer = json.loads(json.dumps(base[2]["Json"]))
+        dealer["gameid"] = "game-cc-plo5-202"
+        for pid, packet_id, js in (
+                ("r-202", "RoomInfo", room_info),
+                ("t-202", "TableStatus", table_status),
+                ("d-202", "DealerInfoRSP", dealer)):
+            translator.feed_packet(paquete_cspacket(
+                rec(pid, packet_id, js)))
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("snapshot"), 2)
+        self.assertEqual(translator.table, 8)
+        self.assertEqual(translator.snapshot_roomid, 202)
+        snapshots = [e for e in aplicados if e["type"] == "snapshot"]
+        self.assertEqual([s["table_key"] for s in snapshots],
+                         [101, 202])
+        # La mesa nueva la adopta la respuesta (table=8), no el
+        # evento (el snapshot se construye con table=None).
+        self.assertEqual(translator.table, 8)
+
+    def test_enter_room_otro_roomid_con_mano_activa_no_resetea(self):
+        aplicados = []
+
+        def falso_apply(device_id, event):
+            aplicados.append(event)
+            return {"ok": True, "applied": True, "table": 5,
+                    "letra": "A", "table_key": 101}
+
+        codec = load_card_map_text(json.dumps(
+            {"int_to_card": MAPA_PRUEBA}))
+        translator = CcTranslator(device_id="jugador1",
+                                  apply=falso_apply, card_codec=codec)
+        # Solo hasta el hand_start (mano ACTIVA, sin cerrar).
+        for registro in mano_plo5_legal()[:5]:
+            translator.feed_packet(paquete_cspacket(registro))
+        self.assertTrue(translator.snapshot_sent)
+        self.assertTrue(translator.hand_active)
+        room202 = {"roomid": 202, "roomName": "Mesa CC 202",
+                   "blind": 10, "ante": 0, "seatNum": 6,
+                   "roomType": 1, "gameMode": 10, "roomMode": 3}
+        translator.feed_packet(paquete_cspacket(
+            TestDobleBoard._enter_room("e-202", room202)))
+        # Con mano activa se sigue la mesa anterior (sin reset).
+        self.assertTrue(translator.snapshot_sent)
+        self.assertEqual(translator.snapshot_roomid, 101)
+        self.assertEqual(translator.table, 5)
+
+
 if __name__ == "__main__":
     unittest.main()

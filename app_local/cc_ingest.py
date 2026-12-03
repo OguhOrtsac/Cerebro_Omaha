@@ -314,7 +314,8 @@ def build_snapshot_event(*, table, session, seq, source_screen, seats,
 
 
 def build_hand_start_event(*, table, session, seq, hand_id,
-                           source_screen, button, hand_kind=None):
+                           source_screen, button, hand_kind=None,
+                           dealt=None):
     """Evento hand_start: abre la mano, etiquetada con hand_kind.
 
     ``hand_kind`` puede ser "normal", "bomba", "pozo_fold" u otro
@@ -322,10 +323,18 @@ def build_hand_start_event(*, table, session, seq, hand_id,
     hand_kind: el receptor lo resuelve desde special_hands (bomba
     permanente) o lo registra como ausente. NUNCA se adivina por
     cartas ni por desarrollo, y NO se asume "normal".
+
+    ``dealt`` (2026-12-03, mesa 6 mano 22): los asientos del
+    contrato repartidos en ESTA mano (DealerInfoRSP.start_info,
+    is_in_game=true). Sin la lista, el receptor cuenta a todos los
+    ocupados — incluido el que se sentó en medio de la mano y
+    todavía no juega — y espera su turno.
     """
     ev = common_fields(table, session, seq, "hand_start", hand_id,
                        source_screen)
     ev["button"] = button
+    if dealt is not None:
+        ev["dealt"] = list(dealt)
     if hand_kind is not None:
         ev["hand_kind"] = hand_kind
     return ev
@@ -1667,6 +1676,23 @@ class CcTranslator:
         except IngestError:
             self.rollback_seq()
             raise
+        # Factor de pantalla en el evento (2026-12-03, mesa 6): el
+        # descriptor del snapshot nace sin display_factor cuando el
+        # primer RoundHint llega DESPUÉS del snapshot, y el factor
+        # nunca llegaba a la mesa — el consejo salía en fichas del
+        # tráfico («CALL 2» en vez de «CALL 0.07»). Se anota en
+        # CADA evento en cuanto se puede calcular (ciega chica de
+        # los posteos/RoomInfo + RoundHint), para que el feed lo
+        # declare aunque el snapshot ya se haya emitido. Nunca
+        # rompe la aplicación: si no se puede calcular, no se anota.
+        if "display_factor" not in ev:
+            try:
+                factor = display_factor(
+                    self._ciegas(self.room_info)[0], self._round_hint)
+            except Exception:
+                factor = None
+            if factor:
+                ev["display_factor"] = factor
         try:
             payload = self._apply(self.device_id, ev)
         except Exception as exc:  # el cableado nunca debe tumbar el CC
@@ -2950,6 +2976,90 @@ class CcTranslator:
         self._guardar_estado(forzar=True)
         return True
 
+    def _reset_mesa(self, roomid):
+        """Resetea el estado de MESA (no el de dispositivo) para
+        cambiar a otro roomid en mitad de sesión.
+
+        Vivo 2026-12-03, mesa 7: jugador2 pasó de 15123201 a
+        15106763 sin reconectar el CC y el cerebro nunca creó mesa
+        para la nueva (el snapshot se emite una sola vez por
+        sesión; al entrar a otro roomid se avisaba pero se seguía
+        la mesa anterior). Las manos nuevas se aplicaban a la mesa
+        vieja → FUERA_DE_TURNO, pozo 0, CIERRE_FORZADO, casi sin
+        consejos. Al resetear, el RoomInfo/TableStatus/DealerInfo
+        de la mesa nueva emiten un snapshot nuevo (nueva mesa en
+        el feed, nueva letra). Solo se resetea SIN mano activa: con
+        una mano en curso en la mesa anterior, se sigue ella.
+
+        Lo que NO se toca: el dispositivo (device_id, hero_uid,
+        seq — el seq es monótono por dispositivo y el feed lo
+        sigue por flujo), la contabilidad (counts, sent) ni el
+        codec.
+        """
+        anterior = self.snapshot_roomid
+        self.source_screen = self.device_id
+        self.table = None
+        self.letra = None
+        self.table_key = None
+        self.mesa_creada = False
+        self.avisos = []
+        self.room_info = None
+        self.table_status = None
+        self.dealer_info = None
+        self.snapshot_sent = False
+        self.snapshot_descriptor = {}
+        self.snapshot_seats = []
+        self.snapshot_roomid = None
+        self.snapshot_num_seats = None
+        self.hero_seat = None
+        self.hero_cards_sent = False
+        self._roster = {}
+        self._roster_by_uid = {}
+        self._asientos_levantados = set()
+        self._round_hint = None
+        self._roomid_gameid = None
+        self._roomid_hint = None
+        self._roomid_waitlist = None
+        self._roomid_finish_hint = None
+        self._roomid_bomba = None
+        self._roomid_historial = None
+        self._sb_hint = None
+        self._sb_post = None
+        self._bb_post = None
+        self._last_pool = None
+        self._shown_cards = {}
+        self.hand_active = False
+        self.hand_id = None
+        self.hand_id_candidates = {}
+        self.pending_hand_kind = None
+        self.pending_hero_cards = None
+        self._button = None
+        self._folded = set()
+        self._hero_cards = None
+        self.pending_hero_actions = []
+        self.pending_bomb = None
+        self._mano_atorada = False
+        self.pending_prehand_actions = []
+        self._prehand_gameid = None
+        self.seen_board = []
+        self.seen_second_board = []
+        self._board_parcial = {}
+        self._doble_board_visto = False
+        self._doble_board_roomid = None
+        self.streets_emitted = set()
+        self.street_totals = {}
+        self.stacks = {}
+        self.call_need = {}
+        self._restaurado = None
+        self._roomid_restaurado = None
+        self._estado_restaurado_info = None
+        self._log_once(
+            "cambio_mesa_%s" % roomid,
+            "CC ingest: cambio de mesa en mitad de sesión (%s -> "
+            "%s): estado de mesa reseteado, se emitirá un snapshot "
+            "nuevo para la mesa nueva"
+            % (anterior, roomid))
+
     # ---------------------------------------------------------- handlers
     def _on_enter_room(self, record, js):
         """EnterRoomRSP: la respuesta al entrar a una mesa.
@@ -2981,10 +3091,21 @@ class CcTranslator:
         roomid = _code_int(room.get("roomid"))
         if self.snapshot_sent and self.snapshot_roomid is not None \
                 and roomid != self.snapshot_roomid:
-            self._warn("EnterRoomRSP de otra mesa en mitad de "
-                       "sesión (roomid %s, snapshot de %s): la "
-                       "sesión sigue la mesa anterior"
-                       % (roomid, self.snapshot_roomid))
+            if self.hand_active:
+                # Con una mano en curso en la mesa anterior, se
+                # sigue ella hasta que la mano se cierre (el cambio
+                # se hará efectivo en la próxima entrada sin mano).
+                self._warn("EnterRoomRSP de otra mesa en mitad de "
+                           "sesión (roomid %s, snapshot de %s) con "
+                           "una mano activa: la sesión sigue la mesa "
+                           "anterior hasta que la mano se cierre"
+                           % (roomid, self.snapshot_roomid))
+            else:
+                # Cambio de mesa sin mano activa (2026-12-03, mesa
+                # 7: 15123201 -> 15106763): se resetea el estado de
+                # mesa y el RoomInfo/TableStatus/DealerInfo de la
+                # mesa nueva emiten un snapshot nuevo.
+                self._reset_mesa(roomid)
         self._roomid_entrada = roomid
         self._on_room_info(record, room)
 
@@ -3283,8 +3404,24 @@ class CcTranslator:
             self.pending_hand_kind,
             self.snapshot_descriptor.get("special_hands"))
         self.pending_hand_kind = None
+        # Repartidos de ESTA mano (2026-12-03, mesa 6 mano 22): el
+        # DealerInfoRSP COMPLETO trae en start_info quiénes fueron
+        # repartidos (is_in_game=true). Un jugador que se sienta en
+        # medio de la mano y todavía no juega (sentado después del
+        # botón, esperando a que pase) NO está repartido: tiene
+        # fichas > 0 y está sentado, pero no recibe cartas ni turno.
+        # Sin esta lista, el cerebro lo contaba como en la mano y
+        # esperaba su turno, rechazando a los demás (FUERA_DE_TURNO).
+        dealt = None
+        start_info = dealer.get("startInfo")
+        if isinstance(start_info, list):
+            dealt = sorted(
+                _asiento_contrato(s.get("seatid"))
+                for s in start_info
+                if isinstance(s, dict) and s.get("isInGame")
+                and _asiento_contrato(s.get("seatid")) is not None)
         ok = self._emit(build_hand_start_event, hand_id=hand_id,
-                        button=button, hand_kind=kind)
+                        button=button, hand_kind=kind, dealt=dealt)
         if not ok:
             return
         self.hand_active = True

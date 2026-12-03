@@ -306,5 +306,95 @@ class TestLetrasPorDispositivo(unittest.TestCase):
             self.j2, 2))
 
 
+class TestVistaAsignacionSinSeats(unittest.TestCase):
+    """La vista de asignación no truena cuando la mesa viene SIN
+    «seats» (2026-12-03: Hugo asignó una letra manual a jugador1
+    y ya no pudo ver las mesas en vivo — KeyError: 'seats' en
+    _panel_assignment_view, porque list_tables no trae asientos).
+    La mesa dinámica del feed no trae «seats»; la vista debe
+    tolerarla y mostrar la asignación sin asiento."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(self._tmp.name)
+        self._panel = PanelStore(db_path=tmp / "panel.sqlite",
+                                 hands_db_path=None)
+        self.j1 = self._panel.create_user("jugador1",
+                                          "secreto1")["id"]
+        self._panel.player_login("jugador1", "secreto1")
+        # La asignación manual de Hugo (letra A, modelo SUELTO).
+        self.asign = self._panel.assign(
+            1, self.j1, "A", "SUELTO", variant="PLO5",
+            dispositivo="jugador1")
+        # La vista corre con los globales del servidor.
+        import feed_server
+        from gear_core import GearStore
+        self._feed_server = feed_server
+        self._old = {}
+        for name, value in {"_PANEL": self._panel,
+                            "_FEED": None,
+                            "_GEARS": GearStore(config_path=None)}.items():
+            self._old[name] = getattr(feed_server, name)
+            setattr(feed_server, name, value)
+
+    def tearDown(self):
+        for name, value in self._old.items():
+            setattr(self._feed_server, name, value)
+        self._panel.close()
+        self._tmp.cleanup()
+
+    def test_mesa_sin_seats_una_asignacion_letra_sin_asiento(self):
+        # Mesa dinámica como la devuelve list_tables: sin «seats».
+        table = {"id": 1, "name": "Mesa 6", "variant": "PLO5",
+                 "big_blind": 20.0, "version": 1,
+                 "created_at": "2026-12-03", "huella": 15099991,
+                 "num_seats": 6,
+                 "counts": {"yo": 1, "rival": 5}}
+        self.assertNotIn("seats", table)
+        # Una sola asignación y la letra sin asiento declarado
+        # (la manual no viene de ninguna pantalla): antes tronaba
+        # con KeyError: 'seats'; ahora devuelve la vista.
+        view = self._feed_server._panel_assignment_view(
+            table, self.asign)
+        self.assertEqual(view["letra"], "A")
+        self.assertEqual(view["modelo"], "SUELTO")
+        self.assertIsNone(view["seat"])
+        self.assertFalse(view["aplicada"])
+
+    def test_mesa_con_seats_sigue_resolviendo_el_yo(self):
+        # Con asientos, el camino de siempre no cambia: la única
+        # asignación cae en el asiento «yo».
+        table = {"id": 1, "name": "Mesa 6", "variant": "PLO5",
+                 "big_blind": 20.0, "version": 1,
+                 "created_at": "2026-12-03", "huella": 15099991,
+                 "num_seats": 6,
+                 "seats": [{"seat": 1, "kind": "yo", "name": "Hero",
+                            "stack_bb": 100.0},
+                           {"seat": 2, "kind": "rival", "name": "V",
+                            "stack_bb": 100.0}]}
+        view = self._feed_server._panel_assignment_view(
+            table, self.asign)
+        self.assertEqual(view["seat"], 1)
+
+    def test_asignacion_manual_reemplaza_la_automatica_mismo_dispositivo(self):
+        # La manual del admin REEMPLAZA a la automática del mismo
+        # dispositivo (ON CONFLICT (table_id, dispositivo)): no
+        # deja dos filas para (mesa, dispositivo).
+        automatica = self._panel.auto_assign(
+            self.j1, 2, variant="PLO5", dispositivo="jugador1")
+        self.assertEqual(automatica["letra"], "A")
+        self.assertEqual(automatica["origen"], "automatica")
+        manual = self._panel.assign(
+            2, self.j1, "A", "SUELTO", variant="PLO5",
+            dispositivo="jugador1")
+        self.assertEqual(manual["origen"], "manual")
+        self.assertEqual(manual["modelo"], "SUELTO")
+        filas = [a for a in self._panel.assignments(2)
+                 if a["dispositivo"] == "jugador1"]
+        self.assertEqual(len(filas), 1, filas)
+        self.assertEqual(filas[0]["letra"], "A")
+        self.assertEqual(filas[0]["origen"], "manual")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -208,6 +208,15 @@ class TableSession:
         self._raises_after_action: dict[int, int] = {}
         self._acted_street: set[int] = set()
         self._street_first_actor: Optional[int] = None
+        # Repartidos de la mano en curso (2026-12-03, mesa 6 mano
+        # 22): asientos del contrato que SÍ recibieron cartas en
+        # ESTA mano (DealerInfoRSP.start_info, is_in_game=true).
+        # None = sin declarar (alimentadores viejos / pruebas
+        # sintéticas): todos los ocupados, como siempre. Un
+        # jugador que se sienta en medio de la mano y todavía no
+        # juega (sentado después del botón, esperando a que pase)
+        # NO está repartido y no recibe turno, aunque tenga fichas.
+        self._dealt: set[int] | None = None
         self._set_turn_after(self.button)
 
     def set_num_seats(self, num_seats: int) -> None:
@@ -386,8 +395,13 @@ class TableSession:
 
         Puede actuar: ocupado, no foldeado y con fichas. Si solo queda
         un asiento sin foldear, la mano ya no tiene acción: None.
+        Con la lista de repartidos declarada (``_dealt``), solo los
+        repartidos actúan: el que se sentó en medio de la mano y
+        todavía no juega no recibe turno (mesa 6, mano 22).
         """
-        live = [s for s in self._seats.values() if not s.folded]
+        live = [seat_no for seat_no, s in self._seats.items()
+                if not s.folded
+                and (self._dealt is None or seat_no in self._dealt)]
         if len(live) <= 1:
             return None
         order = sorted(self._seats)
@@ -397,7 +411,8 @@ class TableSession:
             candidates = [s for s in order if s > after] + [s for s in order if s <= after]
         for seat_no in candidates:
             seat = self._seats[seat_no]
-            if not seat.folded and seat.stack > 0:
+            if not seat.folded and seat.stack > 0 \
+                    and (self._dealt is None or seat_no in self._dealt):
                 return seat_no
         return None
 
@@ -724,12 +739,20 @@ class TableSession:
             "all_in": st.stack == 0,
         }
 
-    def post(self, seat: int, amount: float) -> dict:
+    def post(self, seat: int, amount: float,
+             *, advance_turn: bool = True) -> dict:
         """Aporta fichas sin que sea una subida declarada (ciegas).
 
         Reduce el stack y suma a la aportación de la calle; si la
         aportación supera la apuesta vigente, se convierte en la
         apuesta vigente (la ciega grande ES la apuesta a igualar).
+
+        ``advance_turn=False`` es el posteo fuera de turno
+        (FORCE_BB, 2026-12-03, mesa 7 mano #30): el jugador que se
+        acaba de sentar postea la ciega para que lo repartan, y el
+        posteo se acepta y suma al pozo SIN mover el turno — el
+        turno solo avanza con fold/check/call/bet/raise y con los
+        posteos de SB/BB en orden.
         """
         self._require_active()
         st = self._seat(seat)
@@ -757,7 +780,8 @@ class TableSession:
         # Las ciegas posteadas NO cuentan como subidas (como en el
         # arnés de banco): se registran como "post".
         self._record(seat, "post", "post", amount)
-        self._advance_turn(seat)
+        if advance_turn:
+            self._advance_turn(seat)
         return {"action": "post", "seat": seat, "amount": amount, "all_in": st.stack == 0}
 
     def next_street(self) -> dict:
@@ -852,6 +876,7 @@ class TableSession:
         self.last_raise_size = None
         self.street_index = 0
         self.boards = [[] for _ in range(self.num_boards)]
+        self._dealt = None
         # Memoria de CALLE fuera; la de MANO (action_log, raises_hand,
         # hand_bet) sobrevive al reparto del bote y la limpia
         # new_hand() al repartir la siguiente.
@@ -870,7 +895,7 @@ class TableSession:
         return self.begin_hand()
 
     def begin_hand(self, button: Optional[int] = None,
-                   boards=None) -> dict:
+                   boards=None, dealt=None) -> dict:
         """Mano siguiente con botón EXPLÍCITO (o rotación si es None).
 
         Es la misma operación que :meth:`new_hand` — stacks como
@@ -887,6 +912,11 @@ class TableSession:
         nueva; si traen cartas, la calle se deriva de su longitud
         común). Se valida ANTES de tocar el estado: una lista que
         no cuadra con la variante no abre la mano.
+
+        ``dealt`` (2026-12-03, mesa 6 mano 22): los asientos del
+        contrato repartidos en ESTA mano (DealerInfoRSP.start_info,
+        is_in_game=true). Solo ellos reciben turno; sin la lista,
+        todos los ocupados (comportamiento de siempre).
         """
         cleaned_boards = None
         if boards is not None:
@@ -898,6 +928,12 @@ class TableSession:
                 "otórgalo antes de iniciar otra mano (las fichas se conservan)."
             )
         self._clear_hand_state()
+        # Repartidos de ESTA mano: solo ellos reciben turno. Sin
+        # lista, todos los ocupados (comportamiento de siempre).
+        if dealt is not None:
+            self._dealt = {int(s) for s in dealt}
+        else:
+            self._dealt = None
         # Memoria de MANO nueva: la secuencia y la inversión de la
         # mano anterior se archivan fuera (la historia vive en el
         # registro de la sesión solo mientras la mano está en curso
