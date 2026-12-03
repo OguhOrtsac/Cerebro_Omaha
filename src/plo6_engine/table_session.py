@@ -246,6 +246,22 @@ class TableSession:
             )
         return self._seats[seat]
 
+    def resync_stack(self, seat: int, minimo: float) -> float:
+        """Repone el stack del asiento a ``minimo`` si está por debajo.
+
+        Resincronización (vivo 2026-12-03, mesa 6): el stack del
+        cerebro está desfasado (un asiento que sí juega marca 2
+        fichas y apuesta 10) y el tráfico vivo prueba que el
+        asiento tiene al menos ``minimo`` fichas (su acción las
+        exige). Solo sube, nunca baja: no se inventa un stack
+        total, solo se garantiza que esta acción que ya ocurrió
+        cabe. Devuelve el stack resultante.
+        """
+        st = self._seat(seat)
+        if st.stack < _money(minimo):
+            st.stack = _money(minimo)
+        return st.stack
+
     def _require_active(self) -> None:
         if not self.hand_active:
             raise TableSessionError(
@@ -654,12 +670,24 @@ class TableSession:
             "all_in": st.stack == 0,
         }
 
-    def raise_to(self, seat: int, total: float) -> dict:
+    def raise_to(self, seat: int, total: float,
+                 *, force: bool = False) -> dict:
         """Sube la aportación de la calle del asiento a ``total``.
 
         Valida mínimo y máximo pot-limit; el all-in corto (stack que
         no alcanza el mínimo pero supera la apuesta vigente) se
         permite y se declara, sin reabrir el tamaño de subida.
+
+        ``force`` (resincronización, vivo 2026-12-03, mesa 6 mano
+        #101): la subida llegó por el tráfico vivo — el juego ya la
+        validó — pero el bote del cerebro está desfasado (se perdió
+        una acción anterior) y el tope pot-limit calculado sale por
+        debajo del total real. Con ``force`` se salta SOLO el tope
+        máximo pot-limit; el resto (no foldeado, total mayor que la
+        apuesta vigente, mínimo de subida, stack suficiente) se
+        valida igual. Solo lo usa la resincronización del enchufe
+        cuando una acción se rechaza por desync; nunca el camino
+        normal.
         """
         self._require_active()
         st = self._seat(seat)
@@ -683,7 +711,7 @@ class TableSession:
         max_raise_to = float(limits["max_raise_to"])
         min_raise_to = float(limits["min_raise_to"])
         all_in_to = float(limits["all_in_to"])
-        if total > max_raise_to:
+        if total > max_raise_to and not force:
             raise TableSessionError(
                 f"Subida a {total:.2f} ilegal: el máximo "
                 f"({self.bet_limit.lower().replace('_', '-')}) en este "

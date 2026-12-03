@@ -1104,6 +1104,207 @@ class TestIngestaServidor(unittest.TestCase):
             self.assertIn(decision["action"],
                           ("CHECK", "CALL", "BET", "RAISE", "FOLD"))
 
+    def test_torneo_plo5_fotos_jugador3_crea_mesa_y_aconseja(self):
+        # Vivo 2026-12-03, torneo MTT PLO5 PKO, mesa 15104247,
+        # jugador3 (héroe uid 1001 en la prueba, seatid 5 =
+        # asiento 6 del contrato). RoomInfo (EnterRoomRSP campo 6)
+        # NO existe en torneos: la mesa se arma SOLO por indicios
+        # (RoundHint + DealerInfoRSP + HandCardRSP + posteos).
+        # ANTES del arreglo no había mesa ni consejo: la variante
+        # «GAME_MODE_SNOWBALL_HUNTER_5_CARDS» no se conocía y el
+        # snapshot quedaba retenido («variante no conocida»).
+        # Foto1 (nivel 12, ciegas 100000/200000, héroe BB):
+        # to_call 0 -> CHECK. Foto2 (nivel 13, ciegas
+        # 120000/240000, héroe SB, bote 360000 = 3.600 en
+        # pantalla, to_call 120000 = 1.200): el consejo es pagar
+        # 1.200. Factor de pantalla del torneo 0.01 (distinto
+        # del cash 0.035).
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        # Sims de producción (300): la mano de la foto2 es
+        # limítrofe (equity real ~0.55, umbral de subida 0.575) y
+        # con los 50 sims del resto de la clase el ruido Monte
+        # Carlo la voltea a RAISE (equity estimada 0.61); con 300
+        # la equity converge a ~0.53 y el consejo es CALL, como en
+        # producción.
+        self._feed._advice_sims = 300
+        stacks = [3100000, 2500000, 1800000, 4200000, 2200000,
+                  2930000]
+        start_info = [{"seatid": i, "chips": chips,
+                       "isInGame": True}
+                      for i, chips in enumerate(stacks)]
+        profit = [{"seatid": i,
+                   "uid": 1001 if i == 5 else 1002 + i,
+                   "current_profit": 0} for i in range(6)]
+
+        def hint(blind):
+            return {"roomtype": 27, "blind": blind, "ante": 0,
+                    "roomid": 15104247,
+                    "room_name": "MTT PLO5 PKO",
+                    "seat_num": 6, "room_mode": "ROOM_MODE_CLUB",
+                    "room_type": "OMAHA_MTT_ROOM",
+                    "game_mode": "GAME_MODE_SNOWBALL_HUNTER_5_CARDS"}
+
+        def dealer(gameid, d, sb, bb, info):
+            return {"start_info": [dict(s) for s in info],
+                    "gameid": gameid, "is_in_squid_round": False,
+                    "dealer": d, "small_blind": sb, "big_blind": bb}
+
+        def post(seat, tipo, chips):
+            return {"seatid": seat, "actionType": tipo,
+                    "chips": chips}
+
+        def fold(seat):
+            return {"seatid": seat, "actionType": 1, "chips": 0}
+
+        def call(seat, chips):
+            return {"seatid": seat, "actionType": 3, "chips": chips}
+
+        def notify(seat, to_call):
+            return {"seatid": seat, "call_need_chips": to_call,
+                    "min_chipin": 240000 if to_call else 0,
+                    "max_chipin": 2930000}
+
+        # Entrada al torneo: descriptor (MttInfoRSP), campo
+        # (MttMyRankInfoBRC) y nivel (BlindStatusBRC) antes de la
+        # primera mano.
+        entrada = [
+            rec("t0-info", "MttInfoRSP",
+                {"sng_info": {
+                    "game_mode": "GAME_MODE_SNOWBALL_HUNTER_5_CARDS",
+                    "room_type": "OMAHA_MTT_ROOM", "blind": 100000,
+                    "seat_num": 6,
+                    "reward_mode": "MTT_TOP_HEAVY"}}),
+            rec("t0-rank", "MttMyRankInfoBRC",
+                {"alive_player_num": 48, "itm_player_num": 20,
+                 "rank": 44}),
+            rec("t0-blind", "BlindStatusBRC",
+                {"current_blind_level": 12, "next_blind": 120000,
+                 "time": 600, "cur_blind": 100000}),
+            rec("t0-win", "WinnerRSP",
+                {"winner": [], "current_profit": profit}),
+        ]
+        # Foto1: héroe BB (seatid 5). Todos foldean salvo la SB,
+        # que completa a la BB; el héroe tiene to_call 0.
+        foto1 = [
+            rec("t1-dealer", "DealerInfoRSP",
+                dealer("torneo-15104247-mano1", 3, 4, 5, start_info)),
+            rec("t1-hint", "RoundHintMultipleTableRSP", hint(100000)),
+            rec("t1-rs", "RoundStartBRC",
+                {"stage": "ROUND_PRE_FLOP", "cur_blind": 100000}),
+            rec("t1-hc", "HandCardRSP",
+                {"card1": 269, "card2": 780, "card3": 779,
+                 "card4": 778, "card5": 770, "canViewHand": True}),
+            rec("t1-sb", "ActionBRC", post(4, 8, 100000)),
+            rec("t1-bb", "ActionBRC", post(5, 9, 200000)),
+            rec("t1-f0", "ActionBRC", fold(0)),
+            rec("t1-f1", "ActionBRC", fold(1)),
+            rec("t1-f2", "ActionBRC", fold(2)),
+            rec("t1-f3", "ActionBRC", fold(3)),
+            rec("t1-c4", "ActionBRC", call(4, 100000)),
+            rec("t1-notify", "ActionNotifyBRC", notify(5, 0)),
+            # Cierra la mano 1 (la BB se lleva el bote de 400000):
+            # la fase vuelve a idle y la subida de nivel llega
+            # entre manos, como en el juego real.
+            rec("t1-cierre", "WinnerRSP",
+                {"winner": [{"seatid": 5, "uid": 1001,
+                            "chips": 400000}],
+                 "current_profit": profit}),
+        ]
+        for registro in entrada + foto1:
+            feed_server._cc_ingest_packet(
+                "jugador3", paquete_cspacket(registro))
+        translator = feed_server._CC_TRANSLATORS["jugador3"]
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("snapshot"), 1,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hand_start"), 1,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hero_cards"), 1,
+                         stats)
+        self.assertEqual(stats["letra"], "A")
+        self.assertTrue(stats["mesa_creada"])
+        mesa = self._tabla_por_huella("15104247")
+        self.assertIsNotNone(mesa)
+        self.assertEqual(mesa["variant"], "PLO5")
+        self.assertEqual(mesa["big_blind"], 200000.0)
+        self.assertEqual(mesa["num_seats"], 6)
+        estado = self._feed.status(int(mesa["id"]))
+        self.assertEqual(estado["descriptor"]["format"], "torneo")
+        self.assertAlmostEqual(
+            estado["descriptor"]["display_factor"], 0.01)
+        bloque = estado["tournament"]
+        self.assertIsNotNone(bloque, estado)
+        self.assertEqual(bloque["players_remaining"], 48)
+        self.assertEqual(bloque["places_paid"], 20)
+        self.assertEqual(bloque["prizes_buyins"], [1.0])
+        self.assertEqual(bloque["level"], 12)
+        # El consejo de la foto1 llegó por el CC como SCAction:
+        # pasar es gratis (to_call 0) -> CHECK. Y es el ÚNICO
+        # consejo de la mano: el transitorio del posteo de la SB
+        # (turno de la BB antes de postear) NO aconseja — el
+        # posteo es forzado y el cerebro foldeaba ahí la ciega.
+        self.assertEqual(len(self.bridge.sent), 1, self.bridge.sent)
+        foto1_consejos = [d for _, d in self.bridge.sent]
+        self.assertEqual(foto1_consejos[-1]["action"], "CHECK",
+                         foto1_consejos)
+        self.assertEqual(foto1_consejos[-1]["amount"], 0.0)
+
+        # Foto2: sube el nivel a 13 (ciegas 120000/240000) y
+        # llega la mano 2 con el héroe de SB (seatid 5). Todos
+        # foldean; el bote es solo SB+BB = 360000 (3.600 en
+        # pantalla) y el héroe tiene que pagar 120000 (1.200).
+        stacks2 = [3100000, 2500000, 1800000, 4200000, 2000000,
+                   3130000]
+        start_info2 = [{"seatid": i, "chips": chips,
+                        "isInGame": True}
+                       for i, chips in enumerate(stacks2)]
+        foto2 = [
+            rec("t2-blind", "BlindStatusBRC",
+                {"current_blind_level": 13, "next_blind": 150000,
+                 "time": 600, "cur_blind": 120000}),
+            rec("t2-dealer", "DealerInfoRSP",
+                dealer("torneo-15104247-mano2", 4, 5, 0,
+                       start_info2)),
+            rec("t2-hint", "RoundHintMultipleTableRSP", hint(120000)),
+            rec("t2-rs", "RoundStartBRC",
+                {"stage": "ROUND_PRE_FLOP", "cur_blind": 120000}),
+            rec("t2-hc", "HandCardRSP",
+                {"card1": 526, "card2": 268, "card3": 778,
+                 "card4": 265, "card5": 772, "canViewHand": True}),
+            rec("t2-sb", "ActionBRC", post(5, 8, 120000)),
+            rec("t2-bb", "ActionBRC", post(0, 9, 240000)),
+            rec("t2-f1", "ActionBRC", fold(1)),
+            rec("t2-f2", "ActionBRC", fold(2)),
+            rec("t2-f3", "ActionBRC", fold(3)),
+            rec("t2-f4", "ActionBRC", fold(4)),
+            rec("t2-notify", "ActionNotifyBRC", notify(5, 120000)),
+        ]
+        for registro in foto2:
+            feed_server._cc_ingest_packet(
+                "jugador3", paquete_cspacket(registro))
+        stats = translator.stats()
+        # El cambio de nivel reemitió el snapshot (2 en total) con
+        # las ciegas nuevas; la mesa quedó en 240000.
+        self.assertEqual(stats["sent_by_type"].get("snapshot"), 2,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hand_start"), 2,
+                         stats)
+        mesa = self._tabla_por_huella("15104247")
+        self.assertEqual(mesa["big_blind"], 240000.0)
+        estado = self._feed.status(int(mesa["id"]))
+        self.assertEqual(estado["tournament"]["level"], 13)
+        self.assertEqual(estado["tournament"]["big_blind"], 240000)
+        # El consejo de la foto2: pagar 120000 (1.200 en pantalla).
+        self.assertEqual(len(self.bridge.sent), 2,
+                         self.bridge.sent)
+        consejo2 = self.bridge.sent[-1][1]
+        self.assertEqual(consejo2["action"], "CALL", consejo2)
+        self.assertEqual(consejo2["amount"], 120000.0, consejo2)
+        self.assertAlmostEqual(consejo2["display_factor"], 0.01)
+        self.assertAlmostEqual(
+            consejo2["amount"] * consejo2["display_factor"], 1200.0)
+
     def test_mano_con_asiento_en_cero_se_abre_y_aconseja(self):
         # Vivo 2026-12-03 (mesa 15084276): un asiento ocupado en 0
         # NO bloquea la mano — se abre, el asiento en 0 no recibe

@@ -133,7 +133,7 @@ HOLDEM_GEAR_TO_MODEL = {"BASE": "EQUILIBRADO", "BASE_C1": "EQUILIBRADO",
 #: asignación queda solo registrada, sin marcha que escribir.
 MATA_ASES_MODELS = ("V3",)
 
-LETRAS = ("A", "B", "C")
+LETRAS = tuple("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
 
 
 def models_for_variant(variant) -> list[dict]:
@@ -194,6 +194,40 @@ def default_model_for_variant(variant) -> str | None:
     return DEFAULT_MODEL_BY_VARIANT.get(
         str(variant or "").upper().replace(" ", "_").replace(
             "-", "_"))
+
+
+#: EL DEFAULT POR COMPOSICIÓN (regla del Ingeniero,
+#: 2026-12-03): cuando se sientan 2 o 3 del equipo, el modelo
+#: automático ya no es el neutro fijo: es el MEDIDO para esa
+#: composición en las mesas bomba de doble board (los
+#: defaults firmados de ``gear_core``, ``gear_defaults.json``
+#: v2, provisional=false): solo = BASE_C1 (decisión suya del
+#: 2026-11-10), pareja = SUELTO (+46.40 ± 13.70 bb/100,
+#: z +3.39, firmado) y trío = BASE (ninguna marcha ni mezcla
+#: lo superó). Solo Omaha tiene medición por composición;
+#: Hold'em y Mata Ases devuelven None (su neutro de siempre)
+#: y en el panel se enseñan como «sin medir», jamás con un
+#: número inventado.
+COMPOSITION_MODEL_BY_SIZE = {1: "BASE_C1", 2: "SUELTO"}
+
+
+def composition_default_model(variant, team_size) -> str | None:
+    """El modelo automático según CUÁNTOS del equipo están
+    sentados en la mesa, o None si la variante no tiene
+    default por composición medido."""
+    v = str(variant or "").upper().replace(" ", "_").replace(
+        "-", "_")
+    if v not in ("PLO5", "PLO6"):
+        return None
+    try:
+        n = int(team_size)
+    except (TypeError, ValueError):
+        return None
+    if n <= 1:
+        return COMPOSITION_MODEL_BY_SIZE[1]
+    if n == 2:
+        return COMPOSITION_MODEL_BY_SIZE[2]
+    return "BASE"
 
 
 # ------------------------------------------------------------------
@@ -315,10 +349,23 @@ CREATE TABLE IF NOT EXISTS asignaciones (
     user_id INTEGER NOT NULL REFERENCES usuarios (id),
     dispositivo TEXT NOT NULL,
     modelo TEXT,
+    modelo_pendiente TEXT,
+    modelo_pendiente_mano TEXT,
     origen TEXT NOT NULL DEFAULT 'manual',
     actualizado_en REAL NOT NULL,
     PRIMARY KEY (table_id, letra),
     UNIQUE (table_id, dispositivo)
+);
+CREATE TABLE IF NOT EXISTS panel_meta (
+    clave TEXT PRIMARY KEY,
+    valor TEXT
+);
+CREATE TABLE IF NOT EXISTS nombres_rivales (
+    table_id INTEGER NOT NULL,
+    rival_ref TEXT NOT NULL,
+    nombre TEXT NOT NULL,
+    actualizado_en REAL NOT NULL,
+    PRIMARY KEY (table_id, rival_ref)
 );
 CREATE TABLE IF NOT EXISTS registro_asignaciones (
     id INTEGER PRIMARY KEY,
@@ -433,6 +480,19 @@ class PanelStore:
                 self._conn.execute(
                     "ALTER TABLE registro_asignaciones ADD COLUMN "
                     "dispositivo TEXT")
+            # Migración 2026-12-03: el cambio de modelo pedido
+            # desde la vista en vivo queda PENDIENTE y entra en
+            # la siguiente mano (columnas modelo_pendiente*).
+            asig_cols = [r[1] for r in self._conn.execute(
+                "PRAGMA table_info(asignaciones)").fetchall()]
+            if "modelo_pendiente" not in asig_cols:
+                self._conn.execute(
+                    "ALTER TABLE asignaciones ADD COLUMN "
+                    "modelo_pendiente TEXT")
+            if "modelo_pendiente_mano" not in asig_cols:
+                self._conn.execute(
+                    "ALTER TABLE asignaciones ADD COLUMN "
+                    "modelo_pendiente_mano TEXT")
             self._conn.commit()
 
     def close(self) -> None:
@@ -846,6 +906,37 @@ class PanelStore:
                 out.append(item)
             return out
 
+    def connected_sessions(self) -> list[dict]:
+        """Los conectados AHORA, POR SESIÓN (punto 2 de la
+        lista, 2026-12-03): con multi-sesión un mismo usuario
+        puede estar en dos emuladores a la vez, y la vista de
+        Conectados debe mostrarlo POR DISPOSITIVO, no colapsado
+        por usuario. Cada sesión viva (cada login en cada
+        emulador) es una fila, con su mesa y la antigüedad de
+        su último latido. La identidad del dispositivo (el
+        AndroidID) vive en las asignaciones de la mesa: la
+        vista la cruza por usuario y mesa."""
+        cutoff = _now() - self.presence_window
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT u.*, s.ultimo_latido AS latido, "
+                "s.mesa_actual AS mesa_actual "
+                "FROM sesiones_jugador s JOIN usuarios u "
+                "ON u.id = s.user_id "
+                "WHERE s.ultimo_latido >= ? "
+                "ORDER BY s.ultimo_latido DESC",
+                (cutoff,)).fetchall()
+            out = []
+            for row in rows:
+                item = self._user_public(row)
+                item["ultimo_latido"] = _iso(row["latido"])
+                item["hace_s"] = round(_now() - row["latido"], 1)
+                item["mesa_actual"] = row["mesa_actual"]
+                item["asignaciones"] = self.assignments_for_user(
+                    row["id"])
+                out.append(item)
+            return out
+
     # ------------------------------------------------------------------
     # asignaciones (letra + modelo por mesa)
     # ------------------------------------------------------------------
@@ -940,7 +1031,7 @@ class PanelStore:
         letra = (letra or "").strip().upper()
         if letra not in LETRAS:
             raise PanelError("LETRA_INVALIDA",
-                             f"La letra debe ser A, B o C (vino "
+                             f"La letra debe ser una de la A a la Z (vino "
                              f"«{letra}»).")
         allowed = model_ids_for_variant(variant)
         if modelo is not None and modelo not in allowed:
@@ -996,7 +1087,7 @@ class PanelStore:
 
     def auto_assign(self, user_id: int, table_id: int, *,
                     variant: str, dispositivo: str | None = None,
-                    is_live=None) -> dict | None:
+                    is_live=None, mano_actual=None) -> dict | None:
         """LA ASIGNACIÓN AUTOMÁTICA por orden de conexión
         (regla del Ingeniero, 2026-12-01 00:33).
 
@@ -1005,7 +1096,7 @@ class PanelStore:
         la vez) recibe SOLO la primera letra libre (A, luego
         B, luego C) con el modelo por defecto de la variante,
         y ya puede jugar sin esperar al administrador.
-        Devuelve la asignación o None si las tres letras están
+        Devuelve la asignación o None si las 26 letras están
         ocupadas (queda conectado, en espera).
 
         Nunca pisa lo manual: una letra con asignación manual
@@ -1083,7 +1174,17 @@ class PanelStore:
                 self._conn.commit()
                 return None
             letra = free[0]
-            modelo = default_model_for_variant(variant)
+            # El modelo automático: en Omaha manda el DEFAULT
+            # POR COMPOSICIÓN con el tamaño del equipo YA
+            # sentado (los que quedan tras el reciclaje + este
+            # que entra); en las demás variantes, su neutro.
+            n_equipo = self._conn.execute(
+                "SELECT COUNT(*) FROM asignaciones WHERE "
+                "table_id = ?",
+                (int(table_id),)).fetchone()[0] + 1
+            modelo = composition_default_model(variant, n_equipo)
+            if modelo is None:
+                modelo = default_model_for_variant(variant)
             self._conn.execute(
                 "INSERT INTO asignaciones (table_id, letra, "
                 "user_id, dispositivo, modelo, origen, "
@@ -1093,8 +1194,51 @@ class PanelStore:
                  modelo, _now()))
             self._log_assignment(table_id, letra, user_id,
                                  "auto_asignar", modelo, dispositivo)
+            # Al cambiar el tamaño del equipo, el default por
+            # composición se reaplica a TODAS las automáticas
+            # de la mesa (las manuales son la palabra del
+            # admin y no se tocan). Va por modelo_pendiente:
+            # entra en la siguiente mano, nunca a mitad de
+            # la que se está jugando.
+            self._refresh_auto_models(table_id, variant,
+                                      mano_actual=mano_actual)
             self._conn.commit()
             return self._assignment_row(table_id, letra)
+
+    def _refresh_auto_models(self, table_id: int,
+                             variant: str,
+                             mano_actual=None) -> None:
+        """Reaplica el default por composición a las
+        asignaciones AUTOMÁTICAS de la mesa. Se llama con el
+        candado puesto, justo después de sentarse un
+        dispositivo nuevo: si la mesa pasó de solo a pareja
+        (o a trío), las marchas automáticas se mueven juntas,
+        igual que hace la capa de marchas cuando nadie fijó
+        una selección a mano.
+
+        El cambio NO entra a mitad de mano: se deja como
+        PENDIENTE (``modelo_pendiente`` con la mano vigente
+        como referencia) y lo aplica ``apply_pending_models``
+        al ver una mano distinta, igual que un cambio pedido
+        por el admin. Una asignación que ya trae un pendiente
+        (palabra del admin) no se pisa."""
+        if composition_default_model(variant, 1) is None:
+            return
+        rows = self._conn.execute(
+            "SELECT letra, user_id, dispositivo, modelo, "
+            "origen, modelo_pendiente FROM asignaciones "
+            "WHERE table_id = ?",
+            (int(table_id),)).fetchall()
+        modelo = composition_default_model(variant, len(rows))
+        if modelo is None:
+            return
+        for r in rows:
+            if r["origen"] == "automatica" \
+                    and r["modelo"] != modelo \
+                    and r["modelo_pendiente"] is None:
+                self.set_modelo_pendiente(
+                    table_id, r["letra"], modelo,
+                    variant=variant, mano_actual=mano_actual)
 
     def unassign(self, table_id: int, user_id: int) -> bool:
         with self._lock:
@@ -1112,15 +1256,155 @@ class PanelStore:
             self._conn.commit()
             return True
 
+    # ------------------------------------------------------------------
+    # cambio de modelo DESDE LA VISTA EN VIVO (punto 8 de la
+    # lista del Ingeniero, 2026-12-03): el admin escoge el
+    # modelo en la propia mesa en vivo y el cambio entra EN
+    # LA SIGUIENTE MANO, nunca a mitad de la que se está
+    # jugando. El servidor anota el modelo pendiente con la
+    # mano vigente al pedirlo y lo aplica al ver una mano
+    # distinta (``apply_pending_models``).
+    # ------------------------------------------------------------------
+    def set_modelo_pendiente(self, table_id: int, letra: str,
+                             modelo: str, *, variant: str,
+                             mano_actual=None) -> dict:
+        """Deja ``modelo`` como pendiente de la asignación de
+        esa letra: el modelo vigente NO se toca. El modelo se
+        valida contra el catálogo de la variante, igual que
+        en ``assign``."""
+        letra = (letra or "").strip().upper()
+        allowed = model_ids_for_variant(variant)
+        if modelo not in allowed:
+            raise PanelError(
+                "MODELO_NO_APLICA",
+                f"El modelo «{modelo}» no aplica a una mesa "
+                f"{variant}: los de esta mesa son "
+                f"{', '.join(allowed) or 'ninguno'}.")
+        with self._lock:
+            row = self._assignment_row(table_id, letra)
+            if row is None:
+                raise PanelError(
+                    "SIN_ASIGNACION",
+                    f"La letra {letra} no tiene asignación en "
+                    f"esta mesa: no hay a quién cambiarle el "
+                    f"modelo.", 404)
+            self._conn.execute(
+                "UPDATE asignaciones SET modelo_pendiente = ?, "
+                "modelo_pendiente_mano = ?, actualizado_en = ? "
+                "WHERE table_id = ? AND letra = ?",
+                (modelo, None if mano_actual is None
+                 else str(mano_actual), _now(), int(table_id),
+                 letra))
+            self._log_assignment(table_id, letra, row["user_id"],
+                                 "modelo_pendiente", modelo,
+                                 row["dispositivo"])
+            self._conn.commit()
+            return self._assignment_row(table_id, letra)
+
+    def apply_pending_models(self, table_id: int,
+                             mano_actual=None) -> list[dict]:
+        """Aplica los modelos pendientes de la mesa cuyos
+        cambios se pidieron en una mano DISTINTA a la actual
+        (o antes de que hubiera mano): esos ya están «en la
+        siguiente mano». Devuelve las asignaciones cambiadas.
+        Lo llama el servidor antes de cada evento del feed."""
+        applied = []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT letra, modelo_pendiente, "
+                "modelo_pendiente_mano, user_id, dispositivo "
+                "FROM asignaciones WHERE table_id = ? AND "
+                "modelo_pendiente IS NOT NULL",
+                (int(table_id),)).fetchall()
+            for r in rows:
+                pedida = r["modelo_pendiente_mano"]
+                if pedida is not None and mano_actual is not None \
+                        and str(mano_actual) == pedida:
+                    continue  # sigue la misma mano: aún no toca
+                self._conn.execute(
+                    "UPDATE asignaciones SET modelo = ?, "
+                    "modelo_pendiente = NULL, "
+                    "modelo_pendiente_mano = NULL, "
+                    "actualizado_en = ? WHERE table_id = ? AND "
+                    "letra = ?",
+                    (r["modelo_pendiente"], _now(),
+                     int(table_id), r["letra"]))
+                self._log_assignment(
+                    table_id, r["letra"], r["user_id"],
+                    "modelo_aplicado", r["modelo_pendiente"],
+                    r["dispositivo"])
+                applied.append(
+                    self._assignment_row(table_id, r["letra"]))
+            if applied:
+                self._conn.commit()
+            return applied
+
+    # ------------------------------------------------------------------
+    # nombres de rivales (punto 8): el admin le pone nombre a
+    # un rival en la vista en vivo y el nombre queda ligado a
+    # su ``rival_ref`` en ESA mesa, persistente entre manos y
+    # sesiones: es el «contra quién» del banco de manos.
+    # ------------------------------------------------------------------
+    def rival_names(self, table_id: int) -> dict:
+        """{rival_ref: nombre} puestos por el admin en la
+        mesa (solo los que tienen nombre)."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT rival_ref, nombre FROM nombres_rivales "
+                "WHERE table_id = ?", (int(table_id),)).fetchall()
+            return {r["rival_ref"]: r["nombre"] for r in rows}
+
+    def set_rival_name(self, table_id: int, rival_ref: str,
+                       nombre: str) -> dict:
+        """Pone (o quita, con el nombre vacío) el nombre de un
+        rival de la mesa. Devuelve el mapa vigente."""
+        ref = str(rival_ref or "").strip()
+        if not ref:
+            raise PanelError("RIVAL_INVALIDO",
+                             "Falta la referencia del rival.")
+        clean = " ".join(str(nombre or "").split())[:60]
+        with self._lock:
+            if clean:
+                self._conn.execute(
+                    "INSERT INTO nombres_rivales (table_id, "
+                    "rival_ref, nombre, actualizado_en) VALUES "
+                    "(?, ?, ?, ?) ON CONFLICT(table_id, "
+                    "rival_ref) DO UPDATE SET nombre = "
+                    "excluded.nombre, actualizado_en = "
+                    "excluded.actualizado_en",
+                    (int(table_id), ref, clean, _now()))
+            else:
+                self._conn.execute(
+                    "DELETE FROM nombres_rivales WHERE "
+                    "table_id = ? AND rival_ref = ?",
+                    (int(table_id), ref))
+            self._conn.commit()
+            return self.rival_names(table_id)
+
     def _assignment_row(self, table_id: int, letra: str) -> dict:
+        # LEFT JOIN a propósito (2026-12-03): una asignación
+        # cuyo usuario ya no existe (bases que pasaron por
+        # migraciones) NO debe tumbar la lectura de TODAS las
+        # asignaciones de la mesa — eso dejaba el panel sin
+        # cargar (Conectados moría con la conexión cortada).
+        # La fila se devuelve con un nombre de respaldo y el
+        # admin la puede desasignar.
         row = self._conn.execute(
-            "SELECT a.*, u.usuario FROM asignaciones a JOIN "
-            "usuarios u ON u.id = a.user_id WHERE a.table_id = ? "
-            "AND a.letra = ?", (int(table_id), letra)).fetchone()
+            "SELECT a.*, u.usuario FROM asignaciones a LEFT "
+            "JOIN usuarios u ON u.id = a.user_id WHERE "
+            "a.table_id = ? AND a.letra = ?",
+            (int(table_id), letra)).fetchone()
+        if row is None:
+            return None
         return {"table_id": row["table_id"], "letra": row["letra"],
-                "user_id": row["user_id"], "usuario": row["usuario"],
+                "user_id": row["user_id"],
+                "usuario": row["usuario"]
+                or f"u{row['user_id']}",
                 "dispositivo": row["dispositivo"],
                 "modelo": row["modelo"],
+                "modelo_pendiente": row["modelo_pendiente"],
+                "modelo_pendiente_mano":
+                    row["modelo_pendiente_mano"],
                 "origen": row["origen"],
                 "actualizado_en": _iso(row["actualizado_en"])}
 
@@ -1206,11 +1490,20 @@ class PanelStore:
         conn = self._hands_conn()
         if conn is None:
             return 0
+        # EL MARCADOR DE REINICIO manda también aquí: tras un
+        # reinicio de estadísticas, las manos del banco
+        # anteriores al marcador NO se vuelven a atribuir
+        # (si se atribuyeran, los contadores «volverían
+        # solos» a los números viejos). Solo se atribuyen las
+        # manos cerradas después del reinicio (id mayor que
+        # el del marcador; el banco numera al cerrar).
+        mano_min = self.stats_epoch()["mano_id"]
         try:
             hands = conn.execute(
                 "SELECT id, sesion_feed, bb FROM manos WHERE "
-                "table_id = ? AND cerrada = 'hand_end'",
-                (int(table_id),)).fetchall()
+                "table_id = ? AND cerrada = 'hand_end' "
+                "AND id > ?",
+                (int(table_id), mano_min)).fetchall()
             written = 0
             with self._lock:
                 for hand in hands:
@@ -1249,6 +1542,76 @@ class PanelStore:
     # ------------------------------------------------------------------
     # estadísticas (desde la base de manos reales, solo lectura)
     # ------------------------------------------------------------------
+    def _meta_get(self, clave: str):
+        row = self._conn.execute(
+            "SELECT valor FROM panel_meta WHERE clave = ?",
+            (clave,)).fetchone()
+        return None if row is None else row["valor"]
+
+    def _meta_set(self, clave: str, valor) -> None:
+        self._conn.execute(
+            "INSERT INTO panel_meta (clave, valor) VALUES (?, ?) "
+            "ON CONFLICT(clave) DO UPDATE SET valor = "
+            "excluded.valor", (clave, None if valor is None
+                               else str(valor)))
+
+    def stats_epoch(self) -> dict:
+        """El MARCADOR de reinicio vigente: desde cuándo
+        cuentan las estadísticas (el último reinicio, o None
+        si nunca se han reiniciado). Guarda el instante y el
+        id de la última mano del banco en ese momento: las
+        manos del banco con id menor o igual son anteriores
+        al reinicio y ya no cuentan ni se vuelven a atribuir
+        (el banco en sí no se toca)."""
+        with self._lock:
+            ts_raw = self._meta_get("stats_desde_ts")
+            mano_raw = self._meta_get("stats_desde_mano_id")
+        ts = float(ts_raw) if ts_raw else 0.0
+        mano_id = int(mano_raw) if mano_raw else 0
+        return {"desde": _iso(ts) if ts else None,
+                "desde_ts": ts, "mano_id": mano_id}
+
+    def reset_stats(self) -> dict:
+        """REINICIO DE ESTADÍSTICAS (punto 3 de la lista del
+        Ingeniero, 2026-12-03, con el mecanismo preciso del
+        reporte de Nena): los contadores vuelven a cero
+        BORRANDO la tabla de atribución ``mano_usuarios`` Y
+        guardando un MARCADOR de reinicio (instante + id de
+        la última mano del banco en ese momento).
+
+        El marcador es lo que impide que los números viejos
+        «vuelvan solos»: el atribuidor solo atribuye manos
+        del banco con id MAYOR que el del marcador (las
+        cerradas después del reinicio), y las lecturas de
+        respaldo/equipo que van directo al banco cortan en el
+        mismo punto.
+
+        El banco ``manos_reales.sqlite`` NO se toca: es el
+        material de estudio y la fuente de las mediciones de
+        combinaciones (puntos 9 y 10). Borrarlo sería
+        irreversible y no es lo pedido.
+        (La propuesta aplicada es la de la lista: contadores
+        a cero conservando el historial; el borrado total
+        solo se haría con su orden expresa.)"""
+        mano_id = 0
+        conn = self._hands_conn()
+        if conn is not None:
+            try:
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(id), 0) AS m FROM manos"
+                ).fetchone()
+                mano_id = int(row["m"])
+            except Exception:
+                mano_id = 0
+            finally:
+                conn.close()
+        with self._lock:
+            self._conn.execute("DELETE FROM mano_usuarios")
+            self._meta_set("stats_desde_ts", repr(_now()))
+            self._meta_set("stats_desde_mano_id", str(mano_id))
+            self._conn.commit()
+            return self.stats_epoch()
+
     @staticmethod
     def stats_limits() -> list[str]:
         return [
@@ -1269,29 +1632,35 @@ class PanelStore:
         ]
 
     def _stats_attributed(self, user_id: int):
-        """(total, por_sesion, por_modelo) desde mano_usuarios."""
+        """(total, por_sesion, por_modelo) desde mano_usuarios,
+        contando SOLO lo atribuido desde la época vigente (el
+        último reinicio de estadísticas, si lo hubo)."""
+        desde_ts = self.stats_epoch()["desde_ts"]
+        filtro = " AND registrada_en >= ?" if desde_ts else ""
+        params = (int(user_id),) + ((desde_ts,) if desde_ts
+                                    else ())
         with self._lock:
             total = self._conn.execute(
                 "SELECT COUNT(*) AS manos, "
                 "COALESCE(SUM(neto), 0) AS neto, "
                 "COALESCE(SUM(neto / bb), 0) AS neto_bb "
-                "FROM mano_usuarios WHERE user_id = ?",
-                (int(user_id),)).fetchone()
+                "FROM mano_usuarios WHERE user_id = ?" + filtro,
+                params).fetchone()
             sessions = self._conn.execute(
                 "SELECT table_id, sesion, COUNT(*) AS manos, "
                 "COALESCE(SUM(neto), 0) AS neto, "
                 "COALESCE(SUM(neto / bb), 0) AS neto_bb "
-                "FROM mano_usuarios WHERE user_id = ? "
-                "GROUP BY table_id, sesion "
+                "FROM mano_usuarios WHERE user_id = ?" + filtro +
+                " GROUP BY table_id, sesion "
                 "ORDER BY table_id, sesion",
-                (int(user_id),)).fetchall()
+                params).fetchall()
             models = self._conn.execute(
                 "SELECT modelo, COUNT(*) AS manos, "
                 "COALESCE(SUM(neto), 0) AS neto, "
                 "COALESCE(SUM(neto / bb), 0) AS neto_bb "
-                "FROM mano_usuarios WHERE user_id = ? "
-                "GROUP BY modelo ORDER BY modelo",
-                (int(user_id),)).fetchall()
+                "FROM mano_usuarios WHERE user_id = ?" + filtro +
+                " GROUP BY modelo ORDER BY modelo",
+                params).fetchall()
 
         def block(r):
             hands = int(r["manos"])
@@ -1339,6 +1708,7 @@ class PanelStore:
             asign = self.assignments_for_user(user_id)
         result = {"usuario": public, "nombre_en_mesa":
                   user["nombre_en_mesa"],
+                  "desde": self.stats_epoch()["desde"],
                   "modelo_actual": asign[0]["modelo"] if asign
                   else None,
                   "asignaciones": asign,
@@ -1367,6 +1737,7 @@ class PanelStore:
         conn = self._hands_conn()
         if conn is None:
             return result
+        mano_id = self.stats_epoch()["mano_id"]
         try:
             total_row = conn.execute(
                 "SELECT COUNT(*) AS manos, "
@@ -1375,8 +1746,9 @@ class PanelStore:
                 "FROM mano_asientos a JOIN manos m "
                 "ON m.id = a.mano_id "
                 "WHERE a.name = ? AND a.kind IN ('yo', 'compañero') "
-                "AND m.cerrada = 'hand_end' AND a.neto IS NOT NULL",
-                (name,)).fetchone()
+                "AND m.cerrada = 'hand_end' AND a.neto IS NOT NULL "
+                "AND m.id > ?",
+                (name, mano_id)).fetchone()
             rows = conn.execute(
                 "SELECT m.table_id AS table_id, "
                 "m.sesion_feed AS sesion, COUNT(*) AS manos, "
@@ -1386,9 +1758,10 @@ class PanelStore:
                 "ON m.id = a.mano_id "
                 "WHERE a.name = ? AND a.kind IN ('yo', 'compañero') "
                 "AND m.cerrada = 'hand_end' AND a.neto IS NOT NULL "
+                "AND m.id > ? "
                 "GROUP BY m.table_id, m.sesion_feed "
                 "ORDER BY m.table_id, m.sesion_feed",
-                (name,)).fetchall()
+                (name, mano_id)).fetchall()
         finally:
             conn.close()
         hands = int(total_row["manos"])
@@ -1419,26 +1792,30 @@ class PanelStore:
         suma por mano): total y por sesión."""
         result = {"total": {"manos": 0, "neto": 0.0, "neto_bb": 0.0,
                             "bb100": None},
-                  "por_sesion": []}
+                  "por_sesion": [],
+                  "desde": self.stats_epoch()["desde"]}
         conn = self._hands_conn()
         if conn is None:
             return result
+        mano_id = self.stats_epoch()["mano_id"]
         try:
             total = conn.execute(
                 "SELECT COUNT(*) AS manos, "
                 "COALESCE(SUM(neto_equipo), 0) AS neto, "
                 "COALESCE(SUM(neto_equipo_bb), 0) AS neto_bb "
                 "FROM manos WHERE cerrada = 'hand_end' "
-                "AND neto_equipo IS NOT NULL").fetchone()
+                "AND neto_equipo IS NOT NULL AND id > ?",
+                (mano_id,)).fetchone()
             rows = conn.execute(
                 "SELECT table_id, sesion_feed AS sesion, "
                 "COUNT(*) AS manos, "
                 "COALESCE(SUM(neto_equipo), 0) AS neto, "
                 "COALESCE(SUM(neto_equipo_bb), 0) AS neto_bb "
                 "FROM manos WHERE cerrada = 'hand_end' "
-                "AND neto_equipo IS NOT NULL "
+                "AND neto_equipo IS NOT NULL AND id > ? "
                 "GROUP BY table_id, sesion_feed "
-                "ORDER BY table_id, sesion_feed").fetchall()
+                "ORDER BY table_id, sesion_feed",
+                (mano_id,)).fetchall()
         finally:
             conn.close()
         hands = int(total["manos"])

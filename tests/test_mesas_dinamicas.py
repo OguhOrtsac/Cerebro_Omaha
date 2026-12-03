@@ -727,7 +727,12 @@ class TestMesasDinamicasServidor(unittest.TestCase):
         self.assertTrue(p2.get("mesa_creada"), p2)
         self.assertEqual(self._tabla(p2["table"])["huella"], "202")
 
-    def test_cuarto_jugador_sin_letra(self):
+    def test_cuarto_jugador_recibe_la_letra_d(self):
+        # Antes (tope A/B/C): el cuarto jugador se quedaba
+        # sin letra y su evento rebotaba con LLAVE_INVALIDA.
+        # Punto 6 de la lista del Ingeniero (2026-12-03):
+        # letras de la A a la Z — el cuarto recibe la D y su
+        # snapshot se aplica.
         _, p1 = self._post(
             snapshot(table_key=101, num_seats=6, seats=asientos(3),
                      session="ses-j1"), "jugador1")
@@ -740,13 +745,12 @@ class TestMesasDinamicasServidor(unittest.TestCase):
         status, payload = self._post(
             snapshot(table_key=101, num_seats=6, seats=asientos(3),
                      session="ses-j4"), "jugador4")
-        self.assertEqual(status, 401, payload)
-        self.assertEqual(payload.get("code"), "LLAVE_INVALIDA",
-                         payload)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload.get("letra"), "D", payload)
         letras = {a["usuario"]: a["letra"]
                   for a in self._panel.assignments(p1["table"])}
         self.assertEqual(letras, {"jugador1": "A", "jugador2": "B",
-                                  "jugador3": "C"})
+                                  "jugador3": "C", "jugador4": "D"})
 
     # -- compatibilidad con mesas precreadas ----------------------
 
