@@ -3573,6 +3573,22 @@ class FeedHub:
                 partner_actives_list.append(not s["folded"])
         partner_hand = partner_hands_list[0] if partner_hands_list else None
         n_active_partners = sum(1 for a in partner_actives_list if a)
+        # Mano bomba (Hugo 2026-12-03, mesa 11 PLO6_DB): en mesa
+        # bomba la mano arranca en el flop — no hay decisión
+        # preflop. El ante es forzado (lo postean todos) y el
+        # cerebro no debe aconsejar ni CALL ni FOLD (ni RAISE)
+        # en preflop; el consejo vuelve en el flop, donde sí hay
+        # decisión. Sin esta guarda, el ante se ve como una
+        # apuesta a igualar (to_call = ante) y el cerebro manda
+        # FOLD con mano débil (vivo 2026-12-03, mesa 11 mano #37
+        # y #42). La etiqueta «bomba» la resuelve el receptor
+        # desde la etiqueta de la mano o desde la regla permanente
+        # de la mesa (special_hands bomba every=todas).
+        if feed.hand_kind == "bomba" \
+                and snap.get("street") == "preflop":
+            return {"available": False,
+                    "note": "Mano bomba: no hay decisión preflop "
+                            "(la mano arranca en el flop)."}
         # Modo pozo o fold (v2.5): la mano etiquetada tiene UNA
         # sola decisión — pagar el pozo o foldear en el flop — y
         # el cerebro normal podría decir RAISE o CHECK, que esa
