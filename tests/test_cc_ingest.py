@@ -34,8 +34,11 @@ sys.path.insert(0, str(ROOT / "src"))
 
 import feed_server  # noqa: E402
 from cc_ingest import (  # noqa: E402
+    CODIGO_CARTA_HIPOTESIS,
     CcTranslator,
+    PppCardCodec,
     _as_int,
+    hipotesis_codigo_carta,
     load_card_map_text,
     parse_traffic_json,
 )
@@ -1149,7 +1152,10 @@ class TestPlegadoCaptura(unittest.TestCase):
                        "ip": "45.177.179.232"}
     CHIPS_BACK_VIVO = {"seatid": 2, "chips": 150}
     CLUB_ROOM_RSP_VIVO = {
-        "info": [{"roomid": 1508005, "room_name": "PLO5 EV 50BB",
+        # Corrección (muestras líneas 76-143): el roomid del lobby
+        # es 15088005, no 1508005 como se transcribió en el primer
+        # plegado. Es otra mesa (la sentada es 15070724).
+        "info": [{"roomid": 15088005, "room_name": "PLO5 EV 50BB",
                   "blind": 80, "ante": 0, "game_time": 300,
                   "left_time": 1776, "seat_num": 6, "players": 4,
                   "is_started": True, "room_type": "OMAHA_ROOM",
@@ -1287,18 +1293,69 @@ class TestPlegadoCaptura(unittest.TestCase):
         self.assertNotIn("HeartBeatREQ",
                          stats["sin_mapeo_por_packetid"], stats)
 
-    def test_pendiente_muestra_sin_handler(self):
-        # Json no visto en la captura: descarte explícito, sin
-        # handler y sin inventar campos (Json {} vacío).
+    def test_pending_sample_resuelto(self):
+        # Muestras líneas 76-143: los 11 PENDING-SAMPLE ya tienen
+        # Json visto y decisión (handler o descarte explícito con
+        # motivo propio). Ninguno queda en pendiente_muestra.
         tr = self._traductor()
-        for i, pid in enumerate(("ZoomFoldBRC", "SquidMarkInfoBRC",
-                                 "WaitListInfoBRC", "ShowHandRSP",
-                                 "RiskEndBRC")):
-            tr.feed_packet(paquete_cspacket(rec(
-                "pm-%d" % i, pid, {})))
+        tr.feed_packet(paquete_cspacket(rec(
+            "pm-zf", "ZoomFoldBRC", {})))
+        tr.feed_packet(paquete_cspacket(rec(
+            "pm-mm", "MultipleTableHoleCardRSP", {})))
+        tr.feed_packet(paquete_cspacket(rec(
+            "pm-sq", "SquidMarkInfoBRC",
+            {"total_mark_num": 0, "not_get_mark_num": 0})))
+        tr.feed_packet(paquete_cspacket(rec(
+            "pm-ss", "ShowStraddleRSP", {"ok": True})))
+        tr.feed_packet(paquete_cspacket(rec(
+            "pm-rn", "RiskNotifyBRC",
+            {"from_uid": 3847335, "from_name": "juniorr3273",
+             "type": "RISK_TYPE_RUN_IT_MULTI_TIMES", "5": [0]})))
+        tr.feed_packet(paquete_cspacket(rec(
+            "pm-ra", "RunItMultiTimesAcceptRSP",
+            {"code": 0, "is_accept": False, "to_uid": 3847335,
+             "4": [0], "5": [0], "6": [1]})))
+        tr.feed_packet(paquete_cspacket(rec(
+            "pm-re", "RiskEndBRC",
+            {"from_uid": 3847335, "type": "RISK_TYPE_RUN_IT_MULTI_TIMES",
+             "is_user_quit": True, "5": [0]})))
+        tr.feed_packet(paquete_cspacket(rec(
+            "pm-rb", "RebuyNotifyRSP",
+            {"left_time": 60, "seatid": 1, "3": [0]})))
+        tr.feed_packet(paquete_cspacket(rec(
+            "pm-gps", "ReportGPS",
+            {"code": 0, "gps_lon": -76315200, "gps_lat": -12200400,
+             "ip": "45.177.179.235", "pc": False, "source": "unity"})))
+        tr.feed_packet(paquete_cspacket(rec(
+            "pm-rh", "RoundHintMultipleTableRSP",
+            dict(TestPlegadoMuestras.ROUND_HINT_VIVO))))
+        tr.feed_packet(paquete_cspacket(rec(
+            "pm-wl", "WaitListInfoBRC",
+            {"users": [{"userid": 9397231, "user_name": "pp9397231",
+                        "club_name": "Players Online",
+                        "user_icon": "http://x/head_man_1.png",
+                        "clubid": 3925780, "leagueid": 3357,
+                        "user_vip_level": 0,
+                        "frame_id": "head_frame_def"}],
+             "roomid": 15070724})))
+        tr.feed_packet(paquete_cspacket(rec(
+            "pm-sh", "ShowHandRSP",
+            dict(TestPlegadoMuestras.SHOW_HAND_VIVO))))
         stats = tr.stats()
-        self.assertEqual(stats["descartados_por_motivo"].get(
-            "pendiente_muestra"), 5, stats)
+        self.assertIsNone(stats["descartados_por_motivo"].get(
+            "pendiente_muestra"), stats)
+        motivos = stats["descartados_por_motivo"]
+        self.assertEqual(motivos.get("zoom_fold_vacio"), 1, stats)
+        self.assertEqual(motivos.get("multimesa_protobuf"), 1, stats)
+        self.assertEqual(motivos.get("squid_marca"), 1, stats)
+        self.assertEqual(motivos.get("straddle_ok"), 1, stats)
+        self.assertEqual(motivos.get("run_it_multi"), 3, stats)
+        self.assertEqual(motivos.get("rebuy_aviso"), 1, stats)
+        self.assertEqual(motivos.get("gps_reporte"), 1, stats)
+        self.assertEqual(motivos.get("pista_mesa"), 1, stats)
+        self.assertEqual(motivos.get("lista_espera"), 1, stats)
+        # ShowHandRSP sin snapshot: sin_snapshot, no pendiente.
+        self.assertEqual(motivos.get("sin_snapshot"), 1, stats)
         self.assertEqual(stats["sin_mapeo_por_packetid"], {}, stats)
 
     def test_chipsback_con_muestra_viva(self):
@@ -1361,6 +1418,363 @@ class TestPlegadoCaptura(unittest.TestCase):
         stats = tr.stats()
         self.assertEqual(stats["descartados_por_motivo"].get(
             "eco_cliente_servidor"), 1, stats)
+
+
+class TestPlegadoMuestras(unittest.TestCase):
+    """Segundo plegado: muestras líneas 76-143 de la captura de
+    120 s (2026-12-02, juego real; transcritas por la consola
+    56a0e748 a ~/workspace/apk_lab/output/capturas/).
+
+    Lo que decide: el snapshot por indicios (sin RoomInfo ni
+    TableStatus), el roster con uid/nombre, el pozo como campo, la
+    hipótesis del código de carta y los 11 PENDING-SAMPLE.
+    """
+
+    # Muestras verbatim de captura_analisis.txt (snake_case, como
+    # llegan en vivo). Héroe: Uuid 14070811 (jugador2 del otro
+    # emulador; la mesa sentada es roomid 15070724, "Clubinho 30").
+    DEALER_VIVO = {
+        "start_info": [
+            {"seatid": 0, "chips": 560, "squid_mark": 0,
+             "squid_chips": 0},
+            {"seatid": 1, "chips": 134, "squid_mark": 0,
+             "squid_chips": 0},
+            {"seatid": 2, "chips": 5244, "squid_mark": 0,
+             "squid_chips": 0},
+            # Asientos 3-5: el Json del archivo se trunca ("...6");
+            # las fichas salen del PacketData decodificado.
+            {"seatid": 3, "chips": 3690, "squid_mark": 0,
+             "squid_chips": 0},
+            {"seatid": 4, "chips": 536, "squid_mark": 0,
+             "squid_chips": 0},
+            {"seatid": 5, "chips": 5154, "squid_mark": 0,
+             "squid_chips": 0}],
+        "gameid": "261202103924-15070724-0000152-1",
+        "is_in_squid_round": False}
+    HANDCARD_VIVO = {"card1": 770, "card2": 1029, "card3": 1034,
+                     "card4": 1026, "card5": 515,
+                     "can_view_hand": True, "is_allin": False}
+    ROUND_HINT_VIVO = {
+        "roomtype": 24, "blind": 10, "ante": 0, "roomid": 15070724,
+        "clubid": 4951623, "last_time": 18,
+        "room_name": "Clubinho 30", "club_name": "Liga Fantasma",
+        "seat_num": 6, "room_mode": "ROOM_MODE_CLUB",
+        "room_type": "OMAHA_ROOM",
+        "game_mode": "GAME_MODE_PLO_5_CARDS_CALLTIME", "ppsrid": 242,
+        "15": [0]}
+    SHOW_HAND_VIVO = {
+        "info": [{"seatid": 1, "card1": 780, "card2": 265, "card3": 775,
+                  "card4": 777, "card5": 774},
+                 {"seatid": 4, "card1": 776, "card2": 778, "card3": 523,
+                  "card4": 781, "card5": 1030}],
+        "win_rate_enable": True, "4": [0]}
+    SITDOWN_VIVO = {
+        "seatid": 1, "chips": 0,
+        "brief": {"uid": 13409385, "name": "Str4ng3rbjj",
+                  "icon_url": "https://alicdn.pppoker.club/poker/"
+                              "resource/head_astronaut.png",
+                  "certification": 0},
+        "status": {"seatid": 1,
+                   "player": {"uid": 13409385, "name": "Str4ng3rbjj",
+                              "icon_url": "https://alicdn.pppoker.club/"
+                                          "poker/resource/"
+                                          "head_astronaut.png",
+                              "certification": 0},
+                   "country": "BR", "vip_level": 0,
+                   "clubid": 5000093, "club_name": "JOKER VIP ",
+                   "status": 1, "calltime_info": {}}}
+    WINNER_VIVO = {
+        # winner[] visible en el Json del archivo; current_profit
+        # completo sale del PacketData decodificado (el Json del
+        # archivo está truncado por el analizador, no por el
+        # tráfico: profit/current_profit traen los 6 asientos).
+        "winner": [{"seatid": 2, "poolid": 0, "chips": 138,
+                    "type": "TYPE_TWO_PAIRS", "insurance_chips": 0,
+                    "uid": 9672962, "evchop_chips": 0,
+                    "evchop_profit": 0, "user_evchop_profit": 0,
+                    "evchop_fee": 0, "plolo_win_type": "",
+                    "board_index": 0, "16": [78], "18": [0]}],
+        "profit": [{"seatid": 4, "chips": -10, "insurance_chips": 0,
+                    "seven_deuce_win": False, "seven_deuce_reward": 0,
+                    "jackpot_fee": 0},
+                   {"seatid": 2, "chips": 78, "insurance_chips": 0,
+                    "seven_deuce_win": False, "seven_deuce_reward": 0,
+                    "jackpot_fee": 0}],
+        "current_profit": [
+            {"seatid": 4, "uid": 3847335, "current_profit": -464},
+            {"seatid": 2, "uid": 9672962, "current_profit": 3144},
+            {"seatid": 3, "uid": 13657947, "current_profit": 2690},
+            {"seatid": 1, "uid": 13845589, "current_profit": -366},
+            {"seatid": 5, "uid": 14030516, "current_profit": 4154},
+            {"seatid": 0, "uid": 14070811, "current_profit": -7040}]}
+    ROUND_OVER_VIVO = {"pool": [150]}
+    ROUND_START_VIVO = {"stage": "ROUND_PRE_FLOP", "cur_blind": 5}
+
+    def _traductor(self, aplicados=None):
+        def falso_apply(device_id, event):
+            if aplicados is not None:
+                aplicados.append(event)
+            return {"ok": True, "applied": True, "table": 5,
+                    "letra": "A", "table_key": 101}
+
+        codec = load_card_map_text(json.dumps(
+            {"int_to_card": MAPA_PRUEBA}))
+        return CcTranslator(device_id="jugador1",
+                            apply=falso_apply, card_codec=codec)
+
+    def _rec_vivo(self, pid, uuid, packet_id, js,
+                  direction="ServerToClient"):
+        """Un registro vivo (Uuid real de la captura, no 1001)."""
+        return {"Date": "2026-12-02T20:20:47", "Pid": pid, "Uuid": uuid,
+                "PacketId": packet_id, "PacketDirection": direction,
+                "PacketData": "cHBw", "location": "Table", "Json": js}
+
+    def test_hipotesis_codigo_15_enteros(self):
+        # palo*256+rango para los 15 enteros observados (héroe +
+        # showdown). Ningún duplicado dentro de ninguna mano.
+        esperados = {770: (3, 2), 1029: (4, 5), 1034: (4, 10),
+                     1026: (4, 2), 515: (2, 3), 780: (3, 12),
+                     265: (1, 9), 775: (3, 7), 777: (3, 9),
+                     774: (3, 6), 776: (3, 8), 778: (3, 10),
+                     523: (2, 11), 781: (3, 13), 1030: (4, 6)}
+        self.assertEqual(sorted(CODIGO_CARTA_HIPOTESIS),
+                         sorted(esperados))
+        for code, par in esperados.items():
+            self.assertEqual(hipotesis_codigo_carta(code), par, code)
+        # Fuera de la hipótesis: carta nula, rango 0, palo 5.
+        for malo in (0, 1024, 1280, -5, "770"):
+            self.assertIsNone(hipotesis_codigo_carta(malo), malo)
+        # La hipótesis NO es el codec: sin mapa, 770 no se traduce
+        # (el orden de palos y el valor del As siguen abiertos).
+        self.assertIsNone(PppCardCodec().translate(770))
+
+    def test_roomid_de_gameid(self):
+        tr = self._traductor()
+        self.assertEqual(tr._roomid_de_gameid(
+            "261202103924-15070724-0000152-1"), 15070724)
+        for malo in (None, "", "sin-guiones", "a-b-c", "x-abc-1",
+                     "1-2"):
+            self.assertIsNone(tr._roomid_de_gameid(malo), malo)
+
+    def test_round_hint_corbora_roomid_y_variante(self):
+        # DealerInfoRSP + RoundHint: roomid confirmado (gameid y
+        # RoundHint coinciden) y variante PLO5 del string. El
+        # snapshot NO se emite todavía: falta el roster del héroe.
+        tr = self._traductor()
+        with contextlib.redirect_stdout(io.StringIO()):
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "v-dealer", 14070811, "DealerInfoRSP",
+                dict(self.DEALER_VIVO))))
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "v-hint", 14070811, "RoundHintMultipleTableRSP",
+                dict(self.ROUND_HINT_VIVO))))
+        self.assertEqual(tr._roomid_confirmado(), 15070724)
+        self.assertEqual(tr.stats()["pistas"]["variante_pista"], "PLO5")
+        self.assertEqual(tr.stats()["descartados_por_motivo"].get(
+            "pista_mesa"), 1)
+        self.assertFalse(tr.snapshot_sent)
+
+    def test_round_hint_sin_corroboracion_no_confirma(self):
+        # gameid 15070724 contra RoundHint de otra mesa: sin
+        # coincidencia no hay roomid (no se inventa huella).
+        tr = self._traductor()
+        hint_otro = dict(self.ROUND_HINT_VIVO, roomid=99999999)
+        with contextlib.redirect_stdout(io.StringIO()):
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "v-dealer", 14070811, "DealerInfoRSP",
+                dict(self.DEALER_VIVO))))
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "v-hint", 14070811, "RoundHintMultipleTableRSP",
+                hint_otro)))
+        self.assertIsNone(tr._roomid_confirmado())
+        self.assertFalse(tr.snapshot_sent)
+
+    def test_round_hint_variante_desconocida_no_inventa(self):
+        # Roster ya sembrado (WinnerRSP) para aislar la variante:
+        # un game_mode string que no es de las 5 variantes del
+        # cerebro no construye snapshot (no se disfraza).
+        tr = self._traductor()
+        hint_raro = dict(self.ROUND_HINT_VIVO,
+                         game_mode="GAME_MODE_ALGO_RARO")
+        with contextlib.redirect_stdout(io.StringIO()):
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "v-win", 14070811, "WinnerRSP",
+                dict(self.WINNER_VIVO))))
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "v-dealer", 14070811, "DealerInfoRSP",
+                dict(self.DEALER_VIVO))))
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "v-hint", 14070811, "RoundHintMultipleTableRSP",
+                hint_raro)))
+        self.assertFalse(tr.snapshot_sent)
+
+    def test_sitdown_guarda_uid_y_nombre(self):
+        # La muestra SÍ trae uid+name: el roster los guarda aunque
+        # no haya snapshot (el dato queda retenido, ya no se pierde).
+        tr = self._traductor()
+        with contextlib.redirect_stdout(io.StringIO()):
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "v-sit", 14070811, "SitDownBRC",
+                dict(self.SITDOWN_VIVO))))
+        self.assertEqual(tr._roster[1], {"uid": 13409385,
+                                         "name": "Str4ng3rbjj",
+                                         "chips": 0})
+        self.assertEqual(tr._roster_by_uid[13409385], 1)
+        self.assertEqual(tr.stats()["descartados_por_motivo"].get(
+            "roster_sin_snapshot"), 1)
+
+    def test_standup_y_leave_quitan_del_roster(self):
+        tr = self._traductor()
+        tr.feed_packet(paquete_cspacket(self._rec_vivo(
+            "v-sit", 14070811, "SitDownBRC", dict(self.SITDOWN_VIVO))))
+        tr.feed_packet(paquete_cspacket(self._rec_vivo(
+            "v-up", 14070811, "StandUpBRC", {"seatid": 1})))
+        self.assertEqual(tr._roster, {})
+        self.assertEqual(tr._roster_by_uid, {})
+        tr.feed_packet(paquete_cspacket(self._rec_vivo(
+            "v-sit2", 14070811, "SitDownBRC", dict(self.SITDOWN_VIVO))))
+        # La muestra viva trae uid 13845589 (otro jugador que sale);
+        # aquí sale el sentado, para probar la vía por uid.
+        tr.feed_packet(paquete_cspacket(self._rec_vivo(
+            "v-leave", 14070811, "OtherLeaveRoomBRC",
+            {"uid": 13409385})))
+        self.assertEqual(tr._roster, {})
+        self.assertEqual(tr._roster_by_uid, {})
+
+    def test_winner_siembra_roster_sin_mano_activa(self):
+        # WinnerRSP sin mano activa: la mano no se cierra (no hay
+        # hand_start), pero el current_profit SIEMBRA el roster:
+        # los 6 asientos con su uid, héroe 14070811 en el asiento 0
+        # (decodificado del PacketData de la muestra).
+        tr = self._traductor()
+        with contextlib.redirect_stdout(io.StringIO()):
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "v-win", 14070811, "WinnerRSP",
+                dict(self.WINNER_VIVO))))
+        self.assertEqual(len(tr._roster), 6)
+        self.assertEqual(tr._roster[0]["uid"], 14070811)
+        self.assertEqual(tr._roster_by_uid[14070811], 0)
+        self.assertEqual(tr._roster[2]["uid"], 9672962)
+        self.assertEqual(tr.stats()["descartados_por_motivo"].get(
+            "sin_mano_activa"), 1)
+
+    def test_roster_con_snapshot_actualiza_sin_reemitir(self):
+        aplicados = []
+        tr = self._traductor(aplicados)
+        for registro in mano_plo5_legal()[:3]:
+            tr.feed_packet(paquete_cspacket(registro))
+        self.assertTrue(tr.snapshot_sent)
+        tr.feed_packet(paquete_cspacket(rec(
+            "roster-2", "SitDownBRC",
+            {"seatid": 4, "chips": 3000,
+             "brief": {"uid": 1004, "name": "Nuevo"},
+             "status": {"seatid": 4,
+                        "player": {"uid": 1004, "name": "Nuevo"}}})))
+        stats = tr.stats()
+        self.assertEqual(stats["descartados_por_motivo"].get(
+            "roster_sin_evento"), 1, stats)
+        self.assertEqual(tr._roster[4]["uid"], 1004)
+        self.assertEqual(stats["sent"], 2, stats)  # snapshot + hand_start
+
+    def test_pool_anotado(self):
+        tr = self._traductor()
+        tr.feed_packet(paquete_cspacket(rec(
+            "po-1", "RoundOverBRC", {"pool": [150]})))
+        self.assertEqual(tr._last_pool, [150])
+        self.assertEqual(tr.stats()["descartados_por_motivo"].get(
+            "no_evento_mano"), 1)
+
+    def test_snapshot_por_pista_en_la_segunda_mano(self):
+        # Re-juego de la mano completa de la captura (f1): mano 1
+        # en arranque en frío (sin RoomInfo/TableStatus, roster
+        # vacío) y mano 2 con el roster ya sembrado por el
+        # WinnerRSP de la mano 1. El lobby (ClubRoomRSP, roomid
+        # 15088005) va primero: no es la mesa sentada.
+        aplicados = []
+        tr = self._traductor(aplicados)
+        hero = 14070811
+
+        def vivo(pid, packet_id, js):
+            return self._rec_vivo(pid, hero, packet_id, js)
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            # El lobby va primero (mismo Uuid que el resto: un
+            # traductor solo ve los paquetes de SU pantalla).
+            tr.feed_packet(paquete_cspacket(vivo(
+                "m0-lob", "ClubRoomRSP",
+                dict(TestPlegadoCaptura.CLUB_ROOM_RSP_VIVO))))
+            tr.feed_packet(paquete_cspacket(vivo(
+                "m1-dealer", "DealerInfoRSP", dict(self.DEALER_VIVO))))
+            tr.feed_packet(paquete_cspacket(vivo(
+                "m1-hc", "HandCardRSP", dict(self.HANDCARD_VIVO))))
+            tr.feed_packet(paquete_cspacket(vivo(
+                "m1-hint", "RoundHintMultipleTableRSP",
+                dict(self.ROUND_HINT_VIVO))))
+            tr.feed_packet(paquete_cspacket(vivo(
+                "m1-rs", "RoundStartBRC", dict(self.ROUND_START_VIVO))))
+            tr.feed_packet(paquete_cspacket(vivo(
+                "m1-act", "ActionBRC",
+                {"seatid": 1, "action_type": "ACTION_CHECK",
+                 "chips": 0, "hand_chips": 134})))
+            tr.feed_packet(paquete_cspacket(vivo(
+                "m1-an", "ActionNotifyBRC",
+                {"seatid": 2, "call_need_chips": 0, "min_chipin": 10,
+                 "max_chipin": 150, "5": [2]})))
+            tr.feed_packet(paquete_cspacket(vivo(
+                "m1-ro", "RoundOverBRC", dict(self.ROUND_OVER_VIVO))))
+            tr.feed_packet(paquete_cspacket(vivo(
+                "m1-win", "WinnerRSP", dict(self.WINNER_VIVO))))
+            tr.feed_packet(paquete_cspacket(vivo(
+                "m1-sh", "ShowHandRSP", dict(self.SHOW_HAND_VIVO))))
+        # Mano 1: nada aplicado; el roster quedó sembrado y el pozo
+        # anotado, con el roomid confirmado por tres fuentes.
+        self.assertFalse(tr.snapshot_sent)
+        self.assertEqual(tr.stats()["sent"], 0)
+        self.assertEqual(len(tr._roster), 6)
+        self.assertEqual(tr._roster[0]["uid"], 14070811)
+        self.assertEqual(tr._last_pool, [150])
+        self.assertEqual(tr._roomid_confirmado(), 15070724)
+        # Mano 2: mismo roomid, gameid nuevo (construido para la
+        # prueba con el formato observado: <ts>-<roomid>-<seq>-<n>).
+        dealer2 = dict(self.DEALER_VIVO,
+                       gameid="261202103925-15070724-0000153-1")
+        with contextlib.redirect_stdout(io.StringIO()):
+            tr.feed_packet(paquete_cspacket(vivo(
+                "m2-dealer", "DealerInfoRSP", dealer2)))
+        self.assertTrue(tr.snapshot_sent)
+        snapshot = [e for e in aplicados if e["type"] == "snapshot"]
+        self.assertEqual(len(snapshot), 1)
+        # La huella es el roomid del gameid (15070724), NO el del
+        # lobby (15088005).
+        self.assertEqual(snapshot[0]["table_key"], 15070724)
+        self.assertEqual(snapshot[0]["variant"], "PLO5")
+        self.assertEqual(snapshot[0]["bb"], 10)
+        self.assertEqual(snapshot[0]["sb"], 5)
+        self.assertEqual(snapshot[0]["num_seats"], 6)
+        asientos = snapshot[0]["seats"]
+        self.assertEqual(len(asientos), 6)
+        yo = [s for s in asientos if s["kind"] == "yo"]
+        self.assertEqual([(s["seat"], s["stack"]) for s in yo],
+                         [(0, 560)])
+        # El snapshot está, pero la mano NO se abre: el button no
+        # tiene fuente en esta vía (DealerInfoRSP no trae dealer y
+        # no hay TableStatus.dIdx). El candidato a hand_id se
+        # conserva para el reintento (no "sin hand_id").
+        self.assertFalse(tr.hand_active)
+        motivos = [u["reason"] for u in tr.stats()["untranslated"]]
+        self.assertTrue(any("sin button" in m for m in motivos),
+                        motivos)
+        self.assertFalse(any("sin hand_id" in m for m in motivos),
+                         motivos)
+        # ShowHandRSP de la mano 2: con snapshot, las cartas se
+        # guardan pendientes del mapa (no se descartan).
+        tr.feed_packet(paquete_cspacket(vivo(
+            "m2-sh", "ShowHandRSP", dict(self.SHOW_HAND_VIVO))))
+        self.assertEqual(tr._shown_cards,
+                         {1: [780, 265, 775, 777, 774],
+                          4: [776, 778, 523, 781, 1030]})
+        self.assertGreaterEqual(
+            tr.stats()["cartas_pendientes_codec"], 1)
 
 
 if __name__ == "__main__":
