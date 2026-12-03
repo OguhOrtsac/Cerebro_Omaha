@@ -1270,6 +1270,17 @@ class TestMultisesionCc(unittest.TestCase):
         self.assertTrue(self._esperar_letras(table_id, 1))
         self._alimentar(b, self._snapshot_segunda_pantalla()[:5])
         self.assertTrue(self._esperar_letras(table_id, 2))
+        # La letra se escribe en el panel antes de que la respuesta
+        # llegue al traductor; esperar a que cada traductor la adopte
+        # (en una caja lenta la respuesta tarda más que la fila).
+        self.assertTrue(_esperar_hasta(
+            lambda: feed_server._CC_TRANSLATORS[
+                "jugador1-aaa111"].stats()["letra"] == "A",
+            10.0))
+        self.assertTrue(_esperar_hasta(
+            lambda: feed_server._CC_TRANSLATORS[
+                "jugador1-bbb222"].stats()["letra"] == "B",
+            10.0))
         return a, b, table_id
 
     # -- pruebas ---------------------------------------------------
