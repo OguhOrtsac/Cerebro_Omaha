@@ -62,6 +62,22 @@ La contraseña del ``CSLogin`` se acepta siempre y solo se
 registra: por eso la APK escribe la cadena fija ``"cc"`` y NO
 la clave del panel, que no debe viajar en claro por este canal.
 
+Multi-sesión: un mismo usuario puede conectar desde VARIOS
+emuladores a la vez (cada uno con su cuenta de juego). La
+clave de DISPOSITIVO es ``usuario + "-" + AndroidID``, con el
+AndroidID en el campo 7 (``serial``) del ``CSLogin`` — la APK
+ya lo manda (verificado en vivo en la captura: jugador1
+``43827d55533492b0``, jugador2 ``258634aeb3e3871d``; sin
+serial, la clave es solo el usuario). Las conexiones, los
+contadores y el enrutado de SCAction van por clave de
+dispositivo, no por usuario: dos emuladores del mismo usuario
+coexisten (cada uno con su conexión y su traductor), y una
+reconexión del MISMO dispositivo reemplaza solo su propia
+conexión. El campo ``deviceId`` que viaja DENTRO de los
+mensajes SCAction/SCSettings/SCFuelBalance sigue siendo el
+usuario del panel (es el deviceId que la APK tiene en su
+config); la clave de dispositivo solo vive en el cerebro.
+
 Solo stdlib (el cerebro no suma dependencias: ``treys`` sigue
 siendo la única). El servidor corre en el mismo proceso que el
 feed HTTP, en su propio puerto TCP (19001 por defecto).
@@ -182,6 +198,21 @@ def decision_delay_ms(action: str,
     """
     rand = rng if rng is not None else random
     return rand.randint(ACTION_DELAY_MIN_MS, ACTION_DELAY_MAX_MS)
+
+
+def device_key(usuario: str, serial: str = "") -> str:
+    """La clave de DISPOSITIVO de una pantalla: el usuario del
+    panel más su AndroidID, con "-" (nunca ":", que rompería
+    el parseo de la config de 4 partes
+    «IP:puerto:usuario:cc»).
+
+    El AndroidID es el campo 7 (``serial``) del CSLogin, que
+    la APK ya manda; sin serial (cliente de pruebas, APK
+    vieja), la clave es solo el usuario — el caso de un solo
+    dispositivo por usuario se comporta como antes."""
+    usuario = str(usuario or "").strip() or "sin_device"
+    serial = str(serial or "").strip()
+    return f"{usuario}-{serial}" if serial else usuario
 
 
 # ---------------------------------------------------------------------
@@ -526,10 +557,13 @@ class CCBridge:
     """Servidor CC: acepta APKs y les entrega SCAction.
 
     Uso: ``bridge = CCBridge(host, port); bridge.start()``.
-    ``send_decision(device_id, decision)`` manda el consejo del
+    ``send_decision(device_key, decision)`` manda el consejo del
     cerebro (``{"action": "CALL", "amount": 20.0}``) al APK
-    conectado con ese ``device_id`` (el usuario del panel).
-    Devuelve True si había una conexión viva y se envió.
+    conectado con esa CLAVE DE DISPOSITIVO (``usuario`` o
+    ``usuario-AndroidID``). Devuelve True si había una conexión
+    viva y se envió. Dos emuladores del mismo usuario tienen
+    claves distintas y coexisten; una reconexión del mismo
+    dispositivo reemplaza solo su propia conexión.
     """
 
     def __init__(self, host: str = "0.0.0.0",
@@ -564,16 +598,23 @@ class CCBridge:
         # para contar cuántos llegaron en el último minuto.
         self._packet_times: deque = deque(maxlen=1000)
         # Callback de ingesta de tráfico de mesa:
-        # ``on_cspacket(device_id, packet)`` con el CSPacket ya
+        # ``on_cspacket(device_key, packet)`` con el CSPacket ya
         # decodificado (``parse_cspacket``). Lo registra quien
         # arranca el puente (feed_server.py, con la ingesta de
         # app_local/cc_ingest.py). Sin callback, los CSPacket
         # solo se cuentan. Un fallo del callback o un paquete
         # malformado NUNCA rompe la conexión CC.
         self.on_cspacket = None
-        # device_id -> {"conn", "lock", "connected_at",
+        # Callback opcional al caer una conexión:
+        # ``on_device_disconnect(device_key)``. Lo registra
+        # quien arranca el puente (feed_server.py, para liberar
+        # la letra automática de ese dispositivo). Nunca rompe
+        # el puente: se traga cualquier excepción.
+        self.on_device_disconnect = None
+        # device_key -> {"conn", "lock", "connected_at",
         #               "last_ping", "logins", "packets",
-        #               "working_mode", "game_type"}
+        #               "working_mode", "game_type",
+        #               "usuario", "serial"}
         self._clients: dict[str, dict] = {}
         self._seq = 0
 
@@ -606,10 +647,13 @@ class CCBridge:
             server.server_close()
 
     def connected_devices(self) -> dict[str, dict]:
-        """{device_id: {connected_at, last_ping, last_login,
-        last_packet, last_scaction, logins, packets, pings,
-        scactions, ...}} — para el panel y el diagnóstico.
+        """{device_key: {usuario, serial, connected_at, last_ping,
+        last_login, last_packet, last_scaction, logins, packets,
+        pings, scactions, ...}} — para el panel y el diagnóstico.
 
+        La clave es la CLAVE DE DISPOSITIVO (``usuario`` o
+        ``usuario-AndroidID``); ``usuario`` y ``serial`` van
+        aparte para distinguir dos emuladores del mismo usuario.
         Es el estado de la CONEXIÓN actual: los contadores se
         arrastran entre reconexiones del mismo dispositivo, pero
         el dispositivo desaparece al desconectar. Para contadores
@@ -628,7 +672,26 @@ class CCBridge:
         return {"logins": 0, "packets": 0, "pings": 0, "scactions": 0,
                 "last_login": None, "last_packet": None,
                 "last_ping": None, "last_scaction": None,
-                "connected_at": None, "connected": False}
+                "connected_at": None, "connected": False,
+                "usuario": None, "serial": None}
+
+    def usuario_de_dispositivo(self, device_key: str) -> str:
+        """El usuario del panel dueño de una clave de dispositivo.
+
+        Sale del registro persistente (sobrevive a la
+        desconexión); si la clave no se conoce, se devuelve tal
+        cual (caso de un solo dispositivo: la clave ES el
+        usuario). Nunca lanza."""
+        try:
+            with self._lock:
+                stat = self._stats.get(str(device_key)) or {}
+                info = self._clients.get(str(device_key)) or {}
+            usuario = stat.get("usuario") or info.get("usuario")
+            if isinstance(usuario, str) and usuario:
+                return usuario
+        except Exception:
+            pass
+        return str(device_key)
 
     def _stat_locked(self, device_id: str) -> dict:
         """El registro persistente de un dispositivo. Solo se llama
@@ -674,35 +737,38 @@ class CCBridge:
             "ultimo_paquete": last_packet,
         }
 
-    def send_settings(self, device_id: str, *,
+    def send_settings(self, device_key: str, *,
                       settings: dict | None = None) -> bool:
         """SCSettings a un APK conectado. False si ese
         dispositivo no tiene conexión CC viva. Sin
         ``settings`` manda los ajustes por defecto del puente
-        (los modos del overlay aparecen)."""
+        (los modos del overlay aparecen). ``device_key`` es la
+        clave de dispositivo; el campo deviceId del mensaje
+        sigue siendo el usuario del panel."""
         with self._lock:
-            info = self._clients.get(str(device_id))
+            info = self._clients.get(str(device_key))
             if info is None:
                 return False
             conn = info["conn"]
             clock = info["lock"]
+            usuario = info.get("usuario") or str(device_key)
         payload = settings if settings is not None else self.settings
         data = encode_scsettings(
             json.dumps(payload, separators=(",", ":")),
-            str(device_id))
+            str(usuario))
         try:
             self._send(conn, clock, SC_SETTINGS, data)
             return True
         except (OSError, ConnectionError):
-            self._drop(str(device_id), conn)
+            self._drop(str(device_key), conn)
             return False
 
-    def _settings_for_device(self, device_id: str) -> dict:
+    def _settings_for_device(self, device_key: str) -> dict:
         """Los ajustes de un dispositivo, con su modo y juego
         seleccionados (si los eligió tocando el overlay)."""
         settings = copy.deepcopy(self.settings)
         with self._lock:
-            info = self._clients.get(str(device_id))
+            info = self._clients.get(str(device_key))
             mode = (info or {}).get("working_mode")
             game = (info or {}).get("game_type")
         options = settings["gameTypes"]["options"]
@@ -713,11 +779,11 @@ class CCBridge:
             options["selectedGameType"] = game.lower()
         return settings
 
-    def send_decision(self, device_id: str, decision: dict, *,
+    def send_decision(self, device_key: str, decision: dict, *,
                       delay_ms: int | None = None,
                       subtype: int = 0) -> bool:
         """El consejo del cerebro a SCAction, al APK de
-        ``device_id``. ``decision`` es el dict del consejo
+        ``device_key``. ``decision`` es el dict del consejo
         (``action`` en mayúsculas, ``amount`` fichas a añadir).
         Una sola orden por llamada: el APK descarta la anterior
         si llega otra antes de ejecutar.
@@ -751,49 +817,54 @@ class CCBridge:
                         if self.action_delay_ms is not None
                         else decision_delay_ms(action))
         return self.send_action(
-            device_id, action, amount,
+            device_key, action, amount,
             delay_ms=delay_ms, subtype=subtype, message=message)
 
-    def send_action(self, device_id: str, action: str,
+    def send_action(self, device_key: str, action: str,
                     amount: float, *, delay_ms: int = 0,
                     subtype: int = 0, message: str = "",
                     arguments: str = "") -> bool:
         """SCAction crudo a un APK conectado. False si ese
-        dispositivo no tiene conexión CC viva."""
+        dispositivo no tiene conexión CC viva. El campo
+        deviceId del mensaje sigue siendo el usuario del panel
+        (es el deviceId de la config de la APK)."""
         with self._lock:
-            info = self._clients.get(str(device_id))
+            info = self._clients.get(str(device_key))
             if info is None:
                 return False
             conn = info["conn"]
             clock = info["lock"]
+            usuario = info.get("usuario") or str(device_key)
         data = encode_scaction(
             action=action, amount=amount, delay_ms=delay_ms,
             subtype=subtype, message=message or f"{action} {amount:g}",
-            arguments=arguments, device_id=str(device_id))
+            arguments=arguments, device_id=str(usuario))
         try:
             with clock:
                 self._seq += 1
                 conn.sendall(frame_package(SC_ACTION, data, self._seq))
             now = _iso_now()
             with self._lock:
-                info = self._clients.get(str(device_id))
+                info = self._clients.get(str(device_key))
                 if info is not None:
                     info["scactions"] = info.get("scactions", 0) + 1
                     info["last_scaction"] = now
-                stat = self._stat_locked(str(device_id))
+                stat = self._stat_locked(str(device_key))
                 stat["scactions"] += 1
                 stat["last_scaction"] = now
             return True
         except (OSError, ConnectionError):
-            self._drop(str(device_id), conn)
+            self._drop(str(device_key), conn)
             return False
 
-    def _drop(self, device_id: str, conn) -> None:
+    def _drop(self, device_key: str, conn) -> None:
+        removed = False
         with self._lock:
-            info = self._clients.get(device_id)
+            info = self._clients.get(device_key)
             if info is not None and info["conn"] is conn:
-                del self._clients[device_id]
-                stat = self._stats.get(device_id)
+                del self._clients[device_key]
+                removed = True
+                stat = self._stats.get(device_key)
                 if stat is not None:
                     stat["connected"] = False
                     stat["connected_at"] = None
@@ -801,6 +872,20 @@ class CCBridge:
             conn.close()
         except OSError:
             pass
+        # Aviso de caída (fuera del candado: el callback no
+        # debe bloquear el puente). Solo si ESTA conexión era
+        # la viva del dispositivo (una conexión vieja ya
+        # reemplazada no libera la letra). Quien arranca el
+        # puente lo usa para liberar la letra automática de
+        # ese dispositivo; un fallo suyo nunca rompe nada.
+        if not removed:
+            return
+        handler = self.on_device_disconnect
+        if handler is not None:
+            try:
+                handler(str(device_key))
+            except Exception:
+                pass
 
     def _send(self, conn, lock, pkg_type: int, data: bytes) -> None:
         with lock:
@@ -808,25 +893,33 @@ class CCBridge:
             conn.sendall(frame_package(pkg_type, data, self._seq))
 
     def _handle(self, conn) -> None:
-        device_id = ""
+        clave = ""
+        usuario = ""
         lock = threading.Lock()
         try:
             while True:
                 pkg_type, data = read_package(conn)
                 if pkg_type == CS_LOGIN:
                     login = parse_cslogin(data)
-                    device_id = login["device_id"] or "sin_device"
+                    usuario = login["device_id"] or "sin_device"
+                    serial = login["serial"] or ""
+                    # Clave de dispositivo: usuario + "-" +
+                    # AndroidID (campo 7 del CSLogin). Dos
+                    # emuladores del mismo usuario tienen claves
+                    # distintas y coexisten; sin serial, la clave
+                    # es solo el usuario (un solo dispositivo).
+                    clave = device_key(usuario, serial)
                     now = _iso_now()
                     with self._lock:
-                        old = self._clients.get(device_id)
+                        old = self._clients.get(clave)
                         # Los contadores se arrastran entre
                         # reconexiones del mismo dispositivo: del
                         # registro persistente si la conexión
                         # anterior ya se cerró (antes se reiniciaban
                         # a 0 en cada CSLogin).
                         prev = old if old is not None \
-                            else self._stats.get(device_id) or {}
-                        self._clients[device_id] = {
+                            else self._stats.get(clave) or {}
+                        self._clients[clave] = {
                             "conn": conn, "lock": lock,
                             "connected_at": now,
                             "last_ping": prev.get("last_ping"),
@@ -842,12 +935,16 @@ class CCBridge:
                             "working_mode": (old or {}).get(
                                 "working_mode"),
                             "game_type": (old or {}).get("game_type"),
+                            "usuario": usuario,
+                            "serial": serial,
                         }
-                        stat = self._stat_locked(device_id)
+                        stat = self._stat_locked(clave)
                         stat["logins"] += 1
                         stat["last_login"] = now
                         stat["connected"] = True
                         stat["connected_at"] = now
+                        stat["usuario"] = usuario
+                        stat["serial"] = serial
                     if old is not None and old["conn"] is not conn:
                         try:
                             old["conn"].close()
@@ -858,31 +955,31 @@ class CCBridge:
                     # en GONE: Overlay.syncModes solo enciende
                     # con code == "SETTINGS".
                     self.send_settings(
-                        device_id,
-                        settings=self._settings_for_device(device_id))
+                        clave,
+                        settings=self._settings_for_device(clave))
                 elif pkg_type == CS_PING:
                     self._send(conn, lock, SC_FUEL_BALANCE,
                                encode_fuel_balance(self.fuel_coins,
-                                                   device_id))
+                                                   usuario))
                     now = _iso_now()
                     with self._lock:
-                        info = self._clients.get(device_id)
+                        info = self._clients.get(clave)
                         if info is not None:
                             info["last_ping"] = now
                             info["pings"] = info.get("pings", 0) + 1
-                        if device_id:
-                            stat = self._stat_locked(device_id)
+                        if clave:
+                            stat = self._stat_locked(clave)
                             stat["pings"] += 1
                             stat["last_ping"] = now
                 elif pkg_type == CS_PACKET:
                     now = _iso_now()
                     with self._lock:
-                        info = self._clients.get(device_id)
+                        info = self._clients.get(clave)
                         if info is not None:
                             info["packets"] += 1
                             info["last_packet"] = now
-                        if device_id:
-                            stat = self._stat_locked(device_id)
+                        if clave:
+                            stat = self._stat_locked(clave)
                             stat["packets"] += 1
                             stat["last_packet"] = now
                             self._packet_times.append(time.time())
@@ -895,7 +992,7 @@ class CCBridge:
                     handler = self.on_cspacket
                     if handler is not None:
                         try:
-                            handler(device_id, parse_cspacket(data))
+                            handler(clave, parse_cspacket(data))
                         except Exception:
                             pass
                 elif pkg_type in (CS_SETTINGS, SC_SETTINGS):
@@ -908,20 +1005,20 @@ class CCBridge:
                     # sincronización periódica del overlay.
                     settings = parse_settings_json(data)
                     chosen = settings.get("settings") or {}
-                    if isinstance(chosen, dict) and device_id:
+                    if isinstance(chosen, dict) and device_key:
                         mode = chosen.get("working_mode")
                         game = chosen.get("game_type")
                         with self._lock:
-                            info = self._clients.get(device_id)
+                            info = self._clients.get(clave)
                             if info is not None:
                                 if isinstance(mode, str) and mode:
                                     info["working_mode"] = mode
                                 if isinstance(game, str) and game:
                                     info["game_type"] = game
                         self.send_settings(
-                            device_id,
+                            clave,
                             settings=self._settings_for_device(
-                                device_id))
+                                clave))
                 else:
                     # Tipos sin handler (screenshots, TES...):
                     # se ignoran, la conexión sigue viva.
@@ -929,8 +1026,8 @@ class CCBridge:
         except (ConnectionError, OSError, ValueError):
             pass
         finally:
-            if device_id:
-                self._drop(device_id, conn)
+            if clave:
+                self._drop(clave, conn)
             else:
                 try:
                     conn.close()

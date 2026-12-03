@@ -242,22 +242,55 @@ Todo en fichas y ciegas; el `delay` es tiempo, no dinero.
 
 ## Quién recibe la orden
 
-El puente es letra -> usuario del panel -> `deviceId` CC:
+El puente es letra -> DISPOSITIVO -> `SCAction`:
 
 1. El evento que produce el consejo llega con su `source_screen`
    (la letra) y su token del panel.
-2. El panel resuelve la letra a su usuario (`assignment_for_letter`).
-3. La APK se identifica en su `CSLogin` con ese mismo usuario
+2. El panel resuelve la letra a su asignación, que guarda la
+   CLAVE DE DISPOSITIVO (`usuario` o `usuario-AndroidID`).
+3. La APK se identifica en su `CSLogin` con el usuario del panel
    como `deviceId` (la APK modificada escribe tras su login
-   `config = "45.32.207.189:19001:<usuario>:cc"`).
-4. El cerebro manda el `SCAction` a la conexión CC de ese
-   `deviceId`.
+   `config = "45.32.207.189:19001:<usuario>:cc"`) y con su
+   AndroidID en el campo 7 (`serial`).
+4. El cerebro manda el `SCAction` a la conexión CC de esa clave
+   de dispositivo.
 
 Con varias pantallas en la unión, el consejo es el del asiento
 «yo» de la mesa: solo se envía si la pantalla que publicó el
 evento es la dueña de ese asiento, para no mandar a otra
 pantalla la jugada de otro héroe. Sin consejo disponible, sin
-letra, sin usuario o sin conexión CC, no se manda nada.
+letra, sin dispositivo o sin conexión CC, no se manda nada.
+
+## Multi-sesión: un usuario, varios emuladores (2026-12-03)
+
+El mismo usuario del panel puede jugar a la vez desde VARIOS
+emuladores, cada uno con una cuenta de juego distinta. Cada
+emulador es una pantalla aparte:
+
+- **Clave de dispositivo** = `usuario` + `-` + AndroidID (campo
+  7 del `CSLogin`, que la APK ya manda; verificado en el pcap
+  vivo del 2026-12-03: jugador1 `43827d55533492b0`, jugador2
+  `258634aeb3e3871d`). Con `-`, nunca `:` (rompería el parseo
+  de la config de 4 partes). Sin serial, la clave es solo el
+  usuario (un solo dispositivo, como antes). **No hizo falta
+  ningún cambio en la APK.**
+- **Puente CC** (`app_local/cc_server.py`): las conexiones se
+  llevan por clave de dispositivo, no por usuario. Dos
+  conexiones del mismo usuario con AndroidID distinto coexisten
+  (antes la segunda reemplazaba a la primera). Cada `SCAction`
+  se enruta a la conexión de su dispositivo; el campo `deviceId`
+  DENTRO del `SCAction` sigue siendo el usuario del panel.
+- **Letras** (`app_local/panel_core.py`): se asignan por
+  (mesa, clave de dispositivo), no por (mesa, usuario). Dos
+  pantallas del mismo usuario en la MISMA mesa reciben letras
+  distintas (la primera en sentarse = A, la segunda = B). El
+  mismo usuario en mesas DISTINTAS sigue funcionando (cada
+  roomid es una mesa aparte). Al caer la conexión de un
+  dispositivo se liberan solo SUS letras automáticas.
+- **Panel**: la tarjeta «Puente CC — datos en vivo» muestra por
+  dispositivo (nombre = usuario, más el AndroidID corto para
+  distinguir los emuladores); `cc-estado` devuelve `usuario` y
+  `android_id` por fila.
 
 La contraseña del `CSLogin` se acepta siempre y solo se
 registra: por eso la APK escribe la cadena fija `"cc"` y NO la
@@ -446,8 +479,10 @@ Devuelve `desde` (arranque del proceso), el estado del puente
 (activo, puerto), el mapa de cartas (cargado, nº de códigos), los
 contadores globales de ingesta y una fila por dispositivo con sus
 contadores del puente y su ingesta (letra, mesa, huella, snapshot
-enviado, avisos y pendientes incluidos). **Nunca cartas ni datos
-de juego: solo contadores, tiempos y motivos.**
+enviado, avisos y pendientes incluidos). Cada fila trae además
+`usuario` y `android_id` para distinguir dos emuladores del mismo
+usuario (multi-sesión). **Nunca cartas ni datos de juego: solo
+contadores, tiempos y motivos.**
 
 Ejemplo de lectura mientras Hugo juega: un dispositivo conectado
 con `packets` subiendo y `eventos_aplicados` en 0 y `descartados`

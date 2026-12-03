@@ -427,24 +427,64 @@ def _panel_sync_gears(table_id):
     return applied
 
 
-def _panel_try_auto_assign(user, table_id):
+def _dispositivo_vivo(dispositivo):
+    """¿Sigue vivo este dispositivo? (para reciclar su letra
+    automática cuando ya no está). Vivo = su conexión CC sigue
+    abierta. Sin serial, el dispositivo es el usuario: vive si
+    ALGÚN dispositivo suyo sigue conectado. Sin puente no se
+    puede verificar nada: se dice que vive (no se recicla una
+    letra que no se puede comprobar muerta)."""
+    if _CC is not None:
+        try:
+            devices = _CC.connected_devices()
+            if str(dispositivo) in devices:
+                return True
+            if "-" not in str(dispositivo):
+                return any((info or {}).get("usuario") == dispositivo
+                           for info in devices.values())
+        except Exception:
+            pass
+        return False
+    return True
+
+
+def _panel_try_auto_assign(user, table_id, dispositivo=None):
     """La asignación AUTOMÁTICA por orden de conexión: si el
-    usuario del token aún no tiene letra en esta mesa, recibe
-    la primera libre (con el modelo por defecto de la
-    variante) y la marcha se aplica al momento. Devuelve su
-    asignación vigente en la mesa, o None (las tres letras
-    ocupadas: queda conectado, en espera)."""
+    DISPOSITIVO aún no tiene letra en esta mesa, recibe la
+    primera libre (con el modelo por defecto de la variante) y
+    la marcha se aplica al momento. Devuelve su asignación
+    vigente en la mesa, o None (las tres letras ocupadas: queda
+    conectado, en espera).
+
+    La letra es POR DISPOSITIVO, no por usuario: dos pantallas
+    del mismo usuario en la misma mesa reciben letras distintas
+    (la primera en sentarse = A, la segunda = B). Sin
+    dispositivo (alimentador viejo), la letra es por usuario,
+    como siempre."""
     if _PANEL is None or user is None or table_id is None:
         return None
     try:
-        asign = _PANEL.assignment_for_user_on(user["id"],
-                                              int(table_id))
-        if asign is None:
-            table = _get_table(int(table_id))
-            if table is None:
-                return None
-            asign = _PANEL.auto_assign(user["id"], int(table_id),
-                                       variant=table["variant"])
+        if dispositivo:
+            asign = _PANEL.assignment_for_device_on(
+                dispositivo, int(table_id))
+            if asign is None:
+                table = _get_table(int(table_id))
+                if table is None:
+                    return None
+                asign = _PANEL.auto_assign(
+                    user["id"], int(table_id),
+                    variant=table["variant"],
+                    dispositivo=dispositivo,
+                    is_live=_dispositivo_vivo)
+        else:
+            asign = _PANEL.assignment_for_user_on(user["id"],
+                                                  int(table_id))
+            if asign is None:
+                table = _get_table(int(table_id))
+                if table is None:
+                    return None
+                asign = _PANEL.auto_assign(user["id"], int(table_id),
+                                           variant=table["variant"])
         if asign is not None:
             _panel_sync_gears(int(table_id))
         return asign
@@ -457,7 +497,7 @@ def _panel_try_auto_assign(user, table_id):
 # avistamiento, no del login ni de la creación a mano.
 # ---------------------------------------------------------------------
 
-def _resolver_evento(body, headers, usuario=None):
+def _resolver_evento(body, headers, usuario=None, dispositivo=None):
     """Resuelve la mesa y la letra de un evento del feed ANTES
     del candado (el candado exige mesa y letra, así que esto va
     primero) y devuelve ``(table_id, creada, table_key, letra,
@@ -467,22 +507,26 @@ def _resolver_evento(body, headers, usuario=None):
     ``usuario`` es el usuario del panel de la pantalla CC (su
     deviceId del CSLogin): la ingesta CC no tiene token de sesión,
     así que el usuario se resuelve por nombre en vez de por token.
-    Sin ``usuario`` el comportamiento es el de siempre.
+    ``dispositivo`` es su clave de dispositivo (``usuario`` o
+    ``usuario-AndroidID``): la letra se asigna POR DISPOSITIVO,
+    no por usuario. Sin ``usuario`` el comportamiento es el de
+    siempre.
 
     - Con huella (``table_key`` del snapshot): busca la mesa
       por huella y, si no existe y el evento es un snapshot,
       la CREA con la variante, la ciega y los asientos del
       descriptor, con la fuente externa ACTIVA desde que nace.
-    - Con usuario del panel: si aún no tiene letra en esa
-      mesa, la auto-asignación le da la primera libre — es el
-      PRIMER AVISTAMIENTO el que asigna, en orden de llegada
-      por mesa, no el login.
-    - Normaliza ``source_screen``: el alimentador firma con su
-      usuario (es lo único estable que tiene antes de tener
-      letra) y aquí se traduce a su letra, para que el candado,
-      la unión, el consejo y el puente CC sigan viendo letras
-      como siempre. Un ``source_screen`` que ya es letra no se
-      toca (compatibilidad con el alimentador anterior).
+    - Con usuario del panel: si su DISPOSITIVO aún no tiene
+      letra en esa mesa, la auto-asignación le da la primera
+      libre — es el PRIMER AVISTAMIENTO el que asigna, en orden
+      de llegada por mesa, no el login.
+    - Normaliza ``source_screen``: la pantalla firma con su
+      usuario o con su clave de dispositivo (es lo único estable
+      que tiene antes de tener letra) y aquí se traduce a su
+      letra, para que el candado, la unión, el consejo y el
+      puente CC sigan viendo letras como siempre. Un
+      ``source_screen`` que ya es letra no se toca
+      (compatibilidad con el alimentador anterior).
     """
     key = table_key_of(body)
     user = _panel_token_user(headers, body)
@@ -503,11 +547,15 @@ def _resolver_evento(body, headers, usuario=None):
         _FEED.set_mode(int(table_id), "externa")
     letra = None
     if user is not None:
-        asign = _panel_try_auto_assign(user, table_id)
+        asign = _panel_try_auto_assign(user, table_id,
+                                       dispositivo=dispositivo)
         if asign is not None:
             letra = asign["letra"]
             screen = body.get("source_screen")
-            if isinstance(screen, str) and screen == user["usuario"]:
+            if isinstance(screen, str) and (
+                    screen == user["usuario"]
+                    or (dispositivo is not None
+                        and screen == dispositivo)):
                 body["source_screen"] = letra
     elif isinstance(body.get("source_screen"), str) \
             and body["source_screen"] in ("A", "B", "C"):
@@ -748,9 +796,21 @@ _SIN_LETRA_ADVICE = {
 def _panel_screen_of(headers, body, table_id):
     """La pantalla que firma esta petición: la declarada en
     el evento, la de su llave, o la letra del usuario de su
-    token en esta mesa."""
+    token en esta mesa. Si la pantalla es una clave de
+    dispositivo (``usuario-AndroidID``) que aún no se tradujo
+    a letra, se resuelve su letra por dispositivo."""
     if isinstance(body, dict) and body.get("source_screen"):
-        return str(body["source_screen"])
+        screen = str(body["source_screen"])
+        if screen not in ("A", "B", "C") and table_id is not None \
+                and _PANEL is not None:
+            try:
+                asign = _PANEL.assignment_for_device_on(
+                    screen, int(table_id))
+            except Exception:
+                asign = None
+            if asign is not None:
+                return asign["letra"]
+        return screen
     screen = _screen_of_key(headers, body)
     if screen:
         return screen
@@ -806,6 +866,10 @@ def _start_cc(host):
         _cc_card_codec()  # mapa de cartas PPP confirmado en vivo
         # (CC_CARD_MAP de cc_ingest; un archivo CC_CARD_MAP manda)
         _CC.on_cspacket = _cc_ingest_packet
+        # Al caer la conexión de un dispositivo se liberan sus
+        # letras automáticas (las de los demás dispositivos del
+        # mismo usuario no se tocan).
+        _CC.on_device_disconnect = _cc_device_disconnect
         _CC.start()
         print(f"Puente CC activo en {host}:{port} "
               "(el consejo llega a la APK como SCAction).")
@@ -817,15 +881,32 @@ def _start_cc(host):
         return None
 
 
+def _cc_device_disconnect(device_key):
+    """Un dispositivo CC se desconectó: se liberan sus letras
+    automáticas en todas las mesas, para que otro dispositivo
+    pueda tomarlas. Las letras de los OTROS dispositivos del
+    mismo usuario no se tocan. Corre en el hilo de la conexión
+    del puente; un fallo aquí nunca rompe el puente. (El candado
+    es RLock: reentrar desde la ingesta es seguro.)"""
+    if _PANEL is None:
+        return
+    try:
+        with _LOCK:
+            _PANEL.release_auto_assignments_for_device(device_key)
+    except Exception:
+        pass
+
+
 def _cc_send_advice(table_id, screen, advice):
     """Manda el consejo de ESTE evento a la APK de la pantalla
     que lo provocó, como SCAction por el canal CC.
 
-    El puente es letra -> usuario del panel -> deviceId CC:
-    la APK modificada se identifica en su CSLogin con el
-    usuario del panel. Sin consejo disponible, sin letra, sin
-    usuario o sin conexión CC, no se manda nada (y nunca se
-    rompe la respuesta del feed por esto).
+    El puente es letra -> DISPOSITIVO -> SCAction: la
+    asignación de la letra guarda la clave de dispositivo
+    (``usuario`` o ``usuario-AndroidID``) y el consejo se
+    enruta a esa conexión CC. Sin consejo disponible, sin
+    letra, sin dispositivo o sin conexión CC, no se manda nada
+    (y nunca se rompe la respuesta del feed por esto).
 
     Con varias pantallas en la unión, el consejo es el del
     asiento «yo» de la mesa; solo se envía si la pantalla que
@@ -866,13 +947,15 @@ def _cc_send_advice(table_id, screen, advice):
                                              str(screen))
         if asign is None:
             return
-        usuario = asign.get("usuario")
-        if not usuario:
+        # La clave de dispositivo de la asignación (o el usuario,
+        # si la asignación es vieja y aún no trae dispositivo).
+        dispositivo = asign.get("dispositivo") or asign.get("usuario")
+        if not dispositivo:
             return
-        sent = _CC.send_decision(usuario, decision)
+        sent = _CC.send_decision(dispositivo, decision)
         print(f"CC: consejo {decision.get('action')} "
               f"{decision.get('amount')} mesa {table_id} letra "
-              f"{screen} usuario {usuario} -> "
+              f"{screen} dispositivo {dispositivo} -> "
               f"{'enviado' if sent else 'SIN CONEXIÓN CC'}")
     except Exception:
         pass
@@ -882,11 +965,12 @@ def _cc_send_advice(table_id, screen, advice):
 # Ingesta CC: el tráfico de mesa llega como CSPacket (tipo 6)
 # ---------------------------------------------------------------------
 
-# device_id (usuario del panel) -> CcTranslator de esa pantalla. El
-# traductor sobrevive a las reconexiones del CC: su sesión
-# («cc:<usuario>») y su seq no se reinician porque el APK se
-# reconecte; solo mueren con el proceso del cerebro (y con él, el
-# estado en memoria del feed, así que la sesión nueva es coherente).
+# Clave de dispositivo (``usuario`` o ``usuario-AndroidID``) ->
+# CcTranslator de esa pantalla. El traductor sobrevive a las
+# reconexiones del CC: su sesión («cc:<clave>») y su seq no se
+# reinician porque el APK se reconecte; solo mueren con el
+# proceso del cerebro (y con él, el estado en memoria del feed,
+# así que la sesión nueva es coherente).
 _CC_TRANSLATORS: dict = {}
 _CC_CARD_CODEC = None
 _CC_CARD_CODEC_LOADED = False
@@ -927,10 +1011,15 @@ def _cc_card_codec():
     return _CC_CARD_CODEC
 
 
-def _cc_apply_event(device_id, event):
+def _cc_apply_event(device_key, event):
     """Aplica UN evento de la ingesta CC por el mismo camino interno
     que el POST /api/feed/event: resolutor de mesas dinámicas (con
     el usuario del panel, no con token), unión, consejo y SCAction.
+
+    ``device_key`` es la clave de dispositivo (``usuario`` o
+    ``usuario-AndroidID``) de la pantalla que mandó el paquete; el
+    usuario del panel se deriva de ella (el puente lo sabe por su
+    CSLogin) y la letra se asigna POR DISPOSITIVO.
 
     Devuelve el payload de aplicar el evento, con letra/table_key/
     mesa_creada/avisos del resolutor cuando intervino. Nunca lanza:
@@ -939,7 +1028,15 @@ def _cc_apply_event(device_id, event):
     try:
         with _LOCK:
             try:
-                resuelto = _resolver_evento(event, {}, usuario=device_id)
+                usuario = device_key
+                if _CC is not None:
+                    try:
+                        usuario = _CC.usuario_de_dispositivo(
+                            device_key)
+                    except Exception:
+                        pass
+                resuelto = _resolver_evento(
+                    event, {}, usuario=usuario, dispositivo=device_key)
             except TableResolutionError as exc:
                 return {"ok": False,
                         "error": {"code": exc.code,
@@ -975,18 +1072,20 @@ def _cc_apply_event(device_id, event):
                           "message": f"{type(exc).__name__}: {exc}"}}
 
 
-def _cc_ingest_packet(device_id, packet):
+def _cc_ingest_packet(device_key, packet):
     """Un CSPacket del APK (tipo 6): tráfico de mesa hacia el feed.
 
     Es el callback que el puente CC llama en el hilo de la conexión
-    de ese dispositivo. Todo corre bajo _LOCK (el mismo que el POST
-    del feed), así que la ingesta y el HTTP no se pisan. Nunca lanza:
-    un paquete malo se registra en el traductor y se descarta.
+    de ese dispositivo, con su CLAVE DE DISPOSITIVO (``usuario`` o
+    ``usuario-AndroidID``). Todo corre bajo _LOCK (el mismo que el
+    POST del feed), así que la ingesta y el HTTP no se pisan. Nunca
+    lanza: un paquete malo se registra en el traductor y se
+    descarta.
     """
     try:
         with _LOCK:
             _CC_INGEST_STATS["paquetes"] += 1
-            translator = _CC_TRANSLATORS.get(device_id)
+            translator = _CC_TRANSLATORS.get(device_key)
             if translator is None:
                 # Persistencia de mesas (app_local/estado_mesas.py):
                 # el estado de la mesa se guarda en
@@ -997,17 +1096,17 @@ def _cc_ingest_packet(device_id, packet):
                 # entrada por device_id); la ingesta corre bajo
                 # _LOCK, así que las escrituras no se pisan.
                 translator = CcTranslator(
-                    device_id=device_id, apply=_cc_apply_event,
+                    device_id=device_key, apply=_cc_apply_event,
                     card_codec=_cc_card_codec(),
                     estado_path=DATA_DIR / "estado_mesas.json",
                     historial_path=os.environ.get("PLO6_FEED_HISTORIAL")
                     or (DATA_DIR / "historial_bugs.jsonl"))
-                _CC_TRANSLATORS[device_id] = translator
+                _CC_TRANSLATORS[device_key] = translator
             translator.feed_packet(packet)
     except Exception as exc:
         with _LOCK:
             _CC_INGEST_STATS["excepciones"] += 1
-        print(f"CC ingest: paquete de {device_id} descartado: "
+        print(f"CC ingest: paquete de {device_key} descartado: "
               f"{type(exc).__name__}: {exc}")
 
 
@@ -1039,9 +1138,23 @@ def _cc_estado():
     codec = _cc_card_codec()
 
     def entrada(device_id, info, tr):
-        """Una fila de dispositivo: puente + ingesta de esa pantalla."""
+        """Una fila de dispositivo: puente + ingesta de esa pantalla.
+
+        ``device_id`` es la clave de dispositivo; ``usuario`` y
+        ``android_id`` van aparte para distinguir dos emuladores
+        del mismo usuario en el panel."""
+        usuario = (info or {}).get("usuario")
+        serial = (info or {}).get("serial")
+        if not usuario and puente is not None:
+            # Pantalla sin conexión viva (solo traductor): el
+            # usuario sale del registro persistente del puente.
+            reg = (puente.get("dispositivos") or {}).get(device_id) or {}
+            usuario = reg.get("usuario") or device_id
+            serial = serial or reg.get("serial")
         return {
             "device_id": device_id,
+            "usuario": usuario or device_id,
+            "android_id": serial or None,
             "conectado": bool((info or {}).get("connected")),
             "connected_at": (info or {}).get("connected_at"),
             "last_ping_hace_s": _hace_s((info or {}).get("last_ping")),
