@@ -67,6 +67,7 @@
   .punto{width:9px; height:9px; border-radius:50%; background:var(--ok);
     display:inline-block;}
   .punto.fuera{background:var(--mal);}
+  .punto.apagado{background:var(--tenue);}
   @keyframes parpadeo{0%,100%{opacity:1;} 50%{opacity:.25;}}
   .punto.parpadea{animation:parpadeo 1.2s infinite;}
   .carta{display:inline-flex; align-items:center; justify-content:center;
@@ -219,6 +220,12 @@
         <div class="card-body">
           <div id="vivo-lista"><p class="vacio">Cargando…</p></div>
           <div id="vivo-mesa" class="oculto"></div>
+        </div>
+      </div>
+      <div class="card" data-card id="cc-card">
+        <button class="card-head">📡 Puente CC — datos en vivo <span class="chev">▾</span></button>
+        <div class="card-body">
+          <div id="cc-estado"><p class="vacio">Cargando…</p></div>
         </div>
       </div>
     </section>
@@ -593,15 +600,30 @@ async function cargarMesasActivas() {
     lista.innerHTML = '<p class="vacio">No hay mesas creadas.</p>';
     return;
   }
-  lista.innerHTML = data.mesas.map(m =>
+  const { vivas, resto } = agruparMesas(data.mesas);
+  const filaMesa = m =>
     `<div class="fila" data-vivo="${m.id}" style="cursor:pointer;">` +
-    `<span class="punto${m.activa ? " parpadea" : " fuera"}"></span>` +
+    `<span class="punto${m.activa ? " parpadea" : " apagado"}"></span>` +
     `<div class="crece"><span class="nombre">${esc(m.name)}</span> ` +
+    (esMesaPrueba(m) ? `<span class="chip">prueba</span> ` : "") +
     `<span class="detalle">nº ${m.id} · ${esc(m.variant)} · ` +
     (m.activa ? "mano en curso" : "sin mano") + `</span>` +
     `<div class="detalle">${m.jugadores} jugadores · ${m.rivales} rivales · ` +
     `${m.con_cartas} con cartas conocidas</div></div>` +
-    `<span class="chev">›</span></div>`).join("");
+    `<span class="chev">›</span></div>`;
+  let html = "";
+  if (!vivas.length) {
+    html += '<p class="vacio">Ninguna mesa con mano en curso ahora mismo.</p>';
+  } else {
+    html += `<p><span class="nombre">En vivo ahora (${vivas.length})</span></p>` +
+      vivas.map(filaMesa).join("");
+  }
+  if (resto.length) {
+    html += `<p style="margin-top:10px;"><span class="nombre">Sin mano en curso (${resto.length})</span> ` +
+      `<span class="detalle">— sin mano ahora mismo; solo están guardadas</span></p>` +
+      resto.map(filaMesa).join("");
+  }
+  lista.innerHTML = html;
   $$("#vivo-lista [data-vivo]").forEach(fila => {
     fila.addEventListener("click", () => entrarVivo(Number(fila.dataset.vivo)));
   });
@@ -664,6 +686,11 @@ async function entrarVivo(id) {
 }
 
 document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") {
+    pararCcEstado();
+  } else if (vistaActual === "mesa") {
+    arrancarCcEstado();
+  }
   if (vivoMesa === null) return;
   if (document.visibilityState === "hidden") {
     if (vivoTimer !== null) { clearInterval(vivoTimer); vivoTimer = null; }
@@ -672,6 +699,130 @@ document.addEventListener("visibilitychange", () => {
     if (vivoTimer === null)
       vivoTimer = setInterval(() => { cargarVivo().catch(() => {}); }, 5000);
   }
+});
+
+/* ---------- puente CC: datos en vivo ---------- */
+let ccTimer = null;
+
+// Solo lo vivo: una pantalla desconectada no se lista.
+function dispositivosVivos(dispositivos) {
+  return (dispositivos || []).filter(d => d.conectado);
+}
+
+// Mesas en dos grupos: con mano en curso primero, el resto
+// aparte y apagado para que no estorbe.
+function agruparMesas(mesas) {
+  const vivas = [];
+  const resto = [];
+  (mesas || []).forEach(m => (m.activa ? vivas : resto).push(m));
+  return { vivas, resto };
+}
+
+// Una mesa de pruebas se reconoce por su nombre ("Mesa de
+// prueba ..."); el servidor no trae otra marca.
+function esMesaPrueba(m) {
+  return /prueba/i.test(m.name || "");
+}
+
+function haceSeg(iso) {
+  if (!iso) return null;
+  const s = Math.round((Date.now() - Date.parse(iso)) / 1000);
+  return Number.isFinite(s) ? Math.max(0, s) : null;
+}
+
+function ccAbierta() {
+  const card = $("#cc-card");
+  return card !== null && !card.classList.contains("cerrada");
+}
+
+function pararCcEstado() {
+  if (ccTimer !== null) { clearInterval(ccTimer); ccTimer = null; }
+}
+
+function arrancarCcEstado() {
+  if (ccTimer !== null || !ccAbierta() || vistaActual !== "mesa"
+      || document.visibilityState !== "visible"
+      || $("#app").classList.contains("oculto")) return;
+  cargarCcEstado().catch(() => {});
+  ccTimer = setInterval(() => { cargarCcEstado().catch(() => {}); }, 5000);
+}
+
+async function cargarCcEstado() {
+  if (!ccAbierta() || vistaActual !== "mesa"
+      || document.visibilityState !== "visible") {
+    pararCcEstado();
+    return;
+  }
+  const data = await api("GET", "/panel/api/admin/cc-estado");
+  const zona = $("#cc-estado");
+  const ing = data.ingesta || {};
+  // Solo lo vivo: las pantallas desconectadas no se listan (su
+  // historial queda en el servidor, no estorba aquí).
+  const dispositivos = dispositivosVivos(data.dispositivos);
+  let html = `<p><span class="nombre">Puente ${data.puente && data.puente.activo ? "activo" : "apagado"}</span> ` +
+    `<span class="detalle">· puerto ${data.puente ? fmt(data.puente.puerto) : "—"}` +
+    ` · mapa de cartas ${data.mapa_cartas && data.mapa_cartas.cargado ? "cargado (" + fmt(data.mapa_cartas.codigos) + " códigos)" : "sin cargar"}` +
+    ` · totales: ${fmt(ing.paquetes)} paquetes · ${fmt(ing.excepciones)} excepciones</span></p>`;
+  if (!dispositivos.length) {
+    html += '<p class="vacio">Sin pantallas conectadas ahora. Cuando una app se conecte por el puente CC, aparece aquí.</p>';
+  }
+  html += dispositivos.map(d => {
+    const g = d.ingesta || null;
+    const verde = d.last_packet_hace_s !== null && d.last_packet_hace_s !== undefined && d.last_packet_hace_s <= 60;
+    const punto = !d.conectado ? "apagado" : verde ? "parpadea" : "fuera";
+    const estado = !d.conectado ? "desconectado" : verde ? "llegan paquetes" : "conectado, sin paquetes >60 s";
+    let fila = `<div class="fila"><span class="punto ${punto}"></span><div class="crece">` +
+      `<span class="nombre">${esc(d.device_id)}</span> ` +
+      (g && g.letra ? `<span class="letra">${esc(g.letra)}</span> ` : "") +
+      `<span class="detalle">${esc(estado)}` +
+      (g && g.table !== null && g.table !== undefined ? ` · mesa nº ${fmt(g.table)}` : "") +
+      (g && g.table_key ? ` · huella ${esc(g.table_key)}` : "") +
+      (d.game_type ? ` · ${esc(d.game_type)}` : "") +
+      (d.working_mode ? ` · ${esc(d.working_mode)}` : "") +
+      `</span>` +
+      `<div class="detalle"><span class="num">${fmt(d.packets)} paquetes recibidos</span> · ` +
+      `<span class="num">${fmt(d.pings)} pings</span> · ` +
+      `<span class="num">${fmt(d.scactions)} consejos enviados</span> · ` +
+      `último paquete hace ${fmt(d.last_packet_hace_s)} s</div>`;
+    if (g === null) {
+      fila += `<div class="detalle">Sin datos de juego todavía: la pantalla está conectada pero no ha mandado paquetes de juego.</div>`;
+    } else {
+      fila += `<div class="detalle"><span class="num">${fmt(g.eventos_aplicados)} eventos aplicados</span> · ` +
+        `<span class="num">${fmt(g.descartados)} descartados</span>` +
+        (g.snapshot_sent ? ` · <span class="chip aplicada">snapshot enviado</span>`
+                         : ` · <span class="chip pendiente">snapshot sin enviar</span>`) +
+        (g.cartas_pendientes_codec > 0 ? ` · <span class="chip pendiente">${fmt(g.cartas_pendientes_codec)} cartas pendientes por el mapa</span>` : "") +
+        `</div>`;
+      const pendientes = [];
+      if (g.cartas_pendientes_ahora && g.cartas_pendientes_ahora.hero_cards) pendientes.push("hero_cards");
+      if (g.cartas_pendientes_ahora && g.cartas_pendientes_ahora.board) pendientes.push("board");
+      if (pendientes.length)
+        fila += `<div class="detalle">Pendiente por el mapa ahora: ${esc(pendientes.join(", "))}.</div>`;
+      fila += `<div class="detalle">Última aplicación hace ${fmt(haceSeg(g.last_applied_at))} s · último rechazo hace ${fmt(haceSeg(g.last_rejected_at))} s</div>`;
+      const motivos = Object.entries(g.descartados_por_motivo || {});
+      if (motivos.length)
+        fila += `<div class="detalle">Descartes por motivo: ` + motivos.map(([m, n]) =>
+          `<span class="chip">${esc(m)}: ${fmt(n)}</span>`).join(" ") + `</div>`;
+      const tipos = Object.entries(g.sent_by_type || {});
+      if (tipos.length)
+        fila += `<div class="detalle">Aplicados por tipo: ` + tipos.map(([t, n]) =>
+          `${esc(t)} ${fmt(n)}`).join(" · ") + `</div>`;
+      (g.ultimos_descartes || []).forEach(x => {
+        fila += `<div class="detalle">Descarte: ${esc(x.packet_id || "—")} — ${esc(x.reason || "—")}</div>`;
+      });
+      (g.warnings || []).forEach(w => {
+        fila += `<div class="detalle">Aviso: ${esc(w)}</div>`;
+      });
+    }
+    return fila + `</div></div>`;
+  }).join("");
+  zona.innerHTML = html;
+}
+
+// Al abrir/cerrar la tarjeta arranca o se detiene el refresco
+// (el toggle genérico de [data-card] ya cambió la clase).
+$("#cc-card > .card-head").addEventListener("click", () => {
+  if (ccAbierta()) arrancarCcEstado(); else pararCcEstado();
 });
 
 /* ---------- estadísticas ---------- */
@@ -785,8 +936,9 @@ $("#perfil-guardar").addEventListener("click", async () => {
 /* ---------- refresco ---------- */
 async function refrescar() {
   // Al salir de la sección Mesa se detiene por completo el
-  // refresco de cartas en vivo (tráfico CERO fuera de la vista).
-  if (vistaActual !== "mesa") pararVivo();
+  // refresco de cartas en vivo y del estado CC (tráfico CERO
+  // fuera de la vista).
+  if (vistaActual !== "mesa") { pararVivo(); pararCcEstado(); }
   try {
     if (vistaActual === "conectados") await cargarConectados();
     else if (vistaActual === "usuarios") await cargarUsuarios();
@@ -794,6 +946,7 @@ async function refrescar() {
       if (!usuariosCache.length) await cargarUsuarios();
       await cargarMesas();
       await cargarMesasActivas();
+      arrancarCcEstado();
     } else if (vistaActual === "estadisticas") await cargarEstadisticas();
     else if (vistaActual === "perfil") await cargarPerfil();
     else if (vistaActual === "actualizacion") await cargarActualizacion();

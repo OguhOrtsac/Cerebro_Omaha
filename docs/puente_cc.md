@@ -392,3 +392,44 @@ mano PLO5 completa más descartes, y sin mapa de cartas (las cartas
 pendientes se cuentan); el endpoint con sesión (200, contadores
 correctos, sin cartas) y sin sesión (401); `/salud` con los
 agregados sin identificadores y sin puente (ceros, sin fallar).
+Dos tests más fijan la forma que lee la tarjeta del panel: todos
+los campos que muestra (incluidos `snapshot_sent`, `warnings`,
+`table`, `mesa_creada` y el `reason` de cada descarte) y el caso
+de solo login + ping sin paquetes (`ingesta` nula, último paquete
+nulo). La lógica de presentación de la tarjeta (solo
+dispositivos conectados; mesas en dos grupos) se verifica con
+node sobre las funciones puras de `panel.html`, no con la suite
+de Python.
+
+### La tarjeta del panel («Puente CC — datos en vivo»)
+
+En `panel.html`, sección «Mesa», junto a «Mesas activas», la
+tarjeta consulta `GET /panel/api/admin/cc-estado` cada 5 s **solo
+mientras está abierta y la página está en primer plano** (mismo
+patrón que la vista de cartas en vivo: arranca al entrar a la
+sección Mesa, se detiene al salir, al cerrar la tarjeta o al
+ocultar la página; tráfico cero fuera de la vista). **Solo lo
+vivo: muestra únicamente los dispositivos conectados ahora mismo**
+— una pantalla que se desconecta desaparece de la lista (su
+historial queda en el servidor) — y por dispositivo un semáforo
+(verde parpadeando si llegaron paquetes en los últimos 60 s, rojo
+si está conectado pero lleva más de 60 s sin paquetes), su letra,
+la mesa nº y la huella en la que está sentada ahora, paquetes
+recibidos, pings y consejos enviados, eventos aplicados y
+descartados con su motivo, los últimos descartes con `packet_id`
+y motivo, si el snapshot ya se envió, las cartas pendientes por
+falta del mapa, y la última vez de paquete, aplicación y rechazo.
+Arriba, los totales globales (paquetes y excepciones) y si el mapa
+de cartas está cargado. La tarjeta **no lista mesas**: solo dice
+en qué mesa está cada pantalla conectada. **Nunca muestra valores
+de cartas ni datos del juego** (sin apuestas, bote ni stacks):
+solo contadores, motivos y tiempos, igual que el endpoint, que ya
+los garantiza sin cartas.
+
+La vista «Mesas activas» cambió en la misma línea (solo
+presentación, ninguna mesa se borra): ahora separa arriba **«En
+vivo ahora»** (mano en curso, punto verde parpadeando) y debajo
+**«Sin mano en curso»** (punto gris, sin alarmar), con chip
+«prueba» en las mesas cuyo nombre dice «Mesa de prueba» — el
+servidor no trae otra marca de prueba. Así las mesas creadas sin
+mano no se mezclan con las que están jugando.
