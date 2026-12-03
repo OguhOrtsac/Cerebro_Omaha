@@ -280,6 +280,13 @@ class TestContadoresPuente(unittest.TestCase):
             pkg_type, data = apk.recv()
             self.assertEqual(pkg_type, SC_ACTION)
             self.assertEqual(parse_scaction(data)["type"], 2)  # CHECK
+            # El paquete se procesa en el hilo del puente: se espera
+            # a verlo contado antes de afirmar (como en la prueba
+            # de reconexión). Sin esto la lectura es una carrera:
+            # en la caja de 1 vCPU el contador salía 0.
+            self.assertTrue(_esperar_hasta(
+                lambda: self.bridge.stats()["totales"]["packets"]
+                == 1))
             stats = self.bridge.stats()
             self.assertTrue(stats["activo"])
             self.assertIsNotNone(stats["desde"])
@@ -547,6 +554,82 @@ class TestContadoresIngesta(unittest.TestCase):
         self.assertFalse(stats["codec_configurado"])
         self.assertTrue(stats["codec_faltantes"] > 0)
 
+    def test_sin_mapeo_por_packetid_agrega_distintos(self):
+        """La lista de PacketIds sin mapeo: distintos con su
+        conteo (en los últimos 50 descartes). Solo nombres de
+        PacketId y conteos, nunca valores de carta."""
+        aplicados = []
+
+        def falso_apply(device_id, event):
+            aplicados.append(event)
+            return {"ok": True, "applied": True, "table": 5,
+                    "letra": "A", "table_key": 101}
+
+        translator = CcTranslator(device_id="jugador1",
+                                  apply=falso_apply,
+                                  card_codec=PppCardCodec())
+        for i, pid in enumerate(("HeartBeatRSP", "HeartBeatRSP",
+                                 "ShowMyCardBRC", "UserLoginREQ",
+                                 "RoomInfoV2")):
+            translator.feed_packet(paquete_cspacket(
+                rec("u-%d" % i, pid, {})))
+        stats = translator.stats()
+        # HeartBeatRSP ya no es "sin mapeo": es latido explícito
+        # (plegado de la captura 120 s), así que no entra en la lista.
+        self.assertEqual(stats["sin_mapeo_por_packetid"],
+                         {"RoomInfoV2": 1,
+                          "ShowMyCardBRC": 1, "UserLoginREQ": 1},
+                         stats)
+        self.assertEqual(stats["descartados_por_motivo"],
+                         {"packetid_sin_mapeo": 3, "latido": 2}, stats)
+        self.assertEqual(aplicados, [])
+
+    def test_sin_mapeo_vacio_cuando_todo_esta_mapeado(self):
+        """Sin descartes sin mapeo, la lista viene vacía (no un
+        null): la tarjeta no muestra la sección."""
+        for registro in mano_plo5_legal():
+            feed_server._cc_ingest_packet(
+                "jugador1", paquete_cspacket(registro))
+        stats = feed_server._CC_TRANSLATORS["jugador1"].stats()
+        self.assertEqual(stats["descartados"], 0, stats)
+        self.assertEqual(stats["sin_mapeo_por_packetid"], {}, stats)
+
+    def test_descarte_imprime_una_linea_por_motivo_en_journal(self):
+        """Cada motivo de descarte imprime una sola línea en el
+        journal (una vez por motivo y dispositivo): el segundo
+        descarte del mismo motivo no vuelve a imprimir."""
+        import contextlib
+        aplicados = []
+
+        def falso_apply(device_id, event):
+            aplicados.append(event)
+            return {"ok": True, "applied": True, "table": 5,
+                    "letra": "A", "table_key": 101}
+
+        translator = CcTranslator(device_id="jugador1",
+                                  apply=falso_apply,
+                                  card_codec=PppCardCodec())
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            translator.feed_packet(paquete_cspacket(
+                rec("j-1", "HeartBeatRSP", {})))
+            translator.feed_packet(paquete_cspacket(
+                rec("j-2", "HeartBeatRSP", {})))
+            translator.feed_packet(paquete_cspacket(
+                rec("j-3", "ShowMyCardBRC", {})))
+            translator.feed_packet(paquete_cspacket(
+                rec("j-4", "ActionNotifyBRC", {"seatid": 1},
+                    direction="ClientToServer")))
+        salida = buf.getvalue()
+        # Latido y sin-mapeo son motivos distintos: cada uno imprime
+        # una sola línea aunque se repita el descarte. (La línea de
+        # latido trae la palabra dos veces — motivo y motivo en el
+        # texto — así que se cuenta "descarte latido".)
+        self.assertEqual(salida.count("descarte latido"), 1, salida)
+        self.assertEqual(salida.count("packetid_sin_mapeo"), 1, salida)
+        self.assertEqual(salida.count("eco_cliente_servidor"), 1, salida)
+        self.assertIn("HeartBeatRSP", salida)
+
 
 class TestEndpointCcEstado(unittest.TestCase):
     """GET /panel/api/admin/cc-estado y GET /salud, por el camino
@@ -800,6 +883,8 @@ class TestEndpointCcEstado(unittest.TestCase):
         self.assertEqual(
             ing["ultimos_descartes"][0]["packet_id"],
             "PokerBrosRoomInfo", ing)
+        self.assertEqual(ing["sin_mapeo_por_packetid"],
+                         {"PokerBrosRoomInfo": 1}, ing)
         self.assertEqual(ing["cartas_pendientes_codec"], 0, ing)
         self.assertFalse(ing["cartas_pendientes_ahora"]["hero_cards"])
         self.assertIsNotNone(ing["last_applied_at"])
@@ -844,6 +929,7 @@ class TestEndpointCcEstado(unittest.TestCase):
         for clave in ("paquetes", "registros", "eventos_aplicados",
                       "sent_by_type", "descartados",
                       "descartados_por_motivo", "ultimos_descartes",
+                      "sin_mapeo_por_packetid",
                       "cartas_pendientes_codec",
                       "cartas_pendientes_ahora", "last_applied_at",
                       "last_rejected_at", "snapshot_sent",
@@ -855,6 +941,10 @@ class TestEndpointCcEstado(unittest.TestCase):
         self.assertIsInstance(ing["sent_by_type"], dict)
         self.assertIsInstance(ing["descartados_por_motivo"], dict)
         self.assertIsInstance(ing["ultimos_descartes"], list)
+        self.assertIsInstance(ing["sin_mapeo_por_packetid"], dict)
+        for pid, n in ing["sin_mapeo_por_packetid"].items():
+            self.assertIsInstance(pid, str)
+            self.assertIsInstance(n, int)
         for d in ing["ultimos_descartes"]:
             self.assertIsInstance(d["packet_id"], str)
             self.assertIsInstance(d["reason"], str)
@@ -875,6 +965,12 @@ class TestEndpointCcEstado(unittest.TestCase):
         try:
             apk.login("jugador1")
             apk.ping()
+            # El ping se procesa en el hilo del puente y el Fuel se
+            # manda ANTES de contar: se espera a verlo contado antes
+            # de leer el estado, o la lectura es una carrera (en la
+            # caja de 1 vCPU salía pings 0).
+            self.assertTrue(_esperar_hasta(
+                lambda: self.bridge.stats()["totales"]["pings"] == 1))
             status, cuerpo = self._call_get_admin(
                 "/panel/api/admin/cc-estado")
             self.assertEqual(status, 200, cuerpo)

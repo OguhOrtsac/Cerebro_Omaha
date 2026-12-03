@@ -45,8 +45,10 @@ TRADUCCIÓN: portada de la del alimentador del laboratorio
      TableStatus posterior solo actualiza la caché de asientos.
   6. hero_cards va ANTES de la primera acción del héroe: las
      acciones del héroe que lleguen antes se RETIENEN.
-  7. Solo se traducen registros ServerToClient (o sin dirección):
-     los ClientToServer son eco y se registran como no traducidos.
+  7. Dirección: el contenido de mesa gana sobre ClientToServer —
+     un registro de mesa con Json se procesa aunque venga como
+     ClientToServer; el eco y las notificaciones/estadísticas como
+     ClientToServer se descartan (ver TABLE_STATE_PACKET_IDS).
   8. Registros de salas que no sean PPP (PacketId sin mapeo en la
      tabla) se descartan con registro, sin romper el flujo.
 
@@ -247,11 +249,13 @@ def build_snapshot_event(*, table, session, seq, source_screen, seats,
     if roomid is not None:
         ev["table_key"] = roomid
     if tid is not None:
-        if isinstance(tid, bool) or not isinstance(tid, int) or tid <= 0:
+        tid = _code_int(tid)
+        if tid is None or tid <= 0:
             raise IngestError(f"tid debe ser un entero positivo: {tid!r}")
         ev["tid"] = tid
     if num_seats is not None:
-        if isinstance(num_seats, bool) or num_seats not in (5, 6, 7):
+        num_seats = _code_int(num_seats)
+        if num_seats not in (5, 6, 7):
             raise IngestError(
                 f"num_seats debe ser 5, 6 o 7: {num_seats!r}")
         ev["num_seats"] = num_seats
@@ -536,20 +540,132 @@ ACTION_MAP_NAME = {
 CARD_INT_KEYS = ("card1", "card2", "card3", "card4", "card5", "card6",
                  "defaultCard")
 
+# PacketIds con contenido de mesa (actualizan estado o emiten eventos
+# del contrato): su contenido gana sobre la dirección — un registro
+# de mesa con Json se procesa aunque venga como ClientToServer. Los
+# de notificación/estadística y los sin mapeo siguen siendo eco
+# cuando vienen como ClientToServer.
+TABLE_STATE_PACKET_IDS = frozenset({
+    "RoomInfo", "ClubRoomInfo", "TableStatus", "TableStatusBroadcast",
+    "DealerInfoRSP", "HandCardRSP", "RoundStartBRC", "ActionBRC",
+    "WinnerRSP", "BombPotStartBRC", "HandsInfo", "AnteBRC"})
+
+# PacketIds sin evento del contrato: motivo explícito de descarte.
+# (Captura 120 s 2026-12-02: 0/293 sin Json; RoomInfo/TableStatus 0;
+# HeartBeat Json {} vacío; ClubRoomRSP es la lista de salas del club.)
+# Sin este mapa, todos caían en packetid_sin_mapeo y tapaban la lista
+# que decide el arreglo del traductor. Los REQ de este grupo que
+# lleguen como ClientToServer se descartan antes, como eco.
+EXPLICIT_DISCARD = {
+    # Club/lobby: listas y consultas de club, no estado de mesa.
+    "ClubRoomREQ": "club/lobby, no es estado de mesa",
+    "ClubRoomRSP": "club/lobby, no es estado de mesa",
+    "ClubActivityInfoREQ": "club/lobby, no es estado de mesa",
+    "ClubActivityInfoRSP": "club/lobby, no es estado de mesa",
+    "ClubStormInfoREQ": "club/lobby, no es estado de mesa",
+    "ClubStormInfoRSP": "club/lobby, no es estado de mesa",
+    "CheckUserRoomREQ": "club/lobby, no es estado de mesa",
+    "CheckUserRoomRSP": "club/lobby, no es estado de mesa",
+    "ReportGPS": "club/lobby, no es estado de mesa",
+    # Latido: Json {} vacío, sin estado de juego (captura d5).
+    "HeartBeatREQ": "latido, sin estado de juego",
+    "HeartBeatRSP": "latido, sin estado de juego",
+    # Fichas devueltas al asiento, sin evento del contrato.
+    # Muestra viva: {"seatid": 2, "chips": 150} (§2.3: seatid int,
+    # chips long). No se ajustan los stacks: no se sabe cuándo se
+    # devuelven respecto a las acciones de la mano.
+    "ChipsBackBRC": "fichas devueltas al asiento, sin evento del contrato",
+    # Json no visto en la captura (PENDING-SAMPLE): sin handler.
+    # En cuanto llegue la muestra, aquí se decide handler o descarte.
+    "ZoomFoldBRC": "sin muestra de Json en la captura (PENDING-SAMPLE)",
+    "MultipleTableHoldCardRSP":
+        "sin muestra de Json en la captura (PENDING-SAMPLE)",
+    "SquidMarkInfoBRC":
+        "sin muestra de Json en la captura (PENDING-SAMPLE)",
+    "RoundHintMultipleTableRSP":
+        "sin muestra de Json en la captura (PENDING-SAMPLE)",
+    "ShowHandRSP": "sin muestra de Json en la captura (PENDING-SAMPLE)",
+    "ShowStraddleRSP":
+        "sin muestra de Json en la captura (PENDING-SAMPLE)",
+    "RiskNotifyBRC": "sin muestra de Json en la captura (PENDING-SAMPLE)",
+    "RunItMultiTimesAcceptRSP":
+        "sin muestra de Json en la captura (PENDING-SAMPLE)",
+    "RiskEndBRC": "sin muestra de Json en la captura (PENDING-SAMPLE)",
+    "RebuyNotifyRSP": "sin muestra de Json en la captura (PENDING-SAMPLE)",
+    "WaitListInfoBRC":
+        "sin muestra de Json en la captura (PENDING-SAMPLE)",
+}
+
 
 def _as_int(value):
-    """Un valor a int, o None si no es numérico."""
+    """Un valor a int, o None si no es numérico. El JSON de
+    protobuf renderiza los int64 como strings ("20"), así que
+    las strings numéricas también valen (con o sin decimales
+    enteros, como "20.0")."""
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
         return value
     if isinstance(value, float) and value.is_integer():
         return int(value)
+    if isinstance(value, str):
+        texto = value.strip()
+        if not texto:
+            return None
+        try:
+            return int(texto)
+        except ValueError:
+            pass
+        try:
+            num = float(texto)
+        except ValueError:
+            return None
+        if num.is_integer():
+            return int(num)
     return None
 
 
 def _as_str(value):
     return value if isinstance(value, str) and value else None
+
+
+def _code_int(value):
+    """Un código de carta/board (o tid/num_seats/roomid) a int, o
+    None si no es numérico. Misma semántica que _as_int (que la PR
+    #14 dejó aceptando strings numéricas), como helper aparte para
+    no tocar _as_int: tras la fusión se puede unificar."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        texto = value.strip()
+        if not texto:
+            return None
+        try:
+            return int(texto)
+        except ValueError:
+            pass
+        try:
+            num = float(texto)
+        except ValueError:
+            return None
+        if num.is_integer():
+            return int(num)
+    return None
+
+
+def _as_id(value):
+    """Un id (gameid/hand_id) a string, o None. Acepta string no
+    vacía o int positivo (que se pasa a string)."""
+    if isinstance(value, str) and value:
+        return value
+    if isinstance(value, int) and not isinstance(value, bool) \
+            and value > 0:
+        return str(value)
+    return None
 
 
 def _stage_to_street(stage):
@@ -673,6 +789,21 @@ def _motivo_descarte(reason):
         return "receptor_rechazo"
     if "error al aplicar el evento" in r:
         return "error_aplicar"
+    # Plegado de la captura 120 s (2026-12-02): van ANTES que los
+    # motivos viejos con los que chocarían ("roster sin snapshot"
+    # contiene "sin snapshot previo", que es "sin_snapshot").
+    if "club/lobby" in r:
+        return "club_lobby"
+    if "latido, sin estado de juego" in r:
+        return "latido"
+    if "PENDING-SAMPLE" in r:
+        return "pendiente_muestra"
+    if "fichas devueltas" in r:
+        return "chips_devueltas"
+    if "roster sin snapshot" in r:
+        return "roster_sin_snapshot"
+    if "roster sin evento" in r:
+        return "roster_sin_evento"
     if r.startswith("ActionType") or "actionType" in r:
         return "actiontype_sin_mapeo"
     if "no es JSON de tráfico" in r:
@@ -725,6 +856,42 @@ def _motivo_descarte(reason):
     return "otro"
 
 
+def _to_camel(key):
+    """Una clave snake_case ('action_type') -> camelCase ('actionType').
+
+    El Json de toLogString trae los nombres de campo del proto
+    (snake_case); el traductor se escribió con los nombres Java
+    (camelCase) del informe PPP-focus §2. Sin normalizar, las
+    claves de varias palabras no se leen: la captura de 120 s
+    (2026-12-02) lo probó — un ActionBRC vivo con 'action_type'
+    se descartaba con 'actionType sin valor numérico', y un
+    RoomInfo/TableStatus vivos no construirían snapshot (seatNum,
+    gameMode, handChips, isSeeCard... todos snake_case en vivo).
+    Las claves sin '_' quedan tal cual; si ya existe la forma
+    camelCase, esa manda (no se pisa).
+    """
+    if "_" not in key:
+        return key
+    partes = key.split("_")
+    return partes[0] + "".join(p.capitalize() for p in partes[1:])
+
+
+def _normalize_keys(obj):
+    """Normaliza las claves de un Json (recursivo): dicts y listas
+    de dicts. Los valores no se tocan (los códigos de carta y los
+    montos siguen siendo ints)."""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            nuevo = _to_camel(k) if isinstance(k, str) else k
+            if nuevo not in out:
+                out[nuevo] = _normalize_keys(v)
+        return out
+    if isinstance(obj, list):
+        return [_normalize_keys(x) for x in obj]
+    return obj
+
+
 class _Record:
     """Un registro de tráfico PPP, con la forma que el traductor
     espera (la misma que PppRecord del laboratorio, sin el log)."""
@@ -740,7 +907,12 @@ class _Record:
         direction = raw.get("PacketDirection")
         self.direction = direction if isinstance(direction, str) else None
         js = raw.get("Json")
-        self.json = js if isinstance(js, dict) else None
+        # El Json vivo viene en snake_case (nombres del proto); se
+        # normaliza a camelCase (nombres Java del informe §2), que
+        # es lo que leen los handlers y el fallback. Sin esto, un
+        # ActionBRC vivo ('action_type') no se lee (captura 120 s,
+        # 2026-12-02). Las claves de una palabra no cambian.
+        self.json = _normalize_keys(js) if isinstance(js, dict) else None
         self.has_json = isinstance(self.json, dict)
         self.line_no = line_no
 
@@ -926,6 +1098,25 @@ class CcTranslator:
                 "reason": str(exc)})
         return self.sent - before
 
+    def _sin_mapeo_por_packetid(self):
+        """PacketIds sin mapeo, con su conteo, en los últimos 50
+        descartes (self.untranslated está capada a 50): la lista
+        que decide el arreglo del traductor — si RoomInfo/
+        TableStatus/DealerInfoRSP llegan con otro nombre, aparecen
+        aquí. Solo nombres de PacketId y conteos, nunca valores de
+        carta ni datos de juego."""
+        conteo = {}
+        for entry in self.untranslated:
+            if _motivo_descarte(entry.get("reason") or "") \
+                    != "packetid_sin_mapeo":
+                continue
+            pid = entry.get("packet_id")
+            if not isinstance(pid, str) or not pid:
+                continue
+            conteo[pid] = conteo.get(pid, 0) + 1
+        return dict(sorted(conteo.items(),
+                           key=lambda kv: (-kv[1], kv[0])))
+
     def stats(self):
         """Resumen de la traducción (como el del alimentador).
 
@@ -957,6 +1148,8 @@ class CcTranslator:
                 "descartados": self.counts["descartados"],
                 "descartados_por_motivo": dict(
                     self.counts["descartados_por_motivo"]),
+                "sin_mapeo_por_packetid":
+                    self._sin_mapeo_por_packetid(),
                 "cartas_pendientes_codec":
                     self.counts["cartas_pendientes_codec"],
                 "cartas_pendientes_ahora": {
@@ -1052,7 +1245,10 @@ class CcTranslator:
     def _register_untranslated(self, entry):
         """Un descarte: a la lista (capada a los últimos 50) y al
         contador por motivo. La lista no crece sin límite: el
-        diagnóstico en vivo lee los contadores, no el historial."""
+        diagnóstico en vivo lee los contadores, no el historial.
+        Cada motivo imprime además una sola línea en el journal
+        (una vez por motivo y dispositivo), para que el journal
+        diga cuál es la causa sin ensuciarse por paquete."""
         self.untranslated.append(entry)
         if len(self.untranslated) > 50:
             del self.untranslated[:-50]
@@ -1061,6 +1257,11 @@ class CcTranslator:
         bucket = self.counts["descartados_por_motivo"]
         bucket[motivo] = bucket.get(motivo, 0) + 1
         self.last_rejected_at = _iso_now()
+        self._log_once(
+            "descarte_%s" % motivo,
+            "CC ingest: descarte %s de %s: %s (%s)"
+            % (motivo, self.device_id, entry.get("packet_id"),
+               entry.get("reason") or ""))
 
     def _note_codec_pending(self, what):
         """Una hero_cards/board retenida por falta del mapa de
@@ -1083,21 +1284,57 @@ class CcTranslator:
         if msg not in self.warnings:
             self.warnings.append(msg)
 
+    def _log_packetdata_shape(self, record):
+        """Registra la forma del PacketData de un registro sin Json
+        (una línea por PacketId): el PacketData es base64 opaco y
+        no se decodifica aquí; solo se deja visible su forma para
+        decidir si hace falta el esquema PPP."""
+        raw = record.raw.get("PacketData")
+        if isinstance(raw, str):
+            if raw.isprintable():
+                forma = "PacketData string len=%d inicio='%s'" % (
+                    len(raw), raw[:80])
+            else:
+                forma = "PacketData string len=%d (no imprimible)" \
+                    % len(raw)
+        elif isinstance(raw, bytes):
+            forma = "PacketData bytes len=%d inicio=%s" % (
+                len(raw), raw[:16].hex())
+        else:
+            forma = "sin PacketData"
+        self._log_once(
+            "packetdata_forma_%s" % (record.packet_id_short or "vacio"),
+            "CC ingest: registro %s de %s sin Json: %s"
+            % (record.packet_id_short, self.device_id, forma))
+
     # ---------------------------------------------------------- despacho
     def translate_record(self, record):
         """Traduce UN registro (o lo registra como no traducido)."""
         if not isinstance(record, _Record):
             raise IngestError("se esperaba un _Record")
         short = record.packet_id_short
-        # Solo ServerToClient (o sin dirección): ClientToServer es eco.
-        if record.direction == "ClientToServer":
+        # El contenido de mesa gana sobre la dirección: un registro
+        # de mesa con Json se procesa aunque venga como
+        # ClientToServer; el eco y las notificaciones siguen
+        # descartándose.
+        if record.direction == "ClientToServer" and not (
+                short in TABLE_STATE_PACKET_IDS and record.has_json):
             self._skip(record, "dirección ClientToServer (eco de lo "
                        "enviado, no es estado de mesa)")
             return
         if not record.has_json or not isinstance(record.json, dict):
+            self._log_packetdata_shape(record)
             self._skip(record, "sin Json parseado (solo PacketData base64)")
             return
         js = record.json
+        # Descarte explícito con motivo (captura 120 s 2026-12-02):
+        # estos PacketIds no tienen evento del contrato y no van a
+        # packetid_sin_mapeo. Va ANTES del fallback: un ClubRoomRSP
+        # (info[] con "ante" de sala) se encaminaba mal a _on_ante.
+        motivo = EXPLICIT_DISCARD.get(short)
+        if motivo is not None:
+            self._skip(record, "%s: %s" % (short, motivo))
+            return
         handler = {
             "RoomInfo": self._on_room_info,
             "ClubRoomInfo": self._on_room_info,
@@ -1111,19 +1348,144 @@ class CcTranslator:
             "WinnerRSP": self._on_winner,
             "BombPotStartBRC": self._on_bomb_pot_start,
             "HandsInfo": self._on_hands_info,
+            "HandsInfoRSP": self._on_hands_info_rsp,
             "RoundOverBRC": self._on_round_over,
             "RoundVpipBRC": self._on_stats,
             "GameDataRSP": self._on_stats,
             "AnteBRC": self._on_ante,
             "AddonBRC": self._on_addon,
             "BlindStatusBRC": self._on_blind_status,
+            "SitDownBRC": self._on_roster,
+            "StandUpBRC": self._on_roster,
+            "OtherLeaveRoomBRC": self._on_roster,
         }.get(short)
         if handler is None:
-            self._skip(record, "PacketId " + repr(short) + " sin mapeo en "
-                       "la tabla §4.1 del informe PPP-focus (sala que no "
-                       "es PPP o paquete no de mesa)")
-            return
+            routed = self._fallback_route(record, js)
+            if routed is None:
+                self._skip(record, "PacketId " + repr(short) + " sin mapeo "
+                           "en la tabla §4.1 del informe PPP-focus (sala "
+                           "que no es PPP o paquete no de mesa)")
+                return
+            handler, js = routed
         handler(record, js)
+
+    def _fallback_route(self, record, js):
+        """Encamina por contenido un PacketId sin mapeo directo.
+
+        Si el Json trae los campos de un mensaje de mesa conocido,
+        se encamina a su handler aunque el PacketId sea otro (alias
+        de versión, p. ej. ``RoomInfoV2`` o ``TableStatusRSP``, o un
+        ``RSP`` sin mapear). Solo se encamina cuando la forma es
+        inequívoca; si no, None (el registro se descarta con
+        ``packetid_sin_mapeo`` como antes). Devuelve
+        (handler, js_normalizado) o None.
+
+        Reglas (cada una exige los campos que definen al mensaje
+        en el informe PPP-focus §2/§4.1):
+
+        * ``info`` lista de manos (``id`` + ``kRound``) ->
+          ``_on_hands_info_rsp``; ``info`` lista con ``ante`` ->
+          ``_on_ante``.
+        * ``roomid`` + ``seatNum`` + ``gameMode`` -> RoomInfo.
+        * lista ``seat`` de asientos (o bajo ``info``) ->
+          TableStatus.
+        * ``bigBlind`` + (``dealer`` o ``smallBlind``) ->
+          DealerInfo.
+        * claves ``card1``..``card6`` del héroe, sin ``seatid`` ni
+          ``uid`` (una carta mostrada de otro asiento, como
+          ``ShowMyCardBRC``, no es ``hero_cards``) -> HandCard.
+        * ``stage`` + ``board`` (o ``card``, cartas nuevas de la
+          calle, como ``CRoundRD``) -> RoundStart (con ``card`` ->
+          ``board`` y ``secondBoardCard`` -> ``secondBoard``).
+        * ``seatid`` + (``actionType`` o ``type``, como
+          ``ActionRD``) + ``chips``, sin ``player`` (un
+          ``SeatStatus`` no es una acción) -> Action.
+        * lista ``winner`` (o ``winners``) -> Winner.
+        * ``bombpotTimes`` + ``handCard`` -> BombPotStart.
+        * ``id`` + ``kRound`` -> HandsInfo.
+        """
+        # HandsInfoRSP bajo otro nombre: info[] de manos.
+        info = js.get("info")
+        if isinstance(info, list) and info:
+            if any(isinstance(i, dict)
+                   and isinstance(i.get("id"), str)
+                   and isinstance(i.get("kRound"), list) for i in info):
+                return self._on_hands_info_rsp, js
+            # Ante: la entrada trae "ante" Y "seatid" (es lo que lee
+            # _on_ante). Sin seatid, un info[] con "ante" de sala
+            # (ClubRoomRSP: la ante de la sala) se encaminaba mal
+            # a _on_ante (captura 120 s 2026-12-02).
+            if any(isinstance(i, dict) and "ante" in i
+                   and i.get("seatid") is not None for i in info):
+                return self._on_ante, js
+        # RoomInfo bajo otro nombre (RoomInfoV2, RoomInfoRSP, ...).
+        if _as_int(js.get("roomid")) is not None \
+                and _as_int(js.get("seatNum")) is not None \
+                and js.get("gameMode") is not None:
+            return self._on_room_info, js
+        # TableStatus bajo otro nombre: lista «seat» de asientos
+        # (o bajo «info», como TableStatusBroadcast).
+        mesa = js
+        if not isinstance(mesa.get("seat"), list) \
+                and isinstance(mesa.get("info"), dict) \
+                and isinstance(mesa["info"].get("seat"), list):
+            mesa = mesa["info"]
+        asientos = mesa.get("seat")
+        if isinstance(asientos, list) and asientos and any(
+                isinstance(s, dict) and s.get("seatid") is not None
+                for s in asientos):
+            return self._on_table_status, mesa
+        # DealerInfo bajo otro nombre (DealerInfo sin RSP, ...).
+        if _as_int(js.get("bigBlind")) is not None \
+                and (js.get("dealer") is not None
+                     or js.get("smallBlind") is not None):
+            return self._on_dealer_info, js
+        # HandCard bajo otro nombre: card1..card6 del héroe.
+        if any(isinstance(js.get(k), int) and js.get(k) != 0
+               for k in CARD_INT_KEYS) \
+                and js.get("seatid") is None and js.get("uid") is None:
+            return self._on_hand_card, js
+        # RoundStart / CRoundRD bajo otro nombre: stage + board (o
+        # card, cartas nuevas de la calle).
+        if js.get("stage") is not None and (
+                isinstance(js.get("board"), list)
+                or isinstance(js.get("card"), list)):
+            normal = dict(js)
+            if "board" not in normal and isinstance(js.get("card"),
+                                                     list):
+                normal["board"] = js["card"]
+            if "secondBoard" not in normal and isinstance(
+                    js.get("secondBoardCard"), list):
+                normal["secondBoard"] = js["secondBoardCard"]
+            return self._on_round_start, normal
+        # Action / ActionRD bajo otro nombre: seatid + tipo + chips.
+        if _as_int(js.get("seatid")) is not None \
+                and (js.get("actionType") is not None
+                     or js.get("type") is not None) \
+                and "chips" in js \
+                and not isinstance(js.get("player"), dict):
+            normal = dict(js)
+            if "actionType" not in normal:
+                normal["actionType"] = normal.get("type")
+            return self._on_action_brc, normal
+        # Winner bajo otro nombre: lista winner/winners.
+        if (isinstance(js.get("winner"), list) and js["winner"]) \
+                or (isinstance(js.get("winners"), list)
+                    and js["winners"]):
+            normal = dict(js)
+            if "winner" not in normal and isinstance(
+                    js.get("winners"), list):
+                normal["winner"] = js["winners"]
+            return self._on_winner, normal
+        # BombPotStart bajo otro nombre.
+        if js.get("bombpotTimes") is not None \
+                and isinstance(js.get("handCard"), dict):
+            return self._on_bomb_pot_start, js
+        # HandsInfo bajo otro nombre: una mano con id + kRound.
+        if isinstance(js.get("id"), str) and isinstance(
+                js.get("kRound"), list):
+            return self._on_hands_info, js
+        return None
 
     # ---------------------------------------------------------- snapshot
     def _build_descriptor(self):
@@ -1284,10 +1646,29 @@ class CcTranslator:
         en el siguiente RoomInfo/TableStatus/DealerInfoRSP (el seq
         hizo rollback, así que no se desincroniza).
         """
-        if self.snapshot_sent or self.room_info is None \
-                or self.table_status is None:
+        if self.snapshot_sent:
+            return False
+        if self.room_info is None:
+            self._log_once(
+                "snapshot_sin_roominfo",
+                "CC ingest: snapshot retenido de %s: falta RoomInfo "
+                "(aún no llega)" % self.device_id)
+            self._warn("snapshot retenido: falta RoomInfo")
+            return False
+        if self.table_status is None:
+            self._log_once(
+                "snapshot_sin_tablestatus",
+                "CC ingest: snapshot retenido de %s: falta "
+                "TableStatus (aún no llega)" % self.device_id)
+            self._warn("snapshot retenido: falta TableStatus")
             return False
         if not force and self.dealer_info is None:
+            self._log_once(
+                "snapshot_sin_dealerinfo",
+                "CC ingest: snapshot retenido de %s: falta "
+                "DealerInfoRSP (aún no llega; el snapshot espera "
+                "sb/bb)" % self.device_id)
+            self._warn("snapshot retenido: falta DealerInfoRSP")
             return False
         # El héroe se fija con el Uuid del primer registro; si ese
         # Uuid era 0 (gameData.uuid aún no asignado) o no es el uid
@@ -1326,9 +1707,9 @@ class CcTranslator:
         # (RoomInfo.roomid); el tid de TableStatus es la comprobación
         # en vivo y seatNum los asientos físicos de la mesa (5/6/7).
         # El clubid NO forma parte de la huella.
-        roomid = _as_int((self.room_info or {}).get("roomid"))
-        tid = _as_int((self.table_status or {}).get("tid"))
-        num_seats = _as_int((self.room_info or {}).get("seatNum"))
+        roomid = _code_int((self.room_info or {}).get("roomid"))
+        tid = _code_int((self.table_status or {}).get("tid"))
+        num_seats = _code_int((self.room_info or {}).get("seatNum"))
         if num_seats not in (5, 6, 7):
             num_seats = None
         ok = self._emit(build_snapshot_event, seats=seats,
@@ -1344,11 +1725,14 @@ class CcTranslator:
         # diff de RoundStartBRC (no se emite como evento de board).
         ts = self.table_status or {}
         if isinstance(ts.get("board"), list):
-            self.seen_board = [c for c in ts["board"]
-                               if isinstance(c, int)]
+            self.seen_board = [c for c in
+                               (_code_int(x) for x in ts["board"])
+                               if c is not None]
         if isinstance(ts.get("secondBoard"), list):
-            self.seen_second_board = [c for c in ts["secondBoard"]
-                                      if isinstance(c, int)]
+            self.seen_second_board = [c for c in
+                                      (_code_int(x)
+                                       for x in ts["secondBoard"])
+                                      if c is not None]
         return True
 
     # ---------------------------------------------------------- handlers
@@ -1362,7 +1746,7 @@ class CcTranslator:
             js = js["info"]
         first = self.table_status is None
         self.table_status = js
-        gameid = _as_str(js.get("gameid"))
+        gameid = _as_id(js.get("gameid"))
         if gameid:
             # Sobrescribe: cada TableStatus describe la mano actual.
             self.hand_id_candidates["table"] = gameid
@@ -1382,15 +1766,16 @@ class CcTranslator:
                 if self.hero_uid is not None \
                         and player.get("uid") == self.hero_uid \
                         and s.get("isSeeCard"):
-                    codes = [s.get(k) for k in CARD_INT_KEYS
-                             if isinstance(s.get(k), int) and s.get(k) != 0]
+                    codes = [c for c in
+                             (_code_int(s.get(k)) for k in CARD_INT_KEYS)
+                             if c is not None and c != 0]
                     if len(codes) >= 2:
                         self.pending_hero_cards = codes
         self._ensure_snapshot(force=False)
 
     def _on_dealer_info(self, record, js):
         self.dealer_info = js
-        gameid = _as_str(js.get("gameid"))
+        gameid = _as_id(js.get("gameid"))
         if gameid:
             # Sobrescribe: cada DealerInfoRSP abre SU mano.
             self.hand_id_candidates["dealer"] = gameid
@@ -1450,9 +1835,9 @@ class CcTranslator:
             bomb = self.pending_bomb
             self.pending_bomb = None
             handcard = bomb.get("handcard") or {}
-            codes = [handcard.get(k) for k in CARD_INT_KEYS
-                     if isinstance(handcard.get(k), int)
-                     and handcard.get(k) != 0]
+            codes = [c for c in
+                     (_code_int(handcard.get(k)) for k in CARD_INT_KEYS)
+                     if c is not None and c != 0]
             if codes:
                 self.pending_hero_cards = codes
                 self._emit_hero_cards(record)
@@ -1502,8 +1887,8 @@ class CcTranslator:
             self._skip(record, "HandCardRSP con canViewHand=false "
                        "(cartas del héroe no visibles)")
             return
-        codes = [js.get(k) for k in CARD_INT_KEYS
-                 if isinstance(js.get(k), int) and js.get(k) != 0]
+        codes = [c for c in (_code_int(js.get(k)) for k in CARD_INT_KEYS)
+                 if c is not None and c != 0]
         if len(codes) < 2:
             self._skip(record, "HandCardRSP sin cartas (card1..card6 "
                        "vacíos o en 0)")
@@ -1531,11 +1916,14 @@ class CcTranslator:
             # Preflop (stage 1) o complete (stage 5): no hay board nuevo;
             # se actualiza la línea base para el diff.
             if isinstance(js.get("board"), list):
-                self.seen_board = [c for c in js["board"]
-                                   if isinstance(c, int)]
+                self.seen_board = [c for c in
+                                   (_code_int(x) for x in js["board"])
+                                   if c is not None]
             if isinstance(js.get("secondBoard"), list):
-                self.seen_second_board = [c for c in js["secondBoard"]
-                                          if isinstance(c, int)]
+                self.seen_second_board = [c for c in
+                                          (_code_int(x)
+                                           for x in js["secondBoard"])
+                                          if c is not None]
             return
         if street in self.streets_emitted:
             self._skip(record, "board de %s duplicado (calle ya emitida "
@@ -1556,10 +1944,12 @@ class CcTranslator:
                 self._skip(record, "segundo board de %s inconsistente "
                            "(no da las cartas nuevas)" % street)
                 return
-        self.seen_board = [c for c in board if isinstance(c, int)] or new1
+        self.seen_board = [c for c in (_code_int(x) for x in board)
+                           if c is not None] or new1
         if second:
-            self.seen_second_board = [c for c in second
-                                      if isinstance(c, int)]
+            self.seen_second_board = [c for c in
+                                      (_code_int(x) for x in second)
+                                      if c is not None]
         if second:
             cards1 = self.codec.translate_list(new1)
             cards2 = self.codec.translate_list(new2)
@@ -1594,7 +1984,8 @@ class CcTranslator:
         calle, no el acumulado).
         """
         expected = STREET_NEW[street]
-        ints = [c for c in (board or []) if isinstance(c, int)]
+        ints = [c for c in (_code_int(x) for x in (board or []))
+                if c is not None]
         new = [c for c in ints if c not in seen]
         if len(new) == expected:
             return new
@@ -1708,7 +2099,7 @@ class CcTranslator:
             self._skip(record, "WinnerRSP sin mano activa (falta hand_start)")
             return
         winners = []
-        for w in js.get("winner") or []:
+        for w in (js.get("winner") or js.get("winners") or []):
             if not isinstance(w, dict):
                 continue
             seat = _as_int(w.get("seatid"))
@@ -1765,7 +2156,7 @@ class CcTranslator:
         # Historial de manos: registra el candidato a hand_id y, solo
         # si la mano es la activa y alguna calle aún no se emitió,
         # emite su board desde CRoundRD.card (cartas nuevas por calle).
-        hand_id = _as_str(js.get("id"))
+        hand_id = _as_id(js.get("id"))
         if hand_id:
             # Sobrescribe: cada HandsInfo describe SU mano.
             self.hand_id_candidates["hands_info"] = hand_id
@@ -1773,6 +2164,53 @@ class CcTranslator:
             self._skip(record, "HandsInfo es historial (no en vivo); "
                        "solo registra el candidato a hand_id")
             return
+        if not self._emit_hands_info_boards(record, js):
+            self._skip(record, "HandsInfo sin calles nuevas que emitir "
+                       "(ya emitidas en vivo o sin codec)")
+
+    def _on_hands_info_rsp(self, record, js):
+        """HandsInfoRSP: la respuesta que trae la lista de manos
+        (``HandsInfoRSP.info`` es List<HandsInfo>, verificado,
+        informe PPP-focus §4.2).
+
+        Cada HandsInfo de la lista registra su id como candidato a
+        hand_id (la última es la mano más reciente); solo la mano
+        activa emite sus boards desde kRound, igual que HandsInfo.
+        """
+        infos = [i for i in (js.get("info") or [])
+                 if isinstance(i, dict)]
+        if not infos:
+            self._skip(record, "HandsInfoRSP sin manos (info vacío)")
+            return
+        for info in infos:
+            hand_id = _as_str(info.get("id"))
+            if hand_id:
+                # Sobrescribe: cada HandsInfo describe SU mano.
+                self.hand_id_candidates["hands_info"] = hand_id
+        if not self.hand_active:
+            self._skip(record, "HandsInfoRSP es historial (no en vivo); "
+                       "solo registra el candidato a hand_id")
+            return
+        emitted = False
+        vivo = False
+        for info in infos:
+            if _as_str(info.get("id")) == self.hand_id:
+                vivo = True
+                emitted = self._emit_hands_info_boards(record, info) \
+                    or emitted
+        if not vivo:
+            self._skip(record, "HandsInfoRSP es historial (ninguna mano "
+                       "de la lista es la mano viva); solo registra el "
+                       "candidato a hand_id")
+            return
+        if not emitted:
+            self._skip(record, "HandsInfoRSP sin calles nuevas que emitir "
+                       "(ya emitidas en vivo o sin codec)")
+
+    def _emit_hands_info_boards(self, record, js):
+        """Emite los boards por calle de un HandsInfo (kRound).
+
+        Devuelve True si emitió al menos una calle."""
         emitted = False
         for rnd in js.get("kRound") or []:
             if not isinstance(rnd, dict):
@@ -1780,8 +2218,8 @@ class CcTranslator:
             street = _stage_to_street(rnd.get("stage"))
             if street is None or street in self.streets_emitted:
                 continue
-            codes = [c for c in (rnd.get("card") or [])
-                     if isinstance(c, int)]
+            codes = [c for c in (_code_int(x) for x in (rnd.get("card") or []))
+                     if c is not None]
             if len(codes) != STREET_NEW[street]:
                 continue
             cards = self.codec.translate_list(codes)
@@ -1790,8 +2228,9 @@ class CcTranslator:
                 self._warn("board de %s (HandsInfo) retenido: codec PPP "
                            "pendiente" % street)
                 continue
-            second = [c for c in (rnd.get("secondBoardCard") or [])
-                      if isinstance(c, int)]
+            second = [c for c in
+                      (_code_int(x) for x in (rnd.get("secondBoardCard") or []))
+                      if c is not None]
             if second:
                 if len(second) != STREET_NEW[street]:
                     continue
@@ -1808,9 +2247,7 @@ class CcTranslator:
                 self.streets_emitted.add(street)
                 self.street_totals = {}
                 emitted = True
-        if not emitted:
-            self._skip(record, "HandsInfo sin calles nuevas que emitir "
-                       "(ya emitidas en vivo o sin codec)")
+        return emitted
 
     def _on_round_over(self, record, js):
         self._skip(record, "RoundOverBRC solo trae botes (pool), "
@@ -1851,3 +2288,24 @@ class CcTranslator:
     def _on_blind_status(self, record, js):
         self._skip(record, "BlindStatusBRC es estado de ciegas, no "
                    "evento de mano del contrato")
+
+    def _on_roster(self, record, js):
+        """SitDownBRC / StandUpBRC / OtherLeaveRoomBRC: cambio de
+        roster (un jugador se sienta, se levanta o sale de la mesa).
+
+        Sin snapshot no hay asientos que actualizar: se descarta
+        con 'roster sin snapshot'. Con snapshot, el cambio se
+        registra pero NO se aplica: el Json de estos BRC no está
+        en el material ni en la captura (PENDING-SAMPLE), así que
+        no se sabe qué campo identifica el asiento/jugador; el
+        contrato no tiene evento de roster. En cuanto llegue la
+        muestra, aquí se actualiza la caché de asientos.
+        """
+        if not self.snapshot_sent:
+            self._skip(record, "roster sin snapshot (%s): cambio de "
+                       "asientos sin snapshot previo"
+                       % record.packet_id_short)
+            return
+        self._skip(record, "roster sin evento del contrato (%s): "
+                   "cambio de asientos, se registra sin aplicar"
+                   % record.packet_id_short)

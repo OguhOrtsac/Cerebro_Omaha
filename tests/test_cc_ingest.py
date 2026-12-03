@@ -20,6 +20,7 @@ pura del traductor, con un apply falso que no valida turnos.
 import contextlib
 import io
 import json
+import re
 import socket
 import sys
 import tempfile
@@ -34,6 +35,7 @@ sys.path.insert(0, str(ROOT / "src"))
 import feed_server  # noqa: E402
 from cc_ingest import (  # noqa: E402
     CcTranslator,
+    _as_int,
     load_card_map_text,
     parse_traffic_json,
 )
@@ -212,6 +214,31 @@ class TestCspacket(unittest.TestCase):
                                   "device_id": ""})
 
 
+class TestAsInt(unittest.TestCase):
+    """_as_int acepta números como strings: el JSON de protobuf
+    renderiza los int64 como strings ("20"), y el traductor los
+    lee por todas partes (seatid, chips, roomid, bb...)."""
+
+    def test_numeros_como_strings(self):
+        self.assertEqual(_as_int("20"), 20)
+        self.assertEqual(_as_int(" 101 "), 101)
+        self.assertEqual(_as_int("20.0"), 20)
+        self.assertEqual(_as_int("-3"), -3)
+
+    def test_no_numericos_siguen_siendo_none(self):
+        self.assertIsNone(_as_int("abc"))
+        self.assertIsNone(_as_int(""))
+        self.assertIsNone(_as_int("  "))
+        self.assertIsNone(_as_int("20.5"))
+        self.assertIsNone(_as_int(None))
+        self.assertIsNone(_as_int(True))
+        self.assertIsNone(_as_int(20.5))
+
+    def test_int_y_float_entero_como_antes(self):
+        self.assertEqual(_as_int(20), 20)
+        self.assertEqual(_as_int(20.0), 20)
+
+
 class TestTraductorPuro(unittest.TestCase):
     """El traductor solo, con un apply falso: el mock del laboratorio
     da los 11 eventos del contrato, con seq 1..11 y montos del
@@ -313,6 +340,256 @@ class TestTraductorPuro(unittest.TestCase):
         self.assertEqual(aplicados, [])
         self.assertEqual(translator.sent, 0)
         self.assertEqual(len(translator.untranslated), 2)
+
+
+class TestMapeoPorContenido(unittest.TestCase):
+    """Mapeo de PacketIds de mesa por nombre y por contenido.
+
+    La lista completa de PacketIds sin mapeo de la tarjeta
+    (packetid_sin_mapeo dominante) se decide aquí: un PacketId
+    de mesa con otro nombre (alias de versión, sufijo RSP, o un
+    RSP sin mapear como HandsInfoRSP) se encamina por su
+    contenido, no por su nombre. El ruido (latidos, ecos,
+    cartas mostradas de otro asiento) sigue descartado."""
+
+    def _traductor(self):
+        aplicados = []
+
+        def falso_apply(device_id, event):
+            aplicados.append(event)
+            return {"ok": True, "applied": True, "table": 5,
+                    "letra": "A", "table_key": 101}
+
+        codec = load_card_map_text(json.dumps(
+            {"int_to_card": MAPA_PRUEBA}))
+        translator = CcTranslator(device_id="jugador1",
+                                  apply=falso_apply, card_codec=codec)
+        return translator, aplicados
+
+    def _mano_con_alias(self, indice, packet_id, js=None):
+        """La mano PLO5 legal con el registro `indice` renombrado
+        (y su Json reemplazado si se pasa `js`)."""
+        registros = mano_plo5_legal()
+        nuevo = dict(registros[indice], PacketId=packet_id)
+        if js is not None:
+            nuevo["Json"] = js
+        registros[indice] = nuevo
+        return registros
+
+    def _alimenta(self, translator, registros):
+        for registro in registros:
+            translator.feed_packet(paquete_cspacket(registro))
+
+    def test_hands_info_rsp_emite_board_de_la_mano_viva(self):
+        translator, aplicados = self._traductor()
+        self._alimenta(translator, mano_plo5_legal()[:3])
+        rsp = rec("rsp-1", "HandsInfoRSP", {"info": [
+            {"id": "otra-mano-anterior",
+             "kRound": [{"stage": 2, "card": [41, 7, 9]}]},
+            {"id": "game-cc-plo5-001",
+             "kRound": [{"stage": 2, "card": [41, 7, 9]},
+                        {"stage": 3, "card": [11]}]},
+        ]})
+        translator.feed_packet(paquete_cspacket(rsp))
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("board"), 2, stats)
+        boards = [e for e in aplicados if e["type"] == "board"]
+        self.assertEqual([(b["street"], b["cards"]) for b in boards],
+                         [("flop", ["9s", "8h", "6c"]),
+                          ("turn", ["5d"])])
+        self.assertEqual(
+            translator.hand_id_candidates.get("hands_info"),
+            "game-cc-plo5-001")
+
+    def test_hands_info_rsp_historial_solo_registra_candidato(self):
+        translator, _ = self._traductor()
+        self._alimenta(translator, mano_plo5_legal()[:3])
+        rsp = rec("rsp-2", "HandsInfoRSP", {"info": [
+            {"id": "otra-mano",
+             "kRound": [{"stage": 2, "card": [41, 7, 9]}]},
+        ]})
+        translator.feed_packet(paquete_cspacket(rsp))
+        stats = translator.stats()
+        self.assertEqual(stats["sent"], 2, stats)
+        self.assertEqual(len(translator.untranslated), 1, stats)
+        self.assertIn("historial",
+                      translator.untranslated[0]["reason"])
+        self.assertEqual(
+            translator.hand_id_candidates.get("hands_info"),
+            "otra-mano")
+
+    def test_hands_info_rsp_sin_info_se_descarta(self):
+        translator, _ = self._traductor()
+        translator.feed_packet(paquete_cspacket(
+            rec("rsp-3", "HandsInfoRSP", {"info": []})))
+        self.assertEqual(translator.sent, 0)
+        self.assertEqual(len(translator.untranslated), 1)
+
+    def test_alias_room_info_v2_fluye_la_mano(self):
+        translator, aplicados = self._traductor()
+        self._alimenta(translator,
+                       self._mano_con_alias(0, "RoomInfoV2"))
+        stats = translator.stats()
+        self.assertEqual(stats["sent"], 21, stats)
+        self.assertEqual(stats["untranslated"], [])
+        self.assertEqual(aplicados[0]["variant"], "PLO5")
+
+    def test_alias_table_status_rsp_fluye_la_mano(self):
+        translator, _ = self._traductor()
+        self._alimenta(translator,
+                       self._mano_con_alias(1, "TableStatusRSP"))
+        stats = translator.stats()
+        self.assertEqual(stats["sent"], 21, stats)
+        self.assertEqual(stats["untranslated"], [])
+
+    def test_alias_table_status_envuelto_en_info_fluye_la_mano(self):
+        translator, _ = self._traductor()
+        registros = mano_plo5_legal()
+        mesa = registros[1]["Json"]
+        registros[1] = dict(registros[1], PacketId="TableStatusV2",
+                            Json={"info": mesa})
+        self._alimenta(translator, registros)
+        stats = translator.stats()
+        self.assertEqual(stats["sent"], 21, stats)
+        self.assertEqual(stats["untranslated"], [])
+
+    def test_alias_dealer_info_sin_rsp_fluye_la_mano(self):
+        translator, _ = self._traductor()
+        self._alimenta(translator,
+                       self._mano_con_alias(2, "DealerInfo"))
+        stats = translator.stats()
+        self.assertEqual(stats["sent"], 21, stats)
+        self.assertEqual(stats["untranslated"], [])
+
+    def test_alias_hand_card_fluye_la_mano(self):
+        translator, _ = self._traductor()
+        self._alimenta(translator,
+                       self._mano_con_alias(3, "HandCard"))
+        stats = translator.stats()
+        self.assertEqual(stats["sent"], 21, stats)
+        self.assertEqual(stats["untranslated"], [])
+
+    def test_alias_action_rd_con_type_fluye_la_mano(self):
+        translator, aplicados = self._traductor()
+        registros = mano_plo5_legal()
+        for i, registro in enumerate(registros):
+            if registro["PacketId"] == "ActionBRC":
+                js = dict(registro["Json"])
+                js["type"] = js.pop("actionType")
+                registros[i] = dict(registro, PacketId="ActionRD",
+                                    Json=js)
+        self._alimenta(translator, registros)
+        stats = translator.stats()
+        self.assertEqual(stats["sent"], 21, stats)
+        self.assertEqual(stats["untranslated"], [])
+        self.assertEqual(
+            [(e["seat"], e["action"], e.get("amount"))
+             for e in aplicados if e["type"] == "action"],
+            [(1, "post", 10), (2, "post", 20), (3, "call", 20),
+             (1, "call", 10), (2, "check", None), (1, "check", None),
+             (2, "check", None), (3, "bet", 40), (1, "call", 40),
+             (2, "fold", None), (1, "check", None),
+             (3, "check", None), (1, "check", None),
+             (3, "check", None)])
+
+    def test_alias_croundrd_con_card_fluye_la_mano(self):
+        translator, _ = self._traductor()
+        registros = mano_plo5_legal()
+        for i, registro in enumerate(registros):
+            if registro["PacketId"] == "RoundStartBRC":
+                js = dict(registro["Json"])
+                js["card"] = js.pop("board")
+                js["secondBoardCard"] = js.pop("secondBoard")
+                registros[i] = dict(registro, PacketId="CRoundRD",
+                                    Json=js)
+        self._alimenta(translator, registros)
+        stats = translator.stats()
+        self.assertEqual(stats["sent"], 21, stats)
+        self.assertEqual(stats["untranslated"], [])
+        self.assertEqual(stats["sent_by_type"].get("board"), 3, stats)
+
+    def test_alias_winner_con_winners_fluye_la_mano(self):
+        translator, aplicados = self._traductor()
+        registros = mano_plo5_legal()
+        ultimo = registros[-1]
+        registros[-1] = dict(
+            ultimo, PacketId="Winner",
+            Json={"winners": ultimo["Json"]["winner"]})
+        self._alimenta(translator, registros)
+        stats = translator.stats()
+        self.assertEqual(stats["sent"], 21, stats)
+        self.assertEqual(stats["untranslated"], [])
+        self.assertEqual(aplicados[-1]["winners"], [1])
+
+    def test_alias_hands_info_v2_emite_board(self):
+        translator, aplicados = self._traductor()
+        self._alimenta(translator, mano_plo5_legal()[:3])
+        translator.feed_packet(paquete_cspacket(rec(
+            "hi-1", "HandsInfoV2",
+            {"id": "game-cc-plo5-001",
+             "kRound": [{"stage": 2, "card": [41, 7, 9]}]})))
+        stats = translator.stats()
+        self.assertEqual(stats["sent"], 3, stats)
+        self.assertEqual(aplicados[-1]["type"], "board")
+        self.assertEqual(aplicados[-1]["cards"], ["9s", "8h", "6c"])
+
+    def test_alias_ante_emite_posteos(self):
+        translator, aplicados = self._traductor()
+        self._alimenta(translator, mano_plo5_legal()[:3])
+        translator.feed_packet(paquete_cspacket(rec(
+            "ante-1", "Ante",
+            {"info": [{"seatid": 1, "ante": 5},
+                      {"seatid": 2, "ante": 5}]})))
+        stats = translator.stats()
+        # snapshot + hand_start + post del asiento 2; el post del
+        # héroe queda retenido sin hero_cards.
+        self.assertEqual(stats["sent"], 3, stats)
+        self.assertEqual(
+            [(e["seat"], e["action"], e.get("amount"))
+             for e in aplicados if e["type"] == "action"],
+            [(2, "post", 5)])
+        self.assertEqual(len(translator.pending_hero_actions), 1)
+
+    def test_alias_bomb_pot_marca_la_mano(self):
+        translator, _ = self._traductor()
+        translator.feed_packet(paquete_cspacket(rec(
+            "bomb-1", "BombPotStart",
+            {"bombpotTimes": 2,
+             "handCard": {"card1": 12, "card2": 27,
+                          "canViewHand": True},
+             "actions": []})))
+        self.assertEqual(translator.pending_hand_kind, "bomba")
+        self.assertIsNotNone(translator.pending_bomb)
+        self.assertEqual(translator.sent, 0)
+        self.assertEqual(translator.untranslated, [])
+
+    def test_ruido_y_eco_no_los_toca_el_fallback(self):
+        translator, _ = self._traductor()
+        # Latido sin campos de mesa: descarte explícito 'latido'
+        # (plegado de la captura 120 s: Json {} vacío), no sin mapeo.
+        translator.feed_packet(paquete_cspacket(
+            rec("hb-1", "HeartBeatRSP", {"ts": 123456})))
+        # Eco ClientToServer con forma de acción completa: sigue
+        # siendo eco, el fallback ni se intenta.
+        translator.feed_packet(paquete_cspacket(rec(
+            "eco-1", "ActionRD",
+            {"seatid": 2, "type": 7, "chips": 40},
+            direction="ClientToServer")))
+        # Solo roomid, sin seatNum ni gameMode: sigue sin mapeo
+        # (igual que el PokerBrosRoomInfo del test existente).
+        translator.feed_packet(paquete_cspacket(
+            rec("x-3", "RoomInfoV2", {"roomid": 9})))
+        # Carta mostrada de otro asiento (ShowMyCardBRC con seatid):
+        # no es hero_cards, sigue sin mapeo.
+        translator.feed_packet(paquete_cspacket(rec(
+            "show-1", "ShowMyCardBRC",
+            {"seatid": 2, "card1": 12, "card2": 27})))
+        self.assertEqual(translator.sent, 0)
+        self.assertEqual(len(translator.untranslated), 4)
+        motivos = translator.stats()["descartados_por_motivo"]
+        self.assertEqual(motivos.get("packetid_sin_mapeo"), 2, motivos)
+        self.assertEqual(motivos.get("latido"), 1, motivos)
+        self.assertEqual(motivos.get("eco_cliente_servidor"), 1, motivos)
 
 
 class TestHeroUidCero(unittest.TestCase):
@@ -432,7 +709,12 @@ class TestHeroUidCero(unittest.TestCase):
         self.assertFalse(translator.snapshot_sent)
         self.assertIn("snapshot retenido", texto)
         self.assertIn("hero_uid no resuelto", texto)
-        self.assertEqual(texto.count("snapshot retenido"), 1, texto)
+        # Cada motivo de retención se imprime una sola vez (una
+        # clave _log_once por pieza que falta y por héroe), aunque
+        # lleguen más registros retenidos.
+        self.assertEqual(texto.count("falta TableStatus"), 1, texto)
+        self.assertEqual(texto.count("falta DealerInfoRSP"), 1, texto)
+        self.assertEqual(texto.count("hero_uid no resuelto"), 1, texto)
 
     def test_rechazo_del_receptor_deja_su_codigo_en_el_log(self):
         def rechaza_todo(device_id, event):
@@ -698,6 +980,387 @@ class TestPuenteRobusto(unittest.TestCase):
             sock.close()
         finally:
             bridge.stop()
+
+
+class TestIngestaRobusta(unittest.TestCase):
+    """Robustez de la ingesta: qué pieza falta del snapshot, forma
+    de PacketData, códigos/tid/gameid como strings, y dirección por
+    contenido de mesa."""
+
+    def _traductor(self, aplicados=None):
+        def falso_apply(device_id, event):
+            if aplicados is not None:
+                aplicados.append(event)
+            return {"ok": True, "applied": True, "table": 5,
+                    "letra": "A", "table_key": 101}
+
+        codec = load_card_map_text(json.dumps(
+            {"int_to_card": MAPA_PRUEBA}))
+        return CcTranslator(device_id="jugador1",
+                            apply=falso_apply, card_codec=codec)
+
+    def test_pieza_que_falta_del_snapshot(self):
+        registros = mano_plo5_legal()
+        room, mesa = registros[0], registros[1]
+        # Solo RoomInfo, dos veces: una sola línea en el journal.
+        tr = self._traductor()
+        with contextlib.redirect_stdout(io.StringIO()) as salida:
+            tr.feed_packet(paquete_cspacket(room))
+            tr.feed_packet(paquete_cspacket(room))
+        self.assertEqual(salida.getvalue().count("falta TableStatus"), 1)
+        self.assertTrue(any("falta TableStatus" in w
+                            for w in tr.stats()["warnings"]))
+        # Solo TableStatus.
+        tr = self._traductor()
+        with contextlib.redirect_stdout(io.StringIO()) as salida:
+            tr.feed_packet(paquete_cspacket(mesa))
+        self.assertIn("falta RoomInfo", salida.getvalue())
+        self.assertTrue(any("falta RoomInfo" in w
+                            for w in tr.stats()["warnings"]))
+        # RoomInfo + TableStatus.
+        tr = self._traductor()
+        with contextlib.redirect_stdout(io.StringIO()) as salida:
+            tr.feed_packet(paquete_cspacket(room))
+            tr.feed_packet(paquete_cspacket(mesa))
+        self.assertIn("falta DealerInfoRSP", salida.getvalue())
+        self.assertTrue(any("falta DealerInfoRSP" in w
+                            for w in tr.stats()["warnings"]))
+
+    def test_registro_sin_json_registra_forma_packetdata(self):
+        tr = self._traductor()
+        with contextlib.redirect_stdout(io.StringIO()) as salida:
+            tr.feed_record({"PacketId": "TableStatus",
+                            "PacketDirection": "ServerToClient",
+                            "PacketData": "eyJzZWF0Ijpb...]",
+                            "Json": None})
+        self.assertEqual(
+            tr.stats()["descartados_por_motivo"].get("sin_json"), 1)
+        self.assertIn("PacketData", salida.getvalue())
+        self.assertIn("len=", salida.getvalue())
+        # Sin clave PacketData: misma razón, sin excepción.
+        tr2 = self._traductor()
+        with contextlib.redirect_stdout(io.StringIO()) as salida2:
+            tr2.feed_record({"PacketId": "TableStatus",
+                             "PacketDirection": "ServerToClient",
+                             "Json": None})
+        self.assertEqual(
+            tr2.stats()["descartados_por_motivo"].get("sin_json"), 1)
+        self.assertIn("sin PacketData", salida2.getvalue())
+
+    def test_codigos_de_cartas_como_strings(self):
+        # Variante de mano_plo5_legal() con los códigos de
+        # HandCardRSP y los boards de RoundStartBRC como strings.
+        # Mismo resultado que la mano con ints (control).
+        def _variante(como_strings):
+            registros = mano_plo5_legal()
+            if como_strings:
+                handcard = dict(registros[3]["Json"])
+                for k in ("card1", "card2", "card3", "card4", "card5"):
+                    handcard[k] = str(handcard[k])
+                registros[3] = dict(registros[3], Json=handcard)
+                for i in (10, 16, 19):
+                    ronda = dict(registros[i]["Json"])
+                    ronda["board"] = [str(c) for c in ronda["board"]]
+                    registros[i] = dict(registros[i], Json=ronda)
+            return registros
+
+        aplicados_ints, aplicados_str = [], []
+        for registros, aplicados in ((_variante(False), aplicados_ints),
+                                     (_variante(True), aplicados_str)):
+            tr = self._traductor(aplicados)
+            for registro in registros:
+                tr.feed_packet(paquete_cspacket(registro))
+        hero_str = [e for e in aplicados_str if e["type"] == "hero_cards"]
+        self.assertEqual(len(hero_str), 1)
+        self.assertEqual(hero_str[0]["cards"],
+                         ["As", "Kd", "Th", "Qd", "Jc"])
+        flop_str = [e for e in aplicados_str if e["type"] == "board"
+                    and e["street"] == "flop"]
+        self.assertEqual(len(flop_str), 1)
+        self.assertEqual(flop_str[0]["cards"], ["9s", "8h", "6c"])
+        # Mismo resultado que la mano con ints, evento a evento.
+        self.assertEqual(
+            [(e["type"], e.get("street"), e.get("cards"))
+             for e in aplicados_str if e["type"] in ("hero_cards", "board")],
+            [(e["type"], e.get("street"), e.get("cards"))
+             for e in aplicados_ints if e["type"] in ("hero_cards", "board")])
+
+    def test_tid_string_y_gameid_int(self):
+        aplicados = []
+        tr = self._traductor(aplicados)
+        registros = mano_plo5_legal()
+        mesa = dict(registros[1]["Json"])
+        mesa["tid"] = "101"
+        registros[1] = dict(registros[1], Json=mesa)
+        dealer = dict(registros[2]["Json"])
+        dealer["gameid"] = 12345
+        registros[2] = dict(registros[2], Json=dealer)
+        for registro in registros:
+            tr.feed_packet(paquete_cspacket(registro))
+        snapshot = [e for e in aplicados if e["type"] == "snapshot"]
+        self.assertEqual(len(snapshot), 1)
+        self.assertEqual(snapshot[0]["tid"], 101)
+        hand_start = [e for e in aplicados if e["type"] == "hand_start"]
+        self.assertEqual(len(hand_start), 1)
+        self.assertEqual(hand_start[0]["hand_id"], "12345")
+
+    def test_direccion_por_contenido_de_mesa(self):
+        # Control ServerToClient.
+        aplicados_control = []
+        tr = self._traductor(aplicados_control)
+        for registro in mano_plo5_legal():
+            tr.feed_packet(paquete_cspacket(registro))
+        # La misma mano, todo como ClientToServer.
+        aplicados = []
+        tr2 = self._traductor(aplicados)
+        for registro in mano_plo5_legal():
+            registro = dict(registro, PacketDirection="ClientToServer")
+            tr2.feed_packet(paquete_cspacket(registro))
+        self.assertEqual(tr2.stats()["sent_by_type"],
+                         tr.stats()["sent_by_type"])
+        self.assertIsNone(tr2.stats()["descartados_por_motivo"].get(
+            "eco_cliente_servidor"))
+        # Ruido y notificaciones como ClientToServer siguen siendo eco.
+        tr2.feed_packet(paquete_cspacket(rec(
+            "eco-1", "HeartBeatREQ", {}, direction="ClientToServer")))
+        tr2.feed_packet(paquete_cspacket(rec(
+            "eco-2", "ActionNotifyBRC", {"seatid": 1},
+            direction="ClientToServer")))
+        self.assertEqual(tr2.stats()["descartados_por_motivo"].get(
+            "eco_cliente_servidor"), 2)
+
+
+class TestPlegadoCaptura(unittest.TestCase):
+    """Plegado de la captura de 120 s (2026-12-02, juego real).
+
+    Hallazgos que se fijan aquí: el Json vivo viene en snake_case
+    (nombres del proto) y el traductor leía camelCase (nombres Java
+    del informe §2) — un ActionBRC vivo se descartaba con
+    'actionType sin valor numérico'; RoomInfo/TableStatus llegan
+    0 veces en 120 s de juego (el snapshot no se construye de los
+    descriptores de mano); los PacketIds nuevos de la captura se
+    descartan con motivo explícito en vez de tapar
+    packetid_sin_mapeo; ClubRoomRSP ya no se encamina a _on_ante.
+    """
+
+    # Muestras transcritas verbatim de /tmp/captura_analisis.txt.
+    ACTION_BRC_VIVO = {"seatid": 1, "action_type": "ACTION_CHECK",
+                       "chips": 0, "hand_chips": 134,
+                       "ip": "45.177.179.232"}
+    CHIPS_BACK_VIVO = {"seatid": 2, "chips": 150}
+    CLUB_ROOM_RSP_VIVO = {
+        "info": [{"roomid": 1508005, "room_name": "PLO5 EV 50BB",
+                  "blind": 80, "ante": 0, "game_time": 300,
+                  "left_time": 1776, "seat_num": 6, "players": 4,
+                  "is_started": True, "room_type": "OMAHA_ROOM",
+                  "total_player_num": 30, "current_player_num": 4,
+                  "now": 1796264423, "gps_limit": True,
+                  "ip_limit": True, "owner_vip_level": 1,
+                  "create_timestamp": 1796220409, "game_mode": 210,
+                  "is_insurance": False,
+                  "gameset_status": "GAME_SET_PLAY_STATUS_PLAYING",
+                  "vpip_limit": 0, "super_leagueid": 0,
+                  "is_evchop": True, "is_suspended": False,
+                  "suspend_timestamp": 0}],
+        "leagueid": 1938}
+
+    def _traductor(self, aplicados=None):
+        def falso_apply(device_id, event):
+            if aplicados is not None:
+                aplicados.append(event)
+            return {"ok": True, "applied": True, "table": 5,
+                    "letra": "A", "table_key": 101}
+
+        codec = load_card_map_text(json.dumps(
+            {"int_to_card": MAPA_PRUEBA}))
+        return CcTranslator(device_id="jugador1",
+                            apply=falso_apply, card_codec=codec)
+
+    def _a_snake(self, obj):
+        """Un Json camelCase (fixture) a snake_case (tráfico vivo)."""
+        if isinstance(obj, dict):
+            return {re.sub(r"(?<!^)(?=[A-Z])", "_", k).lower():
+                    self._a_snake(v) for k, v in obj.items()}
+        if isinstance(obj, list):
+            return [self._a_snake(x) for x in obj]
+        return obj
+
+    def test_actionbrc_vivo_snake_case_fluye(self):
+        # La muestra viva, verbatim de la captura: antes del plegado
+        # se descartaba con 'actionType sin valor numérico'.
+        aplicados = []
+        tr = self._traductor(aplicados)
+        for registro in mano_plo5_legal()[:3]:
+            tr.feed_packet(paquete_cspacket(registro))
+        self.assertTrue(tr.snapshot_sent)
+        self.assertTrue(tr.hand_active)
+        # HandCardRSP vivo (snake_case): card1..card6 son de una
+        # palabra; can_view_hand se normaliza a canViewHand.
+        tr.feed_packet(paquete_cspacket(rec(
+            "vivo-hc", "HandCardRSP",
+            {"card1": 12, "card2": 27, "card3": 5, "card4": 18,
+             "card5": 33, "can_view_hand": True})))
+        tr.feed_packet(paquete_cspacket(rec(
+            "vivo-act", "ActionBRC", dict(self.ACTION_BRC_VIVO))))
+        stats = tr.stats()
+        self.assertIsNone(stats["descartados_por_motivo"].get(
+            "actiontype_sin_mapeo"), stats)
+        acciones = [e for e in aplicados if e["type"] == "action"]
+        self.assertEqual([(e["seat"], e["action"]) for e in acciones],
+                         [(1, "check")])
+        hero = [e for e in aplicados if e["type"] == "hero_cards"]
+        self.assertEqual(len(hero), 1)
+        self.assertEqual(hero[0]["cards"],
+                         ["As", "Kd", "Th", "Qd", "Jc"])
+
+    def test_descriptores_snake_case_construyen_snapshot(self):
+        # Los 3 descriptores de mano_plo5_legal() en snake_case,
+        # como llegan en vivo: el snapshot se construye igual.
+        aplicados = []
+        tr = self._traductor(aplicados)
+        for registro in mano_plo5_legal()[:3]:
+            vivo = dict(registro, Json=self._a_snake(registro["Json"]))
+            tr.feed_packet(paquete_cspacket(vivo))
+        self.assertTrue(tr.snapshot_sent)
+        self.assertTrue(tr.hand_active)
+        snapshot = [e for e in aplicados if e["type"] == "snapshot"]
+        self.assertEqual(len(snapshot), 1)
+        self.assertEqual(snapshot[0]["variant"], "PLO5")
+        self.assertEqual(snapshot[0]["bb"], 20)
+        self.assertEqual(snapshot[0]["table_key"], 101)
+
+    def test_sin_roominfo_ni_tablestatus_no_hay_snapshot(self):
+        # Hallazgo (b): con solo DealerInfoRSP (4x en la captura)
+        # y sin RoomInfo ni TableStatus, no hay snapshot: no se
+        # inventa uno con los descriptores de mano.
+        aplicados = []
+        tr = self._traductor(aplicados)
+        with contextlib.redirect_stdout(io.StringIO()):
+            tr.feed_packet(paquete_cspacket(mano_plo5_legal()[2]))
+        stats = tr.stats()
+        self.assertFalse(tr.snapshot_sent)
+        self.assertEqual(stats["sent"], 0, stats)
+        self.assertTrue(any("sin snapshot previo" in u["reason"]
+                            for u in stats["untranslated"]), stats)
+
+    def test_clubroom_rsp_no_se_encamina_a_ante(self):
+        # La muestra viva: info[] de salas con "ante" de sala.
+        # Antes del plegado el fallback la encaminaba a _on_ante
+        # ("AnteBRC sin mano activa"); ahora es club/lobby.
+        tr = self._traductor()
+        tr.feed_packet(paquete_cspacket(rec(
+            "vivo-club", "ClubRoomRSP", dict(self.CLUB_ROOM_RSP_VIVO))))
+        stats = tr.stats()
+        self.assertEqual(stats["sent"], 0, stats)
+        self.assertEqual(stats["descartados_por_motivo"].get(
+            "club_lobby"), 1, stats)
+        self.assertNotIn("ClubRoomRSP",
+                         stats["sin_mapeo_por_packetid"], stats)
+        self.assertTrue(any("club/lobby" in u["reason"]
+                            for u in stats["untranslated"]), stats)
+        self.assertFalse(any("AnteBRC" in u["reason"]
+                             for u in stats["untranslated"]), stats)
+
+    def test_fallback_no_encamina_lista_de_salas_a_ante(self):
+        # Una lista info[] con "ante" de sala pero sin seatid no es
+        # un AnteBRC: el fallback ya no la encamina a _on_ante.
+        tr = self._traductor()
+        tr.feed_packet(paquete_cspacket(rec(
+            "lista-1", "RoomListX",
+            {"info": [{"roomid": 1, "ante": 0,
+                       "room_name": "Sala X"}]})))
+        stats = tr.stats()
+        self.assertEqual(stats["sent"], 0, stats)
+        self.assertFalse(any("AnteBRC" in u["reason"]
+                             for u in stats["untranslated"]), stats)
+
+    def test_heartbeat_es_latido(self):
+        # Captura d5: Json {} vacío, PacketData "". 80+80 en 120 s.
+        tr = self._traductor()
+        tr.feed_packet(paquete_cspacket(rec("hb-1", "HeartBeatREQ", {})))
+        tr.feed_packet(paquete_cspacket(rec("hb-2", "HeartBeatRSP", {})))
+        stats = tr.stats()
+        self.assertEqual(stats["descartados_por_motivo"].get(
+            "latido"), 2, stats)
+        self.assertNotIn("HeartBeatRSP",
+                         stats["sin_mapeo_por_packetid"], stats)
+        self.assertNotIn("HeartBeatREQ",
+                         stats["sin_mapeo_por_packetid"], stats)
+
+    def test_pendiente_muestra_sin_handler(self):
+        # Json no visto en la captura: descarte explícito, sin
+        # handler y sin inventar campos (Json {} vacío).
+        tr = self._traductor()
+        for i, pid in enumerate(("ZoomFoldBRC", "SquidMarkInfoBRC",
+                                 "WaitListInfoBRC", "ShowHandRSP",
+                                 "RiskEndBRC")):
+            tr.feed_packet(paquete_cspacket(rec(
+                "pm-%d" % i, pid, {})))
+        stats = tr.stats()
+        self.assertEqual(stats["descartados_por_motivo"].get(
+            "pendiente_muestra"), 5, stats)
+        self.assertEqual(stats["sin_mapeo_por_packetid"], {}, stats)
+
+    def test_chipsback_con_muestra_viva(self):
+        tr = self._traductor()
+        tr.feed_packet(paquete_cspacket(rec(
+            "vivo-cb", "ChipsBackBRC", dict(self.CHIPS_BACK_VIVO))))
+        stats = tr.stats()
+        self.assertEqual(stats["sent"], 0, stats)
+        self.assertEqual(stats["descartados_por_motivo"].get(
+            "chips_devueltas"), 1, stats)
+        self.assertNotIn("ChipsBackBRC",
+                         stats["sin_mapeo_por_packetid"], stats)
+
+    def test_roster_sin_snapshot(self):
+        # Sin snapshot no hay asientos que actualizar (Json {}: la
+        # forma de estos BRC no está en el material ni en la captura).
+        tr = self._traductor()
+        for i, pid in enumerate(("SitDownBRC", "StandUpBRC",
+                                 "OtherLeaveRoomBRC")):
+            tr.feed_packet(paquete_cspacket(rec(
+                "roster-%d" % i, pid, {})))
+        stats = tr.stats()
+        self.assertEqual(stats["descartados_por_motivo"].get(
+            "roster_sin_snapshot"), 3, stats)
+
+    def test_roster_con_snapshot_se_registra_sin_aplicar(self):
+        aplicados = []
+        tr = self._traductor(aplicados)
+        for registro in mano_plo5_legal()[:3]:
+            tr.feed_packet(paquete_cspacket(registro))
+        self.assertTrue(tr.snapshot_sent)
+        asientos_antes = list(tr.snapshot_seats)
+        tr.feed_packet(paquete_cspacket(rec(
+            "roster-1", "SitDownBRC", {})))
+        stats = tr.stats()
+        self.assertEqual(stats["descartados_por_motivo"].get(
+            "roster_sin_evento"), 1, stats)
+        self.assertEqual(tr.snapshot_seats, asientos_antes)
+        self.assertEqual(stats["sent"], 2, stats)  # snapshot + hand_start
+
+    def test_showmycard_sigue_sin_muestra(self):
+        # 0 ShowMyCardBRC en la captura: se mantiene el descarte
+        # actual (sin mapeo), sin handler nuevo.
+        tr = self._traductor()
+        tr.feed_packet(paquete_cspacket(rec(
+            "smc-1", "ShowMyCardBRC", {})))
+        stats = tr.stats()
+        self.assertEqual(
+            stats["sin_mapeo_por_packetid"].get("ShowMyCardBRC"), 1,
+            stats)
+
+    def test_club_req_como_eco(self):
+        # Los REQ de club llegan como ClientToServer: son eco, no
+        # club/lobby (el descarte explícito es para los RSP).
+        tr = self._traductor()
+        tr.feed_packet(paquete_cspacket(rec(
+            "club-req", "ClubRoomREQ",
+            {"clubid": 4951623, "leagueid": 1938},
+            direction="ClientToServer")))
+        stats = tr.stats()
+        self.assertEqual(stats["descartados_por_motivo"].get(
+            "eco_cliente_servidor"), 1, stats)
 
 
 if __name__ == "__main__":
