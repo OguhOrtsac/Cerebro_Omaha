@@ -124,8 +124,10 @@ from mesas_dinamicas import (  # noqa: E402
     table_key_of,
 )
 from panel_core import (  # noqa: E402
+    LETRAS,
     PanelError,
     PanelStore,
+    composition_default_model,
     default_panel_config_path,
     default_panel_db_path,
     gear_for_model,
@@ -427,6 +429,45 @@ def _panel_sync_gears(table_id):
     return applied
 
 
+def _evento_hand_id(event):
+    """El hand_id que trae el propio evento, si lo trae
+    (``hand_id`` suelto o dentro de ``hand`` en un snapshot)."""
+    if not isinstance(event, dict):
+        return None
+    if event.get("hand_id"):
+        return event["hand_id"]
+    hand = event.get("hand")
+    if isinstance(hand, dict) and hand.get("hand_id"):
+        return hand["hand_id"]
+    return None
+
+
+def _panel_apply_pending_models(table_id, event=None):
+    """Aplica los cambios de modelo pedidos desde la vista
+    en vivo cuyo turno ya llegó. La mano de referencia es la
+    DEL EVENTO si la trae (el primer evento de la mano nueva
+    ya entra con el modelo nuevo) y si no, la del estado del
+    enchufe. Un cambio pedido a mitad de la mano N se aplica
+    cuando la referencia ya no es N: nunca a mitad de la N.
+    Se llama antes de aplicar el evento y otra vez después
+    (la sincronización de marchas que sigue ya escribe el
+    modelo nuevo)."""
+    if _PANEL is None or _FEED is None:
+        return
+    mano = _evento_hand_id(event)
+    if mano is None:
+        try:
+            status = _FEED.status(int(table_id))
+            if isinstance(status, dict):
+                mano = status.get("hand_id")
+        except Exception:
+            mano = None
+    try:
+        _PANEL.apply_pending_models(int(table_id), mano)
+    except Exception:
+        pass
+
+
 def _dispositivo_vivo(dispositivo):
     """¿Sigue vivo este dispositivo? (para reciclar su letra
     automática cuando ya no está). Vivo = su conexión CC sigue
@@ -649,26 +690,155 @@ def _mesas_activas():
     return out
 
 
+def _es_letra_pantalla(screen) -> bool:
+    """¿Es una pantalla-letra? Desde 2026-12-03 las letras
+    van de la A a la Z (antes solo A, B y C): la letra es la
+    que el panel asignó, sin tope de tres."""
+    return isinstance(screen, str) and screen in LETRAS
+
+
+def _panel_assignment_view(table, assignment):
+    """La asignación con su estado de aplicación: a qué
+    asiento cayó (si la pantalla ya declaró el suyo) y qué
+    marcha quedó puesta en el selector."""
+    variant = table["variant"]
+    # Las mesas de ``list_tables`` NO traen «seats»: sin esta
+    # tolerancia la vista de Conectados moría con KeyError en
+    # cuanto una mesa tenía una sola asignación (la pantalla
+    # aún sin asiento declarado) — el fallo del punto 0.
+    seats = table.get("seats") or []
+    screen_seat = _screen_seats(table["id"])
+    seat = screen_seat.get(assignment["letra"])
+    if seat is None and len(_PANEL.assignments(table["id"])) == 1:
+        for row in seats:
+            if row.get("kind") == "yo":
+                seat = int(row["seat"])
+                break
+    gear = gear_for_model(variant, assignment["modelo"]) \
+        if assignment["modelo"] else None
+    aplicada = False
+    if seat is not None and gear is not None:
+        aplicada = _GEARS.selection(
+            table["id"], seat, seats) == gear
+    view = dict(assignment)
+    view.update({
+        "seat": seat,
+        "gear": gear,
+        "modelo_desde_marcha": model_for_gear(
+            variant, _GEARS.selection(table["id"], seat,
+                                      seats))
+        if seat is not None else None,
+        "aplicada": aplicada,
+    })
+    return view
+
+
+# ---------------------------------------------------------------------
+# Cartas en vivo (vista «Mesas activas» del Super Panel)
+# ---------------------------------------------------------------------
+
+def _mesas_activas():
+    """Mesas con sus conteos de cartas en vivo, activas primero:
+    una mesa está activa cuando tiene mano en curso. Los conteos
+    salen de ``FeedHub.cards_view`` (lo que el cerebro YA tiene
+    del feed); una mesa sin seguimiento cuenta como inactiva."""
+    store = _open_store()
+    try:
+        tables = store.list_tables()
+    finally:
+        store.close()
+    out = []
+    for t in tables:
+        table_id = int(t["id"])
+        vista = None
+        if _FEED is not None:
+            try:
+                vista = _FEED.cards_view(table_id)
+            except Exception:
+                vista = None
+        if vista is None:
+            activa, fase, hand_id = False, "idle", None
+            jugadores = rivales = con_cartas = 0
+        else:
+            jugadores = len(vista["jugadores"])
+            rivales = sum(1 for j in vista["jugadores"]
+                          if j["kind"] == "rival")
+            con_cartas = sum(1 for j in vista["jugadores"]
+                             if j["cartas"])
+            activa = vista["fase"] == "hand"
+            fase = vista["fase"]
+            hand_id = vista["hand_id"]
+        out.append({"id": table_id, "name": t["name"],
+                    "variant": t["variant"],
+                    "big_blind": t["big_blind"],
+                    "activa": activa, "fase": fase,
+                    "hand_id": hand_id, "jugadores": jugadores,
+                    "rivales": rivales, "con_cartas": con_cartas})
+    out.sort(key=lambda m: (not m["activa"], m["id"]))
+    return out
+
+
 def _mesa_en_vivo_view(table_id, vista):
     """La vista de cartas en vivo con las etiquetas del panel.
 
     Los del equipo llevan su nombre (o su usuario del panel si
-    no hay nombre); los rivales, «Rival 1», «Rival 2»… numerados
-    en ORDEN DE ASIENTO (solo rivales). El usuario del equipo
-    sale de la pantalla que declaró ese asiento: la pantalla
-    firma con su letra (tras el primer avistamiento) o con su
-    usuario; sin unión y con una sola asignación, esa cae en el
-    asiento «yo», como en ``_panel_assignment_view``.
+    no hay nombre), SU MODELO vigente y el pendiente si el
+    admin pidió un cambio que entra en la siguiente mano. Los
+    rivales llevan el nombre que el admin les puso en el
+    panel (ligado a su identidad en esta mesa y persistente),
+    o «Rival 1», «Rival 2»… numerados en ORDEN DE ASIENTO
+    (solo rivales).
+    El usuario del equipo sale de la pantalla que declaró ese
+    asiento: la pantalla firma con su letra (tras el primer
+    avistamiento) o con su usuario; sin unión y con una sola
+    asignación, esa cae en el asiento «yo», como en
+    ``_panel_assignment_view``.
     """
+    table = _get_table(table_id) or {}
+    variant = table.get("variant") or vista["mesa"].get(
+        "variant")
+    seat_ref = {int(r["seat"]): r.get("rival_ref")
+                for r in table.get("seats") or []}
+    # La identidad estable del rival: su ``rival_ref`` del
+    # elenco si lo trae; si no, el ``player_id`` de la sala
+    # que el feed capturó como dato lento de ese asiento (es
+    # el «contra quién» del banco de manos). Sin ninguna de
+    # las dos, el rival no se puede nombrar de forma
+    # persistente y queda con su «Rival N».
+    if _FEED is not None:
+        try:
+            players = _FEED.status(table_id).get("players") or {}
+        except Exception:
+            players = {}
+        for seat, p in players.items():
+            try:
+                s = int(seat)
+            except (TypeError, ValueError):
+                continue
+            if not seat_ref.get(s) and isinstance(p, dict) \
+                    and p.get("player_id") is not None:
+                seat_ref[s] = str(p["player_id"])
+    nombres = _PANEL.rival_names(table_id) \
+        if _PANEL is not None else {}
     seat_usuario: dict[int, str] = {}
+    seat_asign: dict[int, dict] = {}
     if _PANEL is not None:
         for screen, seat in _screen_seats(table_id).items():
-            if screen in ("A", "B", "C"):
-                asign = _PANEL.assignment_for_letter(table_id, screen)
+            asign = None
+            if _es_letra_pantalla(screen):
+                asign = _PANEL.assignment_for_letter(
+                    table_id, screen)
                 if asign is not None:
                     seat_usuario[int(seat)] = asign["usuario"]
             elif screen:
                 seat_usuario[int(seat)] = screen
+                try:
+                    asign = _PANEL.assignment_for_device_on(
+                        screen, table_id)
+                except Exception:
+                    asign = None
+            if asign is not None:
+                seat_asign[int(seat)] = asign
         if not seat_usuario:
             asignaciones = _PANEL.assignments(table_id)
             if len(asignaciones) == 1:
@@ -676,29 +846,105 @@ def _mesa_en_vivo_view(table_id, vista):
                     if j["kind"] == "yo":
                         seat_usuario[j["seat"]] = asignaciones[0][
                             "usuario"]
+                        seat_asign[j["seat"]] = asignaciones[0]
                         break
     rival_n = 0
     jugadores = []
     for j in vista["jugadores"]:
         if j["kind"] == "rival":
             rival_n += 1
-            etiqueta = f"Rival {rival_n}"
+            ref = seat_ref.get(j["seat"])
+            etiqueta = (nombres.get(ref) if ref else None) \
+                or f"Rival {rival_n}"
             usuario = None
+            asign = None
         else:
+            ref = None
             usuario = seat_usuario.get(j["seat"])
             etiqueta = j["name"] or usuario or ""
+            asign = seat_asign.get(j["seat"])
         jugadores.append({
             "seat": j["seat"], "name": j["name"],
             "kind": j["kind"], "usuario": usuario,
             "etiqueta": etiqueta, "cartas": j["cartas"],
             "folded": j["folded"],
+            "rival_ref": ref,
+            "modelo": asign["modelo"] if asign else None,
+            "modelo_pendiente": asign["modelo_pendiente"]
+            if asign else None,
+            "letra": asign["letra"] if asign else None,
         })
     return {
         "mesa": vista["mesa"], "calle": vista["calle"],
         "fase": vista["fase"], "hand_id": vista["hand_id"],
         "rivales": rival_n, "boards": vista["boards"],
+        "modelos": models_for_variant(variant)
+        if variant else [],
         "jugadores": jugadores,
     }
+
+
+def _composiciones_view(table):
+    """El rendimiento MEDIDO de las combinaciones (punto 10):
+    junto a cada composición, su modelo por defecto y lo que
+    rindió cada marcha medida, en ciegas por 100 manos. Los
+    números son los del respaldo firmado de la capa de
+    marchas (``gear_defaults.json``), medidos en MESAS BOMBA
+    DE DOBLE BOARD: eso se declara en la propia respuesta.
+    Lo que no se midió NO se inventa: Hold'em y Mata Ases
+    salen como «sin medir»."""
+    info = _GEARS.defaults_info()
+    view = {
+        "medido_en": "Mesas bomba de doble board (PLO6_DB): "
+                     "banco pareado contra el campo, defaults "
+                     "firmados v2.",
+        "provisional": info["provisional"],
+        "variante": table["variant"] if table else None,
+        "equipo_sentado": None,
+        "composiciones": [],
+        "sin_medir": None,
+    }
+    variant = table["variant"] if table else None
+    if variant is not None and variant not in ("PLO5", "PLO6"):
+        view["sin_medir"] = (
+            f"En {variant} no hay medición por composición: "
+            "el modelo automático es el neutro de la variante "
+            "y cualquier número aquí sería inventado.")
+        return view
+    n = None
+    if table is not None and _PANEL is not None:
+        n = len(_PANEL.assignments(table["id"]))
+    view["equipo_sentado"] = n
+    actual = None
+    if n is not None:
+        actual = "solo" if n <= 1 else \
+            "pareja" if n == 2 else "trio"
+    for config in ("solo", "pareja", "trio"):
+        medidas = []
+        for m in models_for_variant("PLO6"):
+            b = _GEARS.backing(config, m["id"])
+            if b is None:
+                continue
+            medidas.append({
+                "modelo": m["id"], "etiqueta": m["label"],
+                "delta_bb100": b["delta_bb100"], "se": b["se"],
+                "z": b["z"], "nivel": b["level"],
+                "nota": b["note"]})
+        view["composiciones"].append({
+            "config": config,
+            "default": info["defaults"].get(config),
+            "default_modelo": composition_default_model(
+                "PLO6", {"solo": 1, "pareja": 2, "trio": 3}[
+                    config]),
+            "es_actual": config == actual,
+            "nota": info["default_notes"].get(config),
+            "medidas": medidas})
+    if variant == "PLO5":
+        view["nota_variante"] = (
+            "En PLO5 de un board manda el cerebro COMBO; las "
+            "marchas por composición y sus números son los "
+            "medidos en bomba de doble board.")
+    return view
 
 
 # ---------------------------------------------------------------------
@@ -1438,6 +1684,7 @@ class Handler(BaseHTTPRequestHandler):
                             "asignaciones": asign})
                 self._send_json(200, {
                     "conectados": _PANEL.connected(),
+                    "sesiones": _PANEL.connected_sessions(),
                     "mesas": mesas})
                 return
             if path == "/panel/api/admin/mesas":
@@ -1518,7 +1765,18 @@ class Handler(BaseHTTPRequestHandler):
                     "usuarios": [_PANEL.user_stats(u["id"])
                                  for u in _PANEL.list_users()],
                     "equipo": _PANEL.team_stats(),
+                    "desde": _PANEL.stats_epoch()["desde"],
                     "limites": PanelStore.stats_limits()})
+                return
+            if path == "/panel/api/admin/composiciones":
+                self._require_admin()
+                try:
+                    table_id = int(query.get("table", ["0"])[0])
+                except (TypeError, ValueError):
+                    table_id = 0
+                table = _get_table(table_id) if table_id else None
+                self._send_json(
+                    200, _composiciones_view(table))
                 return
             self._panel_404()
         except PanelError as exc:
@@ -1675,6 +1933,57 @@ class Handler(BaseHTTPRequestHandler):
                     table_id, int(body.get("user_id") or 0))
                 self._send_json(200, {"ok": True,
                                       "desasignada": quitada})
+                return
+            if path == "/panel/api/admin/modelo-en-vivo":
+                # El cambio de modelo DESDE la mesa en vivo:
+                # queda pendiente y entra en la siguiente mano
+                # (nunca a mitad de la que se está jugando).
+                table_id = int(body.get("table") or 0)
+                table = _get_table(table_id)
+                if table is None:
+                    self._send_json(
+                        404, {"error": f"No existe la mesa nº "
+                                       f"{table_id}."})
+                    return
+                letra = str(body.get("letra") or "").strip()
+                if not letra and body.get("user_id"):
+                    asign_u = _PANEL.assignment_for_user_on(
+                        int(body["user_id"]), table_id)
+                    if asign_u is not None:
+                        letra = asign_u["letra"]
+                mano = None
+                try:
+                    status = _FEED.status(table_id)
+                    if isinstance(status, dict):
+                        mano = status.get("hand_id")
+                except Exception:
+                    mano = None
+                asign = _PANEL.set_modelo_pendiente(
+                    table_id, letra,
+                    str(body.get("modelo") or ""),
+                    variant=table["variant"], mano_actual=mano)
+                self._send_json(200, {
+                    "ok": True, "asignacion": asign,
+                    "nota": "El modelo nuevo entra en la "
+                            "siguiente mano."})
+                return
+            if path == "/panel/api/admin/rival-nombre":
+                table_id = int(body.get("table") or 0)
+                if _get_table(table_id) is None:
+                    self._send_json(
+                        404, {"error": f"No existe la mesa nº "
+                                       f"{table_id}."})
+                    return
+                nombres = _PANEL.set_rival_name(
+                    table_id, str(body.get("rival_ref") or ""),
+                    str(body.get("nombre") or ""))
+                self._send_json(200, {"ok": True,
+                                      "nombres": nombres})
+                return
+            if path == "/panel/api/admin/reiniciar-estadisticas":
+                epoch = _PANEL.reset_stats()
+                self._send_json(200, {"ok": True,
+                                      "desde": epoch["desde"]})
                 return
             self._panel_404()
         except PanelError as exc:
