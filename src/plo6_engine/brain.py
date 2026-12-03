@@ -932,6 +932,12 @@ class DecisionState:
     raises_faced_hand: int = 0
     hero_last_action: str | None = None
     raises_since_hero_action: int = 0
+    # El spot con nombre propio (2026-12-03): el héroe PASÓ en esta
+    # calle y la acción le regresó con apuesta/subida; la decisión
+    # es su SEGUNDA acción de la calle, no la primera. Lo calcula
+    # la sesión (``decision_context``); el cerebro lo expone en la
+    # explicación y lo cuenta dentro de «me volvieron a subir».
+    hero_checked_and_raised: bool = False
     still_to_act: int | None = None
     total_invested_pct: float | None = None
     partner_hand: Sequence[CardLike] | None = None
@@ -2058,9 +2064,17 @@ def decide(
     extra_raises = (
         max(0, state.raises_faced_street - 1) if state.to_call > 0 else 0
     )
+    # «Me volvieron a subir»: la acción regresó con subida tras
+    # CUALQUIER acción del héroe en la calle — su apuesta/subida
+    # (el caso clásico) y también su CHECK (pasó y le subieron: la
+    # segunda acción tras el check es el mismo spot de decisión,
+    # espejo del mapa de Shanky, donde haber actuado no existe como
+    # estado especial: cada regreso es un punto de decisión nuevo
+    # con el conteo de subidas desde su acción). Antes la puerta
+    # solo aceptaba bet/raise y el spot del check quedaba fuera.
     hero_was_reraised = bool(
         state.to_call > 0
-        and state.hero_last_action in ("bet", "raise")
+        and state.hero_last_action in ("bet", "raise", "check", "call", "post")
         and state.raises_since_hero_action >= 1
     )
     if street == "preflop":
@@ -2607,6 +2621,7 @@ def decide(
         "hero_last_action": state.hero_last_action,
         "raises_since_hero_action": state.raises_since_hero_action,
         "hero_was_reraised": hero_was_reraised,
+        "hero_checked_and_raised": bool(state.hero_checked_and_raised),
         "raises_margin_shift": raises_margin_shift,
         "still_to_act": state.still_to_act,
         "still_to_act_margin_shift": (

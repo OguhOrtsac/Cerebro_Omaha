@@ -59,6 +59,18 @@ también en el apéndice de ``docs/union_multialimentador.md``):
    ya aplicada, el snapshot NO se reaplica (alarma), pero las
    cartas privadas del héroe de esa pantalla SÍ se fusionan: son
    su verdad privada y la única fuente que las tiene.
+
+6. **Un slot pendiente NO espera eternamente** (redisparo del
+   consejo, 2026-12-03): se resuelve por AVANCE — al llegar un
+   voto para un slot posterior, los pendientes anteriores se
+   resuelven antes (mayoría si la hay; si no, primera recibida,
+   con alarmas a las perdedoras) — o por VENCIMIENTO — un slot
+   pendiente con ≥1 voto y edad mayor que
+   ``UNION_PENDING_TIMEOUT_S`` (5 s) se resuelve igual, por el
+   barrido que corre en cada lectura de consejo/estado, en cada
+   evento de unión y cada segundo en el hilo barredor perezoso
+   de ``FeedHub``. Un flujo que ya avanzó no va a votar el slot
+   anterior, y la mesa no puede esperar a una pantalla muda.
 """
 
 from __future__ import annotations
@@ -77,6 +89,20 @@ PUBLIC_EVENT_TYPES = ("hand_start", "board", "action", "hand_end",
 
 #: Votos que hacen mayoría cuando hay 3+ flujos (2 de 3).
 MAJORITY_VOTES = 2
+
+#: Edad máxima de un slot pendiente con ≥1 voto antes de que la
+#: unión lo resuelva sola (redisparo del consejo, 2026-12-03): sin
+#: este tope, un dato público reportado por una sola pantalla
+#: quedaba ``union_pending`` PARA SIEMPRE cuando las demás se
+#: quedaban mudas, y el turno canónico se congelaba (la mesa en
+#: la sala espera al héroe, que no actúa sin consejo: punto
+#: muerto). Pasado el tope, el slot se resuelve como si todos
+#: hubieran votado: mayoría si la hay; si no, la primera versión
+#: recibida, con alarmas a las perdedoras. El barrido corre en
+#: cada lectura de consejo/estado y en cada evento de unión, y
+#: un hilo barredor perezoso lo corre cada segundo aunque no
+#: llegue nada (ver ``FeedHub.resolver_slots_vencidos``).
+UNION_PENDING_TIMEOUT_S = 5.0
 
 
 def source_screen_of(event: dict):
@@ -428,6 +454,12 @@ class VoteSlot:
     def __init__(self, hand_id, index: int) -> None:
         self.hand_id = hand_id
         self.index = index
+        #: Marca de tiempo de creación del slot (reloj monótono):
+        #: el barrido de vencidos la usa para saber si un slot
+        #: pendiente con ≥1 voto ya superó UNION_PENDING_TIMEOUT_S.
+        #: El slot se crea con su primer voto, así que la creación
+        #: es también la llegada del primer voto.
+        self.created_at: float = time.monotonic()
         #: huella -> {"event": dict, "voters": [stream key, ...]}
         self.versions: dict[str, dict] = {}
         self.applied_fingerprint: str | None = None
@@ -455,11 +487,22 @@ class VoteSlot:
                 return fp
         return None
 
+    def age_seconds(self) -> float:
+        """Edad del slot desde su primer voto, en segundos."""
+        return time.monotonic() - self.created_at
+
+    def is_expired(self, timeout: float = UNION_PENDING_TIMEOUT_S) -> bool:
+        """True si el slot lleva pendiente más que el tope con ≥1
+        voto: el barrido de vencidos debe resolverlo."""
+        return self.applied_fingerprint is None and bool(self.versions) \
+            and self.age_seconds() > timeout
+
     def status(self) -> dict:
         return {
             "hand_id": self.hand_id,
             "index": self.index,
             "applied": self.applied_fingerprint is not None,
+            "age_s": round(self.age_seconds(), 2),
             "versions": [
                 {"voters": list(v["voters"]),
                  "applied": fp == self.applied_fingerprint}
