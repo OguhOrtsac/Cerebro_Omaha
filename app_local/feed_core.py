@@ -116,6 +116,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+import weakref
 from collections import deque
 from pathlib import Path
 
@@ -129,6 +130,7 @@ from plo6_engine.table_session import STREET_NAMES, TableSessionError
 # de esto: sigue el camino de UN alimentador de siempre.
 from feed_union import (  # noqa: E402
     PUBLIC_EVENT_TYPES,
+    UNION_PENDING_TIMEOUT_S,
     UnionTableState,
     public_fingerprint,
     snapshot_is_roster_growth,
@@ -615,6 +617,16 @@ class FeedHub:
         self._gear_store = gear_store
         self._lock = threading.RLock()
         self._feeds: dict[int, _TableFeed] = {}
+        #: Hilo barredor perezoso de la unión (redisparo del
+        #: consejo, 2026-12-03): se arranca SOLO cuando un slot
+        #: queda pendiente (una sola pantalla reportó un dato
+        #: público con 3+ flujos) y barre los slots vencidos
+        #: cada segundo aunque no llegue ningún evento ni nadie
+        #: pregunte. Demonio con weakref al hub: no impide la
+        #: salida del proceso y muere con el hub (un hilo por
+        #: hub, nunca acumulados).
+        self._union_sweeper_started = False
+        self._union_sweeper_thread = None
         self._config_path = Path(config_path) if config_path else None
         self._log_path = Path(log_path) if log_path else None
         # Historial de bugs (docs/historial_bugs.md): sin ruta no
@@ -871,6 +883,108 @@ class FeedHub:
             feed = _TableFeed()
             self._feeds[table_id] = feed
         return feed
+
+    # ------------------------------------------------------------------
+    # barrido de slots vencidos de la unión (redisparo del consejo,
+    # 2026-12-03)
+    # ------------------------------------------------------------------
+    def resolver_slots_vencidos(self, table_id=None) -> dict:
+        """Resuelve los slots de unión VENCIDOS: pendientes con ≥1
+        voto y edad mayor que ``UNION_PENDING_TIMEOUT_S`` (5 s).
+
+        Cada slot se resuelve como si todos hubieran votado:
+        mayoría si la hay; si no, la primera versión recibida, con
+        alarmas a las versiones perdedoras (la misma regla del
+        escape de ``total_voters >= n_streams``). Un slot cuya
+        aplicación canónica falla (dato rancio: la mano ya cerró
+        o cambió) NO se reintenta eternamente: queda como alarma
+        ``union_slot_descartado`` y se elimina.
+
+        Con ``table_id`` barre solo esa mesa; sin él, todas las
+        mesas con unión activa. No rompe nunca: cada slot y cada
+        mesa van envueltos por separado. Devuelve lo resuelto y
+        lo descartado (para pruebas y para la foto del enchufe).
+        """
+        resolved: list[dict] = []
+        discarded: list[dict] = []
+        if table_id is not None:
+            targets = [int(table_id)]
+        else:
+            targets = list(self._feeds.keys())
+        with self._lock:
+            for tid in targets:
+                try:
+                    feed = self._feeds.get(tid)
+                    if feed is None or not feed.union.active:
+                        continue
+                    union = feed.union
+                    for slot in list(union.slots.values()):
+                        if slot.applied_fingerprint is not None:
+                            continue
+                        if not slot.is_expired(UNION_PENDING_TIMEOUT_S):
+                            continue
+                        if union.slots.get(
+                                (slot.hand_id, slot.index)) is not slot:
+                            continue
+                        info = {"table": tid, "hand_id": slot.hand_id,
+                                "index": slot.index}
+                        try:
+                            self._union_resolve_slot(tid, feed, slot)
+                        except Exception as exc:
+                            union.slots.pop(
+                                (slot.hand_id, slot.index), None)
+                            union.note_alarm(
+                                "union_slot_descartado",
+                                {"hand_id": slot.hand_id,
+                                 "index": slot.index,
+                                 "error": f"{type(exc).__name__}: {exc}",
+                                 "message": "El slot vencido no se "
+                                            "pudo aplicar (dato rancio: "
+                                            "la mano ya cerró o cambió): "
+                                            "se descarta, no se "
+                                            "reintenta."})
+                            feed.note("union_slot_descartado", info)
+                            discarded.append(info)
+                        else:
+                            resolved.append(info)
+                except Exception:
+                    # Una mesa rota no para el barrido de las demás.
+                    continue
+        return {"resolved": resolved, "discarded": discarded,
+                "timeout_s": UNION_PENDING_TIMEOUT_S}
+
+    def _ensure_union_sweeper(self) -> None:
+        """Arranca el hilo barredor perezoso de la unión (una sola
+        vez por hub): demonio que cada 1 s barre los slots
+        vencidos aunque no llegue ningún evento ni nadie pregunte
+        — es lo que desatasca el caso automático, donde el héroe
+        no actúa sin consejo y la sala no manda nada más.
+
+        El hilo solo guarda un weakref al hub: no lo mantiene
+        vivo (muere con él) ni impide la salida del proceso.
+        Se llama con el lock del hub tomado (desde
+        ``_union_public`` cuando un slot queda pendiente).
+        """
+        if self._union_sweeper_started:
+            return
+        self._union_sweeper_started = True
+        ref = weakref.ref(self)
+
+        def _loop():
+            while True:
+                time.sleep(1.0)
+                hub = ref()
+                if hub is None:
+                    return
+                try:
+                    hub.resolver_slots_vencidos()
+                except Exception:
+                    pass
+
+        thread = threading.Thread(
+            target=_loop, name="feed-union-sweeper", daemon=True)
+        thread.start()
+        self._union_sweeper_thread = thread
 
     # ------------------------------------------------------------------
     # bitácora persistente de rechazos (la del enchufe, en disco)
@@ -1173,6 +1287,12 @@ class FeedHub:
         feed = self._feed(table_id)
         union = feed.union
         union.last_canonical_event = None
+        # Barrido de vencidos en cada evento de unión (redisparo
+        # del consejo, 2026-12-03): un slot que se quedó pendiente
+        # con ≥1 voto y ya superó el tope se resuelve ANTES de
+        # votar el evento nuevo, para que el dato no llegue tarde
+        # a una mano que ya avanzó.
+        self.resolver_slots_vencidos(table_id)
         etype = event.get("type")
         if etype not in EVENT_TYPES:
             raise FeedError(
@@ -1592,6 +1712,137 @@ class FeedHub:
                 "detail": {"hero_cards": "registered", "seat": seat,
                            "union_merged": True}}
 
+    def _union_apply_slot_version(self, table_id: int, feed: _TableFeed,
+                                  slot, win_fp: str) -> dict | None:
+        """Aplica la versión ganadora de UN slot a la sesión de la
+        mesa (el evento canónico, por el receptor de siempre) y
+        anota como ALARMA las versiones perdedoras (una por
+        versión), nunca como fusión silenciosa.
+
+        El slot se marca aplicado ANTES de aplicar: la aplicación
+        canónica vuelve a preguntar por el consejo y el barrido
+        anidado no debe resolver este slot dos veces. Si la
+        aplicación falla, la marca se retira y el error sube (el
+        llamador decide si tumbar el evento o descartar el slot).
+        """
+        union = feed.union
+        win_event = slot.versions[win_fp]["event"]
+        canonical = dict(win_event)
+        canonical["session"] = union.primary_session
+        canonical["table"] = table_id
+        slot.applied_fingerprint = win_fp
+        try:
+            canonical_payload = self._apply_canonical(
+                table_id, feed, canonical)
+        except Exception:
+            slot.applied_fingerprint = None
+            raise
+        for other_fp in slot.arrival:
+            if other_fp != win_fp \
+                    and other_fp not in slot.alarmed_fingerprints:
+                slot.alarmed_fingerprints.add(other_fp)
+                voters = slot.versions[other_fp]["voters"]
+                for s in union.streams.values():
+                    if s.key in voters:
+                        self._union_alarm(
+                            feed, "dato_publico_discrepa", s,
+                            slot.versions[other_fp]["event"],
+                            {"message": "La versión de este "
+                                        "flujo de un dato público "
+                                        "no coincide con la "
+                                        "aplicada a la mesa "
+                                        "unida: NO se aplicó.",
+                             "voters": voters})
+                        break
+        return canonical_payload
+
+    def _union_despues_de_aplicar(self, feed: _TableFeed, slot) -> None:
+        """Contabilidad tras aplicar la versión ganadora de un slot.
+
+        Un ``hand_end`` aplicado cierra la mano: se reinician las
+        votaciones (y se olvidan las cartas fusionadas). Un
+        ``hand_start`` aplicado abre mano nueva: las cartas
+        fusionadas de la mano anterior no valen.
+        """
+        union = feed.union
+        win_event = slot.versions[slot.applied_fingerprint]["event"]
+        etype = win_event.get("type")
+        if etype == "hand_end":
+            union.reset_hand_votes()
+            union.merged_cards.clear()
+        elif etype == "hand_start":
+            union.merged_cards.clear()
+
+    def _union_resolve_slot(self, table_id: int, feed: _TableFeed,
+                            slot) -> dict | None:
+        """Resuelve UN slot pendiente: mayoría si la hay; si no, la
+        PRIMERA versión recibida (el mismo escape que ya existe
+        para ``total_voters >= n_streams``). Es la resolución que
+        usan el avance, el vencimiento y el propio voto en curso
+        cuando no hay mayoría posible.
+        """
+        win_fp = slot.majority_fingerprint()
+        if win_fp is None:
+            if not slot.arrival:
+                return None
+            win_fp = slot.arrival[0]
+        payload = self._union_apply_slot_version(
+            table_id, feed, slot, win_fp)
+        self._union_despues_de_aplicar(feed, slot)
+        return payload
+
+    def _union_resolve_earlier_pending(self, table_id: int,
+                                       feed: _TableFeed,
+                                       current_slot) -> None:
+        """Resolución por AVANCE (redisparo del consejo,
+        2026-12-03): al llegar un voto para un slot, resolver
+        antes los slots pendientes ANTERIORES a él (en orden de
+        creación, que es el orden en que los flujos los
+        reportaron): un flujo que ya avanzó al slot nuevo no va
+        a votar el anterior, así que su voto ya no puede llegar.
+
+        Solo se resuelven los slots creados ANTES que el actual:
+        un slot creado después (otro flujo iba por delante) se
+        resuelve cuando le toque su turno en el orden. Si
+        resolver uno anterior cierra la mano (``hand_end``), las
+        votaciones se reinician y el slot actual queda fuera del
+        registro: el llamador lo vuelve a buscar y le devuelve
+        los votos que ya tenía (ver ``_union_public``).
+
+        Best effort: un slot anterior cuya aplicación canónica
+        falla (dato rancio) NO tumba el voto en curso: queda
+        como alarma ``union_slot_descartado`` y se elimina.
+        """
+        union = feed.union
+        ordered = list(union.slots.values())
+        try:
+            pos = ordered.index(current_slot)
+        except ValueError:
+            return
+        for slot in ordered[:pos]:
+            if slot.applied_fingerprint is not None:
+                continue
+            if not slot.versions:
+                continue
+            if union.slots.get(
+                    (slot.hand_id, slot.index)) is not slot:
+                continue
+            try:
+                self._union_resolve_slot(table_id, feed, slot)
+            except Exception as exc:
+                union.slots.pop((slot.hand_id, slot.index), None)
+                union.note_alarm(
+                    "union_slot_descartado",
+                    {"hand_id": slot.hand_id, "index": slot.index,
+                     "error": f"{type(exc).__name__}: {exc}",
+                     "message": "El slot pendiente anterior no se "
+                                "pudo aplicar al avanzar la votación "
+                                "(dato rancio): se descarta, no se "
+                                "reintenta."})
+                feed.note("union_slot_descartado",
+                          {"hand_id": slot.hand_id,
+                           "index": slot.index})
+
     def _union_public(self, table_id: int, table: dict,
                       feed: _TableFeed, stream, event: dict) -> dict:
         union = feed.union
@@ -1615,41 +1866,27 @@ class FeedHub:
             hand_key = event.get("hand_id")
         slot = union.slot(hand_key, stream.public_index)
         fp = public_fingerprint(event)
+        # Resolución por AVANCE (redisparo del consejo, 2026-12-03):
+        # antes de votar este slot, se resuelven los pendientes
+        # anteriores — un flujo que ya llegó aquí no va a votar
+        # aquellos. Los votos que este slot ya tenía de otros
+        # flujos se guardan: si resolver un anterior cierra la
+        # mano (hand_end), las votaciones se reinician y este slot
+        # queda fuera del registro, así que se vuelve a buscar (o
+        # se crea) y se le devuelven sus votos (re-votar es
+        # idempotente: add_vote no duplica votantes).
+        carried = [(fp0, v["event"], voter)
+                   for fp0, v in slot.versions.items()
+                   for voter in v["voters"]]
+        self._union_resolve_earlier_pending(table_id, feed, slot)
+        slot = union.slot(hand_key, stream.public_index)
+        for fp0, ev0, voter in carried:
+            slot.add_vote(fp0, ev0, voter)
         slot.add_vote(fp, dict(event), stream.key)
         n_streams = len(union.streams)
         applied_now = False
         outcome = None
         canonical_payload = None
-
-        def _apply_version(win_fp):
-            nonlocal applied_now, canonical_payload
-            win_event = slot.versions[win_fp]["event"]
-            canonical = dict(win_event)
-            canonical["session"] = union.primary_session
-            canonical["table"] = table_id
-            canonical_payload = self._apply_canonical(
-                table_id, feed, canonical)
-            slot.applied_fingerprint = win_fp
-            applied_now = True
-            # Las versiones perdedoras quedan como ALARMA (una por
-            # versión), nunca como fusión silenciosa.
-            for other_fp in slot.arrival:
-                if other_fp != win_fp \
-                        and other_fp not in slot.alarmed_fingerprints:
-                    slot.alarmed_fingerprints.add(other_fp)
-                    voters = slot.versions[other_fp]["voters"]
-                    for s in union.streams.values():
-                        if s.key in voters:
-                            self._union_alarm(
-                                feed, "dato_publico_discrepa", s,
-                                slot.versions[other_fp]["event"],
-                                {"message": "La versión de este "
-                                            "flujo de un dato público "
-                                            "no coincide con la "
-                                            "aplicada a la mesa "
-                                            "unida: NO se aplicó.",
-                                 "voters": voters})
-                            break
 
         if slot.applied_fingerprint is not None:
             if fp == slot.applied_fingerprint:
@@ -1669,29 +1906,40 @@ class FeedHub:
             # PRIMERA versión recibida (decisión documentada); la
             # segunda, si discrepa, cae en la rama de arriba como
             # alarma sin aplicarse.
-            _apply_version(fp)
+            canonical_payload = self._union_resolve_slot(
+                table_id, feed, slot)
+            applied_now = True
             outcome = "applied"
         else:
             majority = slot.majority_fingerprint()
             total_voters = sum(len(v["voters"])
                                for v in slot.versions.values())
             if majority is not None:
-                _apply_version(majority)
+                canonical_payload = self._union_resolve_slot(
+                    table_id, feed, slot)
+                applied_now = True
                 outcome = "applied" if fp == majority else "discrepancy"
             elif total_voters >= n_streams:
                 # Todos votaron y nadie llegó a dos: se aplica la
                 # primera recibida y las demás quedan como alarma.
-                _apply_version(slot.arrival[0])
+                canonical_payload = self._union_resolve_slot(
+                    table_id, feed, slot)
+                applied_now = True
                 outcome = "applied" if fp == slot.arrival[0] \
                     else "discrepancy"
             else:
                 outcome = "pending"
-        stream.public_index += 1
-        if etype == "hand_end" and slot.applied_fingerprint is not None:
-            union.reset_hand_votes()
-            union.merged_cards.clear()
-        if etype == "hand_start" and applied_now:
-            union.merged_cards.clear()
+        # El índice público del flujo avanza con su voto — SALVO
+        # que aplicar este voto cerrara la mano: reset_hand_votes
+        # ya puso a cero el índice de TODOS los flujos (el slot
+        # ya no está en el registro) y no se le suma 1 encima.
+        if union.slots.get((hand_key, stream.public_index)) is slot:
+            stream.public_index += 1
+        if outcome == "pending":
+            # Primera vez que un slot queda pendiente: aquí nace
+            # el hilo barredor perezoso, que lo resolverá por
+            # vencimiento aunque no llegue nada más.
+            self._ensure_union_sweeper()
         extra = {"applied": applied_now,
                  "detail": {"union": outcome, "type": etype,
                             "hand_id": hand_key}}
@@ -3112,6 +3360,15 @@ class FeedHub:
         if table is None:
             return {"available": False, "note": "La mesa no existe."}
         feed = self._feed(int(table_id))
+        # Barrido de vencidos en cada lectura de consejo (redisparo
+        # del consejo, 2026-12-03): si un dato público se quedó
+        # pendiente porque una pantalla se quedó muda, aquí se
+        # resuelve y el turno canónico se mueve ANTES de juzgar
+        # de quién es el turno. Sin este barrido, preguntar por
+        # el consejo con el turno congelado devolvería siempre
+        # «no es el turno del héroe». `_advice_for_stream` pasa
+        # por aquí, así que la lectura por pantalla también barre.
+        self.resolver_slots_vencidos(table_id)
         try:
             hero = self._hero_seat(table)
         except FeedError as exc:
@@ -3235,6 +3492,9 @@ class FeedHub:
             raises_faced_hand=ctx["raises_faced_hand"],
             hero_last_action=ctx["hero_last_action"],
             raises_since_hero_action=ctx["raises_since_hero_action"],
+            hero_checked_and_raised=bool(
+                ctx.get("hero_checked_and_raised", False)
+            ),
             still_to_act=ctx["still_to_act"],
             total_invested_pct=ctx["total_invested_pct"],
             partner_hand=partner_hand,

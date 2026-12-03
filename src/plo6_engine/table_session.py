@@ -440,6 +440,16 @@ class TableSession:
             self._street_first_actor = seat
         self._acted_street.add(seat)
         self._seats[seat].last_kind = kind
+        # Sello de subidas al momento de ESTA acción (cualquier
+        # tipo, no solo subidas): es la base para contar cuántas
+        # subidas ocurrieron DESPUÉS de la última acción del
+        # asiento — también cuando pasó (check) o igualó. Sin este
+        # sello en las acciones no agresivas, el spot «pasé y me
+        # subieron» quedaba invisible para el contexto de decisión
+        # (segunda acción tras el check, 2026-12-03). En raise_to
+        # el sello ya se puso tras el incremento; este es el mismo
+        # valor y no cambia ese caso.
+        self._raises_after_action[seat] = self.raises_street
         self.action_log.append(
             {
                 "seq": len(self.action_log),
@@ -484,9 +494,16 @@ class TableSession:
                     and s not in self._acted_street
                 )
         last = st.last_kind
+        # Subidas posteriores a la ÚLTIMA acción del asiento, sea
+        # cual sea: apostar/subir (me resubieron), PASAR (pasé y me
+        # subieron — la segunda acción tras el check es un caso
+        # propio del cerebro, 2026-12-03), igualar (igualé y
+        # subieron detrás) o postear la ciega (me subieron sobre la
+        # ciega). Antes el conteo solo existía si la última acción
+        # había sido agresiva y el spot del check quedaba en cero.
         raises_since = (
             self.raises_street - self._raises_after_action.get(seat, 0)
-            if last in ("raise", "bet")
+            if last is not None
             else 0
         )
         start_stack = _money(st.stack + st.hand_bet)
@@ -495,8 +512,18 @@ class TableSession:
             "raises_faced_hand": self.raises_hand,
             "hero_last_action": last,
             "raises_since_hero_action": raises_since,
+            # «Me volvieron a subir»: la acción le regresó con
+            # subida tras CUALQUIER acción suya de la calle — la
+            # agresiva (bet/raise) y también el check, el call y el
+            # post de ciega. Antes solo contaba la agresiva.
             "hero_was_reraised": bool(
-                last in ("raise", "bet") and raises_since >= 1
+                last is not None and raises_since >= 1
+            ),
+            # El spot con nombre propio: pasó en esta calle y le
+            # subieron detrás; la decisión que sigue es la SEGUNDA
+            # acción tras el check, no la primera de la calle.
+            "hero_checked_and_raised": bool(
+                last == "check" and raises_since >= 1
             ),
             "still_to_act": still,
             "total_invested_pct": (
