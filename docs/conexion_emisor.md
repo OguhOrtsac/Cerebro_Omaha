@@ -201,10 +201,10 @@ foto (`GET /api/feed/state`, bloque `feed.union`).
 3. Si falta un `seq`, el evento se rechaza con
    `SEQ_FUERA_DE_ORDEN` y `needs_snapshot: true`: el emisor
    resincroniza con un `snapshot`.
-4. Ningún asiento ocupado puede abrir mano con stack en
-   **0 exacto** (`ASIENTO_SIN_FICHAS`): antes del siguiente
-   `hand_start`, resincronizar con un `snapshot` que lo
-   recargue.
+4. Un asiento ocupado en stack **0 exacto** ya NO bloquea la
+   mano (sustituye al blindaje v2.2, 2026-12-03): la mano se abre,
+   el asiento no actúa esa mano y se reevalúa en la siguiente
+   (resync de stacks desde DealerInfoRSP.start_info).
 
 ## 8. Qué responde el servidor
 

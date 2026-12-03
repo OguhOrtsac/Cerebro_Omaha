@@ -58,6 +58,7 @@ from cc_server import (  # noqa: E402
     parse_cspacket,
     read_package,
 )
+from feed_core import clip_raise_to_legal  # noqa: E402
 from feed_core import FeedHub  # noqa: E402
 from gear_core import GearStore  # noqa: E402
 from panel_core import PanelStore  # noqa: E402
@@ -996,6 +997,350 @@ class TestIngestaServidor(unittest.TestCase):
             self.assertIn(decision["action"],
                           ("CHECK", "CALL", "BET", "RAISE", "FOLD"))
 
+    def test_mano_con_asiento_en_cero_se_abre_y_aconseja(self):
+        # Vivo 2026-12-03 (mesa 15084276): un asiento ocupado en 0
+        # NO bloquea la mano — se abre, el asiento en 0 no recibe
+        # cartas ni turno, y el cerebro aconseja igual. El asiento
+        # en 0 es seatid 2 (contrato 3): el turno pasa del asiento
+        # 2 al 4 sin esperarlo (los tres CALLs se aplican sin
+        # rechazo FUERA_DE_TURNO).
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        gameid = "261202202334-15084276-0000471-1"
+        start_info = [{"seatid": i, "chips": chips,
+                       "isInGame": True}
+                      for i, chips in enumerate(
+                          [560, 134, 0, 3690, 536, 5154])]
+        secuencia = [
+            rec("e0-win", "WinnerRSP",
+                {"winner": [],
+                 "current_profit": [
+                     {"seatid": 0, "uid": 1001,
+                      "current_profit": -7040},
+                     {"seatid": 1, "uid": 1002,
+                      "current_profit": -366},
+                     {"seatid": 2, "uid": 1003,
+                      "current_profit": 3144},
+                     {"seatid": 3, "uid": 1004,
+                      "current_profit": 2690},
+                     {"seatid": 4, "uid": 1005,
+                      "current_profit": -464},
+                     {"seatid": 5, "uid": 1006,
+                      "current_profit": 4154}]}),
+            rec("e1-dealer-parcial", "DealerInfoRSP",
+                {"start_info": [dict(s) for s in start_info],
+                 "gameid": gameid, "is_in_squid_round": False}),
+            rec("e1-dealer", "DealerInfoRSP",
+                {"start_info": [dict(s) for s in start_info],
+                 "gameid": gameid, "is_in_squid_round": False,
+                 "dealer": 3, "small_blind": 4, "big_blind": 5}),
+            rec("e1-hint", "RoundHintMultipleTableRSP",
+                {"roomtype": 24, "blind": 7, "ante": 0,
+                 "roomid": 15084276, "room_name": "PLO5 100BB",
+                 "seat_num": 6, "room_mode": "ROOM_MODE_CLUB",
+                 "room_type": "OMAHA_ROOM",
+                 "game_mode": "GAME_MODE_PLO_5_CARDS"}),
+            rec("e1-rs", "RoundStartBRC",
+                {"stage": "ROUND_PRE_FLOP", "cur_blind": 2}),
+            rec("e1-hc", "HandCardRSP",
+                {"card1": 262, "card2": 774, "card3": 515,
+                 "card4": 516, "card5": 523, "canViewHand": True}),
+            rec("e1-sb", "ActionBRC",
+                {"seatid": 4, "actionType": "ACTION_SB", "chips": 2,
+                 "handChips": 534}),
+            rec("e1-bb", "ActionBRC",
+                {"seatid": 5, "actionType": "ACTION_BB", "chips": 4,
+                 "handChips": 5150}),
+            rec("e1-notify", "ActionNotifyBRC",
+                {"seatid": 0, "call_need_chips": 4,
+                 "min_chipin": 4, "max_chipin": 500}),
+            # El héroe iguala, luego el asiento 2, y el turno
+            # salta el asiento 3 (0 fichas) hasta el asiento 4.
+            rec("e1-c0", "ActionBRC",
+                {"seatid": 0, "actionType": "ACTION_CALL", "chips": 4,
+                 "handChips": 556}),
+            rec("e1-c1", "ActionBRC",
+                {"seatid": 1, "actionType": "ACTION_CALL", "chips": 4,
+                 "handChips": 130}),
+            rec("e1-c3", "ActionBRC",
+                {"seatid": 3, "actionType": "ACTION_CALL", "chips": 4,
+                 "handChips": 3686}),
+        ]
+        for registro in secuencia:
+            feed_server._cc_ingest_packet(
+                "jugador1", paquete_cspacket(registro))
+        translator = feed_server._CC_TRANSLATORS["jugador1"]
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("snapshot"), 1,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hand_start"), 1,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hero_cards"), 1,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("action"), 5,
+                         stats)
+        # Los únicos descartes son los esperados de la vía por
+        # indicios (el WinnerRSP inicial sin mano activa, los dos
+        # DealerInfoRSP antes de que llegue el RoundHint, el
+        # RoundHint como pista y la notificación de turno); nada
+        # rechazado por el receptor (ni ASIENTO_SIN_FICHAS ni
+        # FUERA_DE_TURNO).
+        motivos = stats["descartados_por_motivo"]
+        self.assertEqual(motivos, {
+            "sin_mano_activa": 1, "sin_snapshot": 2,
+            "pista_mesa": 1, "notificacion_turno": 1}, stats)
+        self.assertFalse(any(
+            "ASIENTO_SIN_FICHAS" in u["reason"]
+            or "FUERA_DE_TURNO" in u["reason"]
+            for u in stats["untranslated"]), stats)
+        self.assertEqual(stats["letra"], "A")
+        # El snapshot incluye al asiento en 0 (contrato 3).
+        asientos = {s["seat"]: s for s in translator.snapshot_seats}
+        self.assertEqual(asientos[3]["stack"], 0, stats)
+        self.assertEqual(asientos[3]["kind"], "rival", stats)
+        # El consejo llegó como SCAction al jugador1.
+        self.assertTrue(self.bridge.sent,
+                        "el consejo debió llegar como SCAction")
+        for device_id, decision in self.bridge.sent:
+            self.assertEqual(device_id, "jugador1")
+            self.assertIn(decision["action"],
+                          ("CHECK", "CALL", "BET", "RAISE", "FOLD"))
+
+    def test_resync_stacks_entre_manos(self):
+        # Vivo 2026-12-03 (mesa 15084276, mano #496): la cuenta
+        # viva del cerebro se desfazó (un asiento marcaba 0
+        # mientras la mesa decía 37) y el hand_start se rechazó.
+        # Ahora, antes de cada mano, el traductor resincroniza los
+        # stacks desde DealerInfoRSP.start_info: la mano 2 trae el
+        # asiento 6 con 37 fichas (antes 5154) y el asiento 3 YA NO
+        # APARECE en start_info (en vivo, un asiento en 0 no sale
+        # en start_info) — el resync lo pone en 0 y reemite el
+        # snapshot; la mano 2 se abre y aconseja.
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        gameid_1 = "261202202334-15084276-0000471-1"
+        gameid_2 = "261202202334-15084276-0000472-1"
+        start_info_1 = [{"seatid": i, "chips": chips,
+                         "isInGame": True}
+                        for i, chips in enumerate(
+                            [560, 134, 5244, 3690, 536, 5154])]
+        # Mano 2: seatid 5 con 37 fichas; seatid 2 ausente (en 0).
+        start_info_2 = [{"seatid": i, "chips": chips,
+                         "isInGame": True}
+                        for i, chips in
+                        [(0, 560), (1, 134), (3, 3690), (4, 536),
+                         (5, 37)]]
+        profit = [{"seatid": i, "uid": 1001 + i,
+                   "current_profit": 0} for i in range(6)]
+        hint = {"roomtype": 24, "blind": 7, "ante": 0,
+                "roomid": 15084276, "room_name": "PLO5 100BB",
+                "seat_num": 6, "room_mode": "ROOM_MODE_CLUB",
+                "room_type": "OMAHA_ROOM",
+                "game_mode": "GAME_MODE_PLO_5_CARDS"}
+        mano_1 = [
+            rec("m1-win", "WinnerRSP",
+                {"winner": [], "current_profit": profit}),
+            rec("m1-dealer-parcial", "DealerInfoRSP",
+                {"start_info": [dict(s) for s in start_info_1],
+                 "gameid": gameid_1, "is_in_squid_round": False}),
+            rec("m1-dealer", "DealerInfoRSP",
+                {"start_info": [dict(s) for s in start_info_1],
+                 "gameid": gameid_1, "is_in_squid_round": False,
+                 "dealer": 3, "small_blind": 4, "big_blind": 5}),
+            rec("m1-hint", "RoundHintMultipleTableRSP", dict(hint)),
+            rec("m1-rs", "RoundStartBRC",
+                {"stage": "ROUND_PRE_FLOP", "cur_blind": 2}),
+            rec("m1-hc", "HandCardRSP",
+                {"card1": 262, "card2": 774, "card3": 515,
+                 "card4": 516, "card5": 523, "canViewHand": True}),
+            rec("m1-sb", "ActionBRC",
+                {"seatid": 4, "actionType": "ACTION_SB", "chips": 2,
+                 "handChips": 534}),
+            rec("m1-bb", "ActionBRC",
+                {"seatid": 5, "actionType": "ACTION_BB", "chips": 4,
+                 "handChips": 5150}),
+            rec("m1-notify", "ActionNotifyBRC",
+                {"seatid": 0, "call_need_chips": 4,
+                 "min_chipin": 4, "max_chipin": 500}),
+            # Cierra la mano 1: la ciega grande se lleva el bote.
+            rec("m1-cierre", "WinnerRSP",
+                {"winner": [{"seatid": 5, "uid": 1006, "chips": 6}],
+                 "current_profit": profit}),
+        ]
+        mano_2 = [
+            rec("m2-dealer-parcial", "DealerInfoRSP",
+                {"start_info": [dict(s) for s in start_info_2],
+                 "gameid": gameid_2, "is_in_squid_round": False}),
+            rec("m2-dealer", "DealerInfoRSP",
+                {"start_info": [dict(s) for s in start_info_2],
+                 "gameid": gameid_2, "is_in_squid_round": False,
+                 "dealer": 3, "small_blind": 4, "big_blind": 5}),
+            rec("m2-hint", "RoundHintMultipleTableRSP", dict(hint)),
+            rec("m2-rs", "RoundStartBRC",
+                {"stage": "ROUND_PRE_FLOP", "cur_blind": 2}),
+            rec("m2-hc", "HandCardRSP",
+                {"card1": 262, "card2": 774, "card3": 515,
+                 "card4": 516, "card5": 523, "canViewHand": True}),
+            rec("m2-sb", "ActionBRC",
+                {"seatid": 4, "actionType": "ACTION_SB", "chips": 2,
+                 "handChips": 534}),
+            rec("m2-bb", "ActionBRC",
+                {"seatid": 5, "actionType": "ACTION_BB", "chips": 4,
+                 "handChips": 33}),
+            rec("m2-notify", "ActionNotifyBRC",
+                {"seatid": 0, "call_need_chips": 4,
+                 "min_chipin": 4, "max_chipin": 500}),
+        ]
+        for registro in mano_1 + mano_2:
+            feed_server._cc_ingest_packet(
+                "jugador1", paquete_cspacket(registro))
+        translator = feed_server._CC_TRANSLATORS["jugador1"]
+        stats = translator.stats()
+        # El resync reemitió el snapshot entre manos (2 en total).
+        self.assertEqual(stats["sent_by_type"].get("snapshot"), 2,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hand_start"), 2,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hero_cards"), 2,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hand_end"), 1,
+                         stats)
+        motivos = stats["descartados_por_motivo"]
+        self.assertEqual(motivos, {
+            "sin_mano_activa": 1, "sin_snapshot": 2,
+            "pista_mesa": 1, "notificacion_turno": 2,
+            "sin_button": 1}, stats)
+        self.assertFalse(any(
+            "ASIENTO_SIN_FICHAS" in u["reason"]
+            or "FUERA_DE_TURNO" in u["reason"]
+            for u in stats["untranslated"]), stats)
+        self.assertEqual(stats["letra"], "A")
+        # Los stacks del snapshot resincronizado son los de la
+        # mesa: el asiento 6 con 37 y el ausente en 0.
+        asientos = {s["seat"]: s for s in translator.snapshot_seats}
+        self.assertEqual(asientos[6]["stack"], 37, stats)
+        self.assertEqual(asientos[3]["stack"], 0, stats)
+        # El consejo fluyó en las dos manos.
+        self.assertGreaterEqual(len(self.bridge.sent), 2, stats)
+        for device_id, decision in self.bridge.sent:
+            self.assertEqual(device_id, "jugador1")
+            self.assertIn(decision["action"],
+                          ("CHECK", "CALL", "BET", "RAISE", "FOLD"))
+
+    def test_consejo_recorta_subida_al_tope_efectivo(self):
+        # Regla de Hugo (2026-12-03): el cerebro nunca manda una
+        # subida por encima del máximo legal. El héroe tiene top
+        # set en el flop (A♠A♥K♠K♥ + A♦K♣2♥) y el cerebro quiere
+        # apostar 42 (la mitad del bote, 84), pero los rivales
+        # solo tienen 36 fichas cada uno tras igualar el preflop:
+        # el tope efectivo es 50 en total (14 ya apostados + 36
+        # que alguien puede igualar), así que el consejo sale
+        # como RAISE 36 (42 recortado a 50 − 14), con la nota
+        # raise_capado. Los números son el resultado determinista
+        # de esta secuencia fija (semilla del consejo fijada por
+        # mano y nº de acciones); lo que se afirma es el recorte,
+        # no la elección del cerebro.
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        gameid = "261202202334-15084276-0000471-1"
+        start_info = [{"seatid": i, "chips": chips,
+                       "isInGame": True}
+                      for i, chips in enumerate(
+                          [5000, 50, 50, 50, 50, 50])]
+        profit = [{"seatid": i, "uid": 1001 + i,
+                   "current_profit": 0} for i in range(6)]
+        hint = {"roomtype": 24, "blind": 7, "ante": 0,
+                "roomid": 15084276, "room_name": "PLO5 100BB",
+                "seat_num": 6, "room_mode": "ROOM_MODE_CLUB",
+                "room_type": "OMAHA_ROOM",
+                "game_mode": "GAME_MODE_PLO_5_CARDS"}
+        secuencia = [
+            rec("s-win", "WinnerRSP",
+                {"winner": [], "current_profit": profit}),
+            rec("s-dp", "DealerInfoRSP",
+                {"start_info": [dict(s) for s in start_info],
+                 "gameid": gameid, "is_in_squid_round": False}),
+            rec("s-d", "DealerInfoRSP",
+                {"start_info": [dict(s) for s in start_info],
+                 "gameid": gameid, "is_in_squid_round": False,
+                 "dealer": 3, "small_blind": 4, "big_blind": 5}),
+            rec("s-hint", "RoundHintMultipleTableRSP", dict(hint)),
+            rec("s-rs", "RoundStartBRC",
+                {"stage": "ROUND_PRE_FLOP", "cur_blind": 2}),
+            rec("s-hc", "HandCardRSP",
+                {"card1": 1038, "card2": 782, "card3": 1037,
+                 "card4": 781, "card5": 268, "canViewHand": True}),
+            rec("s-sb", "ActionBRC",
+                {"seatid": 4, "actionType": "ACTION_SB", "chips": 2,
+                 "handChips": 48}),
+            rec("s-bb", "ActionBRC",
+                {"seatid": 5, "actionType": "ACTION_BB", "chips": 4,
+                 "handChips": 46}),
+            rec("s-n0", "ActionNotifyBRC",
+                {"seatid": 0, "call_need_chips": 4,
+                 "min_chipin": 4, "max_chipin": 500}),
+            # El héroe sube al máximo pot-limit preflop (14 total)
+            # y todos igualan: bote 84, rivales con 36 cada uno.
+            rec("s-r0", "ActionBRC",
+                {"seatid": 0, "actionType": "ACTION_RAISE",
+                 "chips": 14, "handChips": 4986}),
+            rec("s-c1", "ActionBRC",
+                {"seatid": 1, "actionType": "ACTION_CALL",
+                 "chips": 14, "handChips": 36}),
+            rec("s-c2", "ActionBRC",
+                {"seatid": 2, "actionType": "ACTION_CALL",
+                 "chips": 14, "handChips": 36}),
+            rec("s-c3", "ActionBRC",
+                {"seatid": 3, "actionType": "ACTION_CALL",
+                 "chips": 14, "handChips": 36}),
+            rec("s-c4", "ActionBRC",
+                {"seatid": 4, "actionType": "ACTION_CALL",
+                 "chips": 12, "handChips": 36}),
+            rec("s-c5", "ActionBRC",
+                {"seatid": 5, "actionType": "ACTION_CALL",
+                 "chips": 10, "handChips": 36}),
+            rec("s-flop", "RoundStartBRC",
+                {"stage": "ROUND_FLOP", "board": [270, 525, 770],
+                 "cur_blind": 2}),
+            rec("s-k4", "ActionBRC",
+                {"seatid": 4, "actionType": "ACTION_CHECK",
+                 "chips": 0}),
+            rec("s-k5", "ActionBRC",
+                {"seatid": 5, "actionType": "ACTION_CHECK",
+                 "chips": 0}),
+            rec("s-n1", "ActionNotifyBRC",
+                {"seatid": 0, "call_need_chips": 0,
+                 "min_chipin": 0, "max_chipin": 500}),
+        ]
+        for registro in secuencia:
+            feed_server._cc_ingest_packet(
+                "jugador1", paquete_cspacket(registro))
+        translator = feed_server._CC_TRANSLATORS["jugador1"]
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("snapshot"), 1,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hand_start"), 1,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("action"), 10,
+                         stats)
+        self.assertEqual(stats["descartados_por_motivo"], {
+            "sin_mano_activa": 1, "sin_snapshot": 2,
+            "pista_mesa": 1, "notificacion_turno": 2}, stats)
+        # La subida del consejo está recortada al tope efectivo:
+        # el cerebro pidió 42 y salió 36 (tope 50 − 14 apostados).
+        subidas = [d for _dev, d in self.bridge.sent
+                   if d["action"] in ("RAISE", "BET")]
+        self.assertEqual(len(subidas), 1, self.bridge.sent)
+        self.assertEqual(subidas[0]["amount"], 36.0, subidas)
+        self.assertEqual(
+            subidas[0]["explanation"]["raise_capado"],
+            {"pedido": 42.0, "tope": 50.0, "accion": "RAISE",
+             "motivo": "subida recortada al máximo legal"},
+            subidas)
+        for _dev, decision in self.bridge.sent:
+            self.assertIn(decision["action"],
+                          ("CHECK", "CALL", "BET", "RAISE", "FOLD"))
+
     def test_usuario_sin_panel_no_asigna_letra_pero_no_tumba(self):
         for registro in mano_plo5_legal():
             feed_server._cc_ingest_packet(
@@ -1046,6 +1391,109 @@ class TestIngestaServidor(unittest.TestCase):
         self.assertEqual(stats["letra"], "A")
         self.assertIsNotNone(self._tabla_por_huella("101"))
         self.assertTrue(self.bridge.sent)
+
+
+class TestClipRaise(unittest.TestCase):
+    """El consejo nunca manda una subida imposible (Hugo,
+    2026-12-03): la subida se recorta al máximo legal — el menor
+    entre el máximo pot-limit y lo que algún rival vivo puede
+    igualar (tope efectivo) — y si recortar deja de ser subida,
+    cae a igualar o pasar."""
+
+    def _limits(self, **kw):
+        limits = {
+            "to_call": 10.0,
+            "call_amount": 10.0,
+            "min_raise_to": 20.0,
+            "max_raise_to": 50.0,
+            "effective_max_raise_to": 30.0,
+            "can_raise": True,
+        }
+        limits.update(kw)
+        return limits
+
+    def test_raise_por_encima_del_tope_efectivo_se_recorta(self):
+        # Rival corto: nadie puede igualar más de 30 en total.
+        action, amount, nota = clip_raise_to_legal(
+            "RAISE", 45.0, limits=self._limits(), street_bet=0.0)
+        self.assertEqual(action, "RAISE")
+        self.assertEqual(amount, 30.0)
+        self.assertEqual(nota["pedido"], 45.0)
+        self.assertEqual(nota["tope"], 30.0)
+
+    def test_raise_por_encima_del_maximo_pot_limit_se_recorta(self):
+        # Sin rival corto: el tope efectivo ES el pot-limit (50).
+        action, amount, nota = clip_raise_to_legal(
+            "RAISE", 80.0,
+            limits=self._limits(effective_max_raise_to=50.0),
+            street_bet=0.0)
+        self.assertEqual((action, amount), ("RAISE", 50.0))
+        self.assertEqual(nota["tope"], 50.0)
+
+    def test_raise_dentro_del_tope_no_cambia(self):
+        action, amount, nota = clip_raise_to_legal(
+            "RAISE", 25.0, limits=self._limits(), street_bet=0.0)
+        self.assertEqual((action, amount), ("RAISE", 25.0))
+        self.assertIsNone(nota)
+
+    def test_ejemplo_de_hugo_sin_subida_posible_cae_a_igualar(self):
+        # Alguien sube a 2 (su all-in) y el siguiente tiene solo
+        # 1.5: el tope efectivo es 2, la apuesta vigente — subir
+        # no gana nada, así que el consejo iguala.
+        limits = {
+            "to_call": 2.0,
+            "call_amount": 2.0,
+            "min_raise_to": 6.0,
+            "max_raise_to": 94.0,
+            "effective_max_raise_to": 2.0,
+            "can_raise": True,
+        }
+        action, amount, nota = clip_raise_to_legal(
+            "RAISE", 100.0, limits=limits, street_bet=0.0)
+        self.assertEqual((action, amount), ("CALL", 2.0))
+        self.assertEqual(nota["accion"], "CALL")
+
+    def test_tope_por_debajo_de_la_subida_minima_cae_a_igualar(self):
+        # Tope 15 < subida mínima 20 y no es el all-in del héroe:
+        # no hay subida legal.
+        action, amount, nota = clip_raise_to_legal(
+            "RAISE", 40.0,
+            limits=self._limits(effective_max_raise_to=15.0),
+            street_bet=0.0)
+        self.assertEqual((action, amount), ("CALL", 10.0))
+
+    def test_sin_tope_efectivo_cae_a_igualar(self):
+        # Nadie puede igualar nada (todos all-in o foldeados).
+        action, amount, nota = clip_raise_to_legal(
+            "RAISE", 40.0,
+            limits=self._limits(effective_max_raise_to=None,
+                                max_raise_to=None,
+                                can_raise=False),
+            street_bet=0.0)
+        self.assertEqual((action, amount), ("CALL", 10.0))
+
+    def test_bet_sin_apuesta_vigente_se_recorta(self):
+        action, amount, nota = clip_raise_to_legal(
+            "BET", 50.0,
+            limits=self._limits(to_call=0.0, call_amount=0.0,
+                                min_raise_to=4.0),
+            street_bet=0.0)
+        self.assertEqual((action, amount), ("BET", 30.0))
+
+    def test_bet_con_tope_en_cero_cae_a_pasar(self):
+        action, amount, nota = clip_raise_to_legal(
+            "BET", 50.0,
+            limits=self._limits(to_call=0.0, call_amount=0.0,
+                                min_raise_to=4.0,
+                                effective_max_raise_to=0.0),
+            street_bet=0.0)
+        self.assertEqual((action, amount), ("CHECK", 0.0))
+
+    def test_acciones_que_no_suben_no_cambian(self):
+        for action in ("CALL", "CHECK", "FOLD"):
+            got = clip_raise_to_legal(
+                action, 10.0, limits=self._limits(), street_bet=0.0)
+            self.assertEqual(got, (action, 10.0, None))
 
 
 class TestPuenteRobusto(unittest.TestCase):

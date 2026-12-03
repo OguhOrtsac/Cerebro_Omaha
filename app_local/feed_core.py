@@ -57,6 +57,21 @@ los stacks registrados de la mesa), y el alimentador sintético
 —corregido en A-017— ya resincroniza antes de abrir mano, así
 que su flujo sigue válido con el blindaje puesto.
 
+v2.2-superseded (2026-12-03, vivo, decisión de Hugo): el
+blindaje v2.2 queda SUSTITUIDO — un asiento ocupado en 0 NO
+bloquea la mano. En vivo se vio que el 0 pasa (el que queda sin
+fichas no recibe cartas y se queda sentado ~30 s para recomprar)
+y que el blindaje paraba TODA la mesa por un asiento (mesa
+roomid 15084276, mano #496: el asiento 6 del contrato marcaba 0
+vivo mientras la mesa decía 37). La mano se abre, el asiento en
+0 simplemente no actúa (la sesión nunca le da el turno) y se
+reevalúa cada mano: el ingestor resincroniza los stacks vivos
+desde DealerInfoRSP.start_info antes de cada mano. El código
+``ASIENTO_SIN_FICHAS`` ya no se emite; el rechazo A-017
+(«mano fantasma» por alimentador que dejaba asientos en 0 y
+abría manos) queda cubierto por la resincronización por mano
+en vez de por el bloqueo.
+
 v2.3 (2026-11-09, integración de doble board, docs/plo6_doble.md
 §12): el receptor acepta también las mesas de DOBLE BOARD
 ``PLO6_DB`` y ``PLO5_DB`` con ``boards: 2`` (cash y torneo),
@@ -209,6 +224,79 @@ def _es_numero(value) -> bool:
 
 def _money(value) -> float:
     return round(float(value), 2)
+
+
+def clip_raise_to_legal(action: str, amount: float, *, limits,
+                       street_bet: float):
+    """Recorta una subida (BET/RAISE) del consejo al máximo legal.
+
+    Regla de Hugo (vivo 2026-12-03): el cerebro NUNCA manda una
+    subida imposible. El tope es ``effective_max_raise_to`` de la
+    sesión — el menor entre el máximo pot-limit y lo que algún
+    rival vivo puede igualar por completo (su apuesta de calle +
+    su stack) —, así que una subida por encima se RECORTA a ese
+    tope en vez de mandar una subida ilegal que el receptor (o
+    la mesa real) rechaza. Ejemplo de Hugo: alguien sube a 2 (su
+    all-in) y el siguiente tiene solo 1.5 — el héroe no puede
+    subir a all-in porque nadie tiene más; la subida se capa a
+    lo que el campo puede igualar (2, el all-in del primero; el
+    de 1.5 iguala corto).
+
+    ``amount`` son las fichas que el héroe AÑADE ahora (la
+    semántica de ``Decision.amount``); el tope es un TOTAL de
+    calle, así que el añadido máximo es tope − apuesta de calle.
+    Si recortar deja de ser subida (el tope no supera la apuesta
+    vigente, o queda por debajo de la subida mínima sin ser
+    all-in del héroe), la acción cae a CALL (o CHECK si no hay
+    nada que igualar): el cerebro aconseja lo máximo legal que
+    sí se puede, nunca una acción imposible.
+
+    Devuelve ``(acción, monto, nota)``; ``nota`` es None cuando
+    no hubo recorte, y un dict con el monto pedido, el tope y la
+    acción resultante cuando lo hubo (o cuando la subida cayó
+    a igualar/pasar).
+    """
+    if action not in ("RAISE", "BET"):
+        return action, amount, None
+    limits = limits or {}
+    cap_total = limits.get("effective_max_raise_to")
+    if cap_total is None:
+        cap_total = limits.get("max_raise_to")
+    call_amount = _money(limits.get("call_amount") or 0)
+    to_call = _money(limits.get("to_call") or 0)
+    if cap_total is None or not limits.get("can_raise", True):
+        # Nadie puede igualar nada (o no se puede subir): la
+        # única jugada legal es igualar o pasar.
+        fallback = "CHECK" if to_call <= 0 else "CALL"
+        return fallback, 0.0 if fallback == "CHECK" else call_amount, {
+            "pedido": _money(amount), "tope": None,
+            "accion": fallback,
+            "motivo": "sin tope efectivo: nadie puede igualar",
+        }
+    cap_total = _money(cap_total)
+    max_added = _money(cap_total - _money(street_bet))
+    if _money(amount) <= max_added:
+        return action, amount, None
+    min_total = limits.get("min_raise_to")
+    if (max_added <= call_amount
+            or (min_total is not None
+                and cap_total < _money(min_total))):
+        # Recortar deja de ser subida: el tope no supera la
+        # apuesta vigente, o queda por debajo de la subida mínima
+        # sin ser el all-in del héroe (el all-in corto sí es
+        # legal, pero aquí el tope no es el all-in del héroe:
+        # su stack es mayor que el añadido capado).
+        fallback = "CHECK" if to_call <= 0 else "CALL"
+        return fallback, 0.0 if fallback == "CHECK" else call_amount, {
+            "pedido": _money(amount), "tope": cap_total,
+            "accion": fallback,
+            "motivo": "el tope efectivo no deja subida legal",
+        }
+    return action, float(max_added), {
+        "pedido": _money(amount), "tope": cap_total,
+        "accion": action,
+        "motivo": "subida recortada al máximo legal",
+    }
 
 
 def position_name(occupied: list[int], button, seat: int):
@@ -2110,32 +2198,23 @@ class FeedHub:
                 "La sesión aún guarda una mano sin cerrar (bote o "
                 "acciones pendientes): resincroniza con un «snapshot».",
                 status=409)
-        # Blindaje del hand_start (v2.2; decisión expresa del
-        # usuario, 2026-11-05 — cierra el hallazgo de A-017): un
-        # asiento OCUPADO con el stack VIVO en 0 no puede actuar en
-        # absoluto — la sesión nunca le da el turno, su ciega jamás
-        # se postea y la «mano» sería una farsa sin bote (la mano
-        # fantasma). Se rechaza ANTES de abrir, con el estado
-        # intacto; la vía de recarga es el snapshot (que reinicia
-        # la sesión con los stacks registrados de la mesa) o
-        # levantar al quebrado en el programa. La puerta es sobre
-        # el 0 EXACTO: un stack corto pero mayor que 0 SÍ abre
-        # (puede postear parcial, all-in: caso legal).
+        # Asientos en 0 (Hugo, vivo 2026-12-03 — sustituye el
+        # blindaje v2.2): un asiento ocupado con el stack vivo en 0
+        # NO juega la mano (no recibe cartas; la sesión nunca le da
+        # el turno: _next_actor exige stack > 0) pero TAMPOCO
+        # bloquea la mesa. El sistema lo deja sentado ~30 s para que
+        # recompre y se reevalúa cada mano: el ingestor
+        # resincroniza los stacks vivos desde
+        # DealerInfoRSP.start_info antes de cada mano. Sin
+        # temporizador en el cerebro. La mano se abre y el asiento
+        # en 0 simplemente no actúa; se deja nota de diagnóstico.
         sin_fichas = [
             row["seat"] for row in session.snapshot()["seats"]
             if row["kind"] != "empty" and _money(row["stack"]) == 0
         ]
         if sin_fichas:
-            raise FeedError(
-                "ASIENTO_SIN_FICHAS",
-                "No se puede abrir la mano: el/los asientos "
-                f"{', '.join(str(s) for s in sin_fichas)} están "
-                "ocupados pero sin fichas (stack vivo en 0) y un "
-                "asiento en 0 no puede actuar ni postear ciegas. "
-                "Recarga su stack antes de «hand_start» (un "
-                "«snapshot» reinicia la sesión con los stacks "
-                "registrados de la mesa) o levántalo de la mesa.",
-                status=409)
+            feed.note("asientos_sin_fichas_saltados", {
+                "asientos": sin_fichas, "mano": hand_id})
         # La sesión abre con la lista de boards de la variante:
         # una lista vacía por board, por separado (§12, punto 7).
         empty_boards = [[] for _ in range(num_boards)]
@@ -2736,7 +2815,19 @@ class FeedHub:
                 brain_module.simulate_equity = original
         else:
             decision = _decide(state)
+        # Recorte de subida (Hugo 2026-12-03): el cerebro nunca
+        # manda una subida por encima del máximo legal (tope
+        # efectivo: lo que algún rival vivo puede igualar, y el
+        # máximo pot-limit). Se recorta aquí, en el consejo, antes
+        # de que viaje como SCAction a la APK.
+        action, amount, cap_note = clip_raise_to_legal(
+            decision.action.value, decision.amount,
+            limits=limits,
+            street_bet=float(hero_row["street_bet"]))
         ex = decision.explanation
+        if cap_note is not None:
+            ex = dict(ex)
+            ex["raise_capado"] = cap_note
         result = {
             "available": True,
             "seat": target,
@@ -2754,8 +2845,8 @@ class FeedHub:
             "equity_board2": ex.get("equity_board2"),
             "scoop_rate": ex.get("scoop_rate"),
             "decision": {
-                "action": decision.action.value,
-                "amount": decision.amount,
+                "action": action,
+                "amount": amount,
                 "explanation": ex,
             },
         }
@@ -2866,6 +2957,16 @@ class FeedHub:
                 if feed.tournament else "por_defecto"
             ex = dict(ex)
             ex["tournament"] = torneo_info
+        # Recorte de subida (Hugo 2026-12-03): igual que en Omaha —
+        # después de la puerta ICM, que también puede cambiar la
+        # acción y el monto. El consejo nunca sale con una subida
+        # por encima del máximo legal (tope efectivo y pot-limit).
+        action, amount, cap_note = clip_raise_to_legal(
+            action, amount, limits=limits,
+            street_bet=float(hero_row["street_bet"]))
+        if cap_note is not None:
+            ex = dict(ex)
+            ex["raise_capado"] = cap_note
         result = {
             "available": True,
             "seat": target,
