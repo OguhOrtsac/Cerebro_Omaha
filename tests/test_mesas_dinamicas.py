@@ -932,6 +932,141 @@ class TestMesasDinamicasServidor(unittest.TestCase):
         self.assertTrue(payload.get("applied"), payload)
         self.assertEqual(self._tabla(table_id)["num_seats"], 7)
 
+    def test_force_bb_fuera_de_turno_se_acepta_sin_mover_el_turno(self):
+        # FORCE_BB (2026-12-03, mesa 7 mano #30): el jugador que se
+        # acaba de sentar postea la ciega para que lo repartan, y
+        # ese posteo llega FUERA DE TURNO por diseño. Antes se
+        # rechazaba FUERA_DE_TURNO, sus fichas no entraban al pozo
+        # (3 en vez de 5), la subida a 9 se rechazaba SUBIDA_ILEGAL
+        # (máx 7) y el turno se congelaba. Ahora se acepta y suma
+        # al pozo SIN mover el turno.
+        status, snap = self._post(
+            snapshot(table_key=778, num_seats=6,
+                     seats=asientos(4, heroe=1), session="ses-fbb",
+                     seq=1), "jugador1")
+        self.assertEqual(status, 200, snap)
+        self.assertTrue(snap.get("applied"), snap)
+        table_id = snap["table"]
+
+        def ev(seq, **extra):
+            event = {"session": "ses-fbb", "seq": seq,
+                     "source_screen": "jugador1", "table": table_id}
+            event.update(extra)
+            return event
+
+        def foto():
+            return self._sessions[table_id].snapshot()
+
+        for event in (
+                ev(2, type="hand_start", hand_id="h-fbb", button=1,
+                   hand_kind="normal"),
+                ev(3, type="action", seat=2, action="post",
+                   amount=10.0),
+                ev(4, type="action", seat=3, action="post",
+                   amount=20.0)):
+            status, payload = self._post(event, "jugador1")
+            self.assertEqual(status, 200, payload)
+            self.assertTrue(payload.get("applied"), payload)
+        # Ciegas puestas: bote 30, turno del asiento 4.
+        self.assertEqual(foto()["pot_total"], 30.0)
+        self.assertEqual(foto()["turn_seat"], 4)
+        # FORCE_BB del héroe (asiento 1) fuera de turno: se acepta,
+        # el bote sube a 50 y el turno SIGUE en el asiento 4.
+        status, payload = self._post(
+            ev(5, type="action", seat=1, action="post", amount=20.0),
+            "jugador1")
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("applied"), payload)
+        self.assertEqual(foto()["pot_total"], 50.0)
+        self.assertEqual(foto()["turn_seat"], 4)
+        # El héroe ya puso 20 (= la ciega grande): no tiene nada
+        # que igualar cuando le llega el turno.
+        status, hero = self._post(
+            ev(6, type="hero_cards", seat=1,
+               cards=["As", "Ah", "Kd", "Qc", "Js"]), "jugador1")
+        self.assertEqual(status, 200, hero)
+        self.assertTrue(hero.get("applied"), hero)
+        status, payload = self._post(
+            ev(7, type="action", seat=4, action="call", amount=20.0),
+            "jugador1")
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("applied"), payload)
+        self.assertEqual(foto()["turn_seat"], 1)
+        status, payload = self._post(
+            ev(8, type="action", seat=1, action="check"), "jugador1")
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("applied"), payload)
+
+    def test_asiento_no_repartido_no_recibe_turno(self):
+        # Mesa 6, mano 22 (2026-12-03): un jugador se sienta en
+        # medio de la mano (seatid 5, mourão09) y todavía no juega
+        # (sentado después del botón, esperando a que pase): tiene
+        # fichas > 0 y está sentado, pero NO está repartido (no en
+        # start_info). Antes el cerebro lo contaba como en la mano
+        # y esperaba su turno, rechazando a los demás con
+        # FUERA_DE_TURNO («Actúa el asiento 6 y el evento trae al
+        # 1/2/3/4/5») y el bote quedaba en 0. Con «dealt» en el
+        # hand_start, el turno lo salta y la mano fluye.
+        status, snap = self._post(
+            snapshot(table_key=779, num_seats=6,
+                     seats=asientos(6, heroe=1), session="ses-nd",
+                     seq=1), "jugador1")
+        self.assertEqual(status, 200, snap)
+        self.assertTrue(snap.get("applied"), snap)
+        table_id = snap["table"]
+
+        def ev(seq, **extra):
+            event = {"session": "ses-nd", "seq": seq,
+                     "source_screen": "jugador1", "table": table_id}
+            event.update(extra)
+            return event
+
+        def foto():
+            return self._sessions[table_id].snapshot()
+
+        # Mano con 6 sentados pero solo 5 repartidos (el 6 no).
+        status, payload = self._post(
+            ev(2, type="hand_start", hand_id="h-nd", button=3,
+               hand_kind="normal", dealt=[1, 2, 3, 4, 5]),
+            "jugador1")
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("applied"), payload)
+        # El turno inicial es la SB (asiento 4), no el 6.
+        self.assertEqual(foto()["turn_seat"], 4)
+        for event in (
+                ev(3, type="action", seat=4, action="post",
+                   amount=10.0),
+                ev(4, type="action", seat=5, action="post",
+                   amount=20.0)):
+            status, payload = self._post(event, "jugador1")
+            self.assertEqual(status, 200, payload)
+            self.assertTrue(payload.get("applied"), payload)
+        # Tras la BB, el turno SALTA al 6 (no repartido) y cae en
+        # el héroe (asiento 1); el bote trae las ciegas (30).
+        self.assertEqual(foto()["turn_seat"], 1)
+        self.assertEqual(foto()["pot_total"], 30.0)
+        status, hero = self._post(
+            ev(5, type="hero_cards", seat=1,
+               cards=["As", "Ah", "Kd", "Qc", "Js"]), "jugador1")
+        self.assertEqual(status, 200, hero)
+        self.assertTrue(hero.get("applied"), hero)
+        advice = hero.get("advice") or {}
+        self.assertTrue(advice.get("available"), hero)
+        # La mano sigue: el héroe iguala y el turno va al 2, nunca
+        # al 6.
+        status, payload = self._post(
+            ev(6, type="action", seat=1, action="call", amount=20.0),
+            "jugador1")
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("applied"), payload)
+        self.assertEqual(foto()["turn_seat"], 2)
+        status, payload = self._post(
+            ev(7, type="action", seat=2, action="call", amount=20.0),
+            "jugador1")
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("applied"), payload)
+        self.assertEqual(foto()["turn_seat"], 3)
+
     def test_quitar_un_asiento_entre_manos_si_se_aplica_y_encoge(self):
         # Regla simétrica al crecimiento (2026-12-03, rama
         # standup-media-mano, vivo mano #554): un snapshot
