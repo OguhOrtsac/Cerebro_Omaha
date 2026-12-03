@@ -146,7 +146,13 @@ falta»). Piezas:
    lectura: SE APLICA y la mesa crece (los stacks y la mano no
    se comparan: cambian durante el juego). Si llega en medio
    de una mano, espera al próximo snapshot entre manos
-   (`roster_growth_pending`).
+   (`roster_growth_pending`). Simétrico (2026-12-03, rama
+   standup-media-mano, vivo mano #554): si el snapshot SOLO
+   QUITA asientos — mismo descriptor, cada asiento del snapshot
+   nuevo estaba en el aplicado con el mismo nombre — también es
+   un cambio de elenco: SE APLICA y la mesa encoge (el que se
+   levantó en media mano ya no sale en la mano siguiente); en
+   medio de una mano espera igual (`roster_shrink_pending`).
 5. **Un reporte discrepante o en espera SÍ consume el `seq` de
    su flujo** (el flujo reportó; su siguiente dato es el
    siguiente), pero NO consume nada en la sesión canónica.

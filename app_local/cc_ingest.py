@@ -110,8 +110,17 @@ import json
 import re
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 from cc_server import parse_cspacket  # noqa: F401  (re-exportado)
+from estado_mesas import (  # noqa: E402  (persistencia de mesas)
+    ESTADO_ESCRITURA_MIN_S,
+    ESTADO_TTL_S,
+    cargar_estado_dispositivo,
+    guardar_estado_dispositivo,
+    resumen_estado,
+    validar_estado,
+)
 
 try:
     # Decodificador protobuf (ppp_protobuf.py): solo se usa para
@@ -121,9 +130,15 @@ try:
 except ImportError:  # pragma: no cover - el decodificador es opcional
     decode_packet_data = None
 
+# Historial de bugs y parones (docs/historial_bugs.md): un
+# snapshot retenido es una mano que no arranca y va al historial,
+# una línea por incidente. El registro es secundario y nunca puede
+# romper la ingesta.
+from historial_bugs import parsear_gameid, registrar_incidente
+
 CARD_RE = re.compile(r"^[2-9TJQKA][shdc]$")
 TYPES = ("snapshot", "hand_start", "hero_cards", "board", "action",
-         "hand_end")
+         "hand_end", "seat_left")
 ACTIONS = ("fold", "check", "call", "bet", "raise", "post")
 STREETS = ("flop", "turn", "river")
 STREET_NEW_CARDS = {"flop": 3, "turn": 1, "river": 1}
@@ -211,8 +226,11 @@ def build_snapshot_event(*, table, session, seq, source_screen, seats,
     """Evento snapshot: abre la sesión (seq=1) o resincroniza todo.
 
     ``descriptor`` va PLANO en el nivel superior (variant, boards,
-    format, sb, bb y, si existen, special_hands): es lo que leen el
-    resolutor de mesas dinámicas, el validador y la huella pública.
+    format, sb, bb, display_factor y, si existen, special_hands):
+    es lo que leen el resolutor de mesas dinámicas, el validador y
+    la huella pública. ``display_factor`` es el factor de
+    presentación (unidad de pantalla por ficha del tráfico); si el
+    descriptor no lo trae, el evento tampoco.
     ``seats``: lista {seat, kind, name, stack} con exactamente un
     kind="yo". Un asiento ocupado PUEDE llevar stack en 0 exacto
     (Hugo, vivo 2026-12-03): está sentado sin fichas, no recibe
@@ -274,7 +292,7 @@ def build_snapshot_event(*, table, session, seq, source_screen, seats,
                        source_screen)
     ev["seats"] = seats
     for key in ("variant", "boards", "format", "sb", "bb",
-                "special_hands"):
+                "display_factor", "special_hands"):
         if descriptor.get(key) is not None:
             ev[key] = descriptor[key]
     ev["hand"] = hand
@@ -383,6 +401,29 @@ def build_hand_end_event(*, table, session, seq, hand_id,
     ev = common_fields(table, session, seq, "hand_end", hand_id,
                        source_screen)
     ev["winners"] = list(winners)
+    return ev
+
+
+def build_seat_left_event(*, table, session, seq, hand_id,
+                          source_screen, seat):
+    """Evento seat_left: un asiento se levanta en media mano
+    (StandUpBRC / OtherLeaveRoomBRC).
+
+    El receptor lo saca de la rotación de turnos DE INMEDIATO,
+    sin esperar su turno y sin tocar bote, calle ni apuestas
+    (ver ``_on_roster`` y ``FeedHub._ev_seat_left``). No es una
+    acción ``fold``: un fold exige ser el asiento en turno y se
+    rechazaría FUERA_DE_TURNO justo cuando el que se fue NO era
+    el siguiente en actuar, que es el atorón que esto arregla
+    (vivo 2026-12-03, mano #554). ``seat`` es el asiento del
+    contrato (1..7)."""
+    if isinstance(seat, bool) or not isinstance(seat, int) \
+            or not 1 <= seat <= 7:
+        raise IngestError(
+            f"seat_left requiere asiento del contrato 1..7: {seat!r}")
+    ev = common_fields(table, session, seq, "seat_left", hand_id,
+                       source_screen)
+    ev["seat"] = seat
     return ev
 
 
@@ -591,6 +632,12 @@ STAGE_NAME = {0: "ROUND_NONE", 1: "ROUND_PRE_FLOP", 2: "ROUND_FLOP",
               3: "ROUND_TURN", 4: "ROUND_RIVER", 5: "ROUND_COMPLETE"}
 STREET_NEW = {"flop": 3, "turn": 1, "river": 1}
 
+# Longitud ACUMULADA del board por calle (flop 3, turn 4, river 5):
+# los mensajes traen a veces solo las cartas nuevas y a veces el
+# board acumulado; el diff posicional (ver _diff_board) usa estas
+# longitudes para reconocer la calle por su tamaño.
+STREET_CUMULATIVE = {"flop": 3, "turn": 4, "river": 5}
+
 # ActionType (shell/ppp, valores numéricos verificados, informe
 # PPP-focus §1.3) -> acción del contrato. None = no es una acción de
 # poker del feed (se registra como no traducido, con su motivo).
@@ -734,6 +781,36 @@ def _as_int(value):
     return None
 
 
+def display_factor(sb_fichas, round_hint):
+    """Factor de presentación de la mesa: cuánto vale UNA ficha
+    del tráfico en la unidad que muestra la pantalla.
+
+    ``sb_fichas`` es la ciega chica en fichas del tráfico — la
+    misma que ``RoomInfo.blind`` cuando es la fuente (PLO5: 2;
+    doble: 1); cuando el RoomInfo no llegó (vía por indicios),
+    es la ciega chica resuelta de posteos/cur_blind, que en vivo
+    coincide con ella — y ``round_hint`` es el último
+    RoundHintMultipleTableRSP, cuya ``blind`` es la ciega chica
+    en la escala de la pantalla multiplicada por 100 (PLO5: 7
+    -> 0.07; doble: 3 -> 0.03). Factor = (blind/100)/sb:
+    PLO5 -> 0.035, doble -> 0.03. None si falta alguna de las
+    dos o no es positiva: sin factor no hay conversión, el
+    mensaje del consejo cae a las fichas del tráfico.
+
+    SOLO presentación: nada se multiplica en el sistema; el
+    ``amount`` de ejecución sigue en fichas del tráfico."""
+    if isinstance(sb_fichas, bool):
+        return None
+    if not isinstance(sb_fichas, (int, float)):
+        return None
+    if float(sb_fichas) <= 0:
+        return None
+    hint_blind = _as_int((round_hint or {}).get("blind"))
+    if hint_blind is None or hint_blind <= 0:
+        return None
+    return (hint_blind / 100.0) / float(sb_fichas)
+
+
 def _as_str(value):
     return value if isinstance(value, str) and value else None
 
@@ -832,20 +909,36 @@ def _action_from_type(action_type):
     return None, "ActionType %s sin mapeo en la tabla" % num
 
 
-def _variante_doble_board(base, room):
-    """PLO5/PLO6 -> PLO5_DB/PLO6_DB si RoomInfo.additionalBoard=1
-    (o bombpotAdditionalBoard): UN board adicional = doble board
-    (verificado en vivo 2026-12-03, mesa 15101584: additionalBoard
-    1, gameMode 18 = PLO6 sin marca de doble board; la app compone
-    el rótulo «Double Board» desde este campo). La variante del
-    snapshot MANDA desde el primer snapshot: el receptor no acepta
-    cambiarla después (SNAPSHOT_INVALIDO), así que la promoción
-    es al construir el snapshot, no en juego (ver _on_round_start:
-    si llega second_board en una mesa declarada sencilla, se salta
-    con diagnóstico)."""
+def _tiene_segundo_board(table_status):
+    """True si el TableStatus muestra segundo board (multiBoards o
+    una lista secondBoard no vacía)."""
+    ts = table_status or {}
+    if not isinstance(ts, dict):
+        return False
+    if ts.get("multiBoards"):
+        return True
+    second = ts.get("secondBoard")
+    return isinstance(second, list) and len(second) > 0
+
+
+def _variante_doble_board(base, room, table_status=None):
+    """PLO5/PLO6 -> PLO5_DB/PLO6_DB si hay SEÑAL de doble board.
+
+    DETECCIÓN, no suposición: la mesa es doble board si
+    RoomInfo.additionalBoard=1 (o bombpotAdditionalBoard) o si el
+    TableStatus ya muestra el segundo board (multiBoards /
+    secondBoard). Sin señal, la mesa queda sencilla y se enruta al
+    cerebro de un board. La segunda señal es el tráfico en juego:
+    si llega un second_board en una mesa declarada sencilla, el
+    traductor lo detecta ahí y re-emite el snapshot como _DB (ver
+    _promover_doble_board): el receptor acepta el cambio de
+    variante sencilla -> _DB en el snapshot. Sin EnterRoomRSP
+    fresco tras un reinicio no hay additionalBoard: la detección
+    por second_board es la que enruta la mesa doble a PLO6_DB."""
     if base in ("PLO5", "PLO6") and (
             _as_int((room or {}).get("additionalBoard"))
-            or _as_int((room or {}).get("bombpotAdditionalBoard"))):
+            or _as_int((room or {}).get("bombpotAdditionalBoard"))
+            or _tiene_segundo_board(table_status)):
         return base + "_DB"
     return base
 
@@ -1110,15 +1203,35 @@ class CcTranslator:
     """
 
     def __init__(self, *, device_id, apply, card_codec=None,
-                 session=None):
+                 session=None, estado_path=None, historial_path=None):
         if not callable(apply):
             raise ValueError("CcTranslator requiere apply(device_id, "
                              "event)")
         self.device_id = str(device_id)
+        # Historial de bugs (docs/historial_bugs.md): sin ruta no
+        # se registra nada.
+        self._historial_path = (Path(historial_path)
+                                if historial_path else None)
         # Una sesión de feed por pantalla CC; el seq empieza en 1 y
         # sube de 1 en 1 sin saltos, como exige el contrato.
         self.session_id = session or f"cc:{self.device_id}"
         self._apply = apply
+        # Persistencia de mesas (app_local/estado_mesas.py): si se
+        # pasa estado_path (feed_server.py: data/estado_mesas.json),
+        # el estado de la mesa se guarda en disco y se restaura al
+        # arrancar, para que un reinicio no borre las mesas
+        # aprendidas. Sin estado_path no hay persistencia (las
+        # pruebas y el alimentador del laboratorio no la usan).
+        self._estado_path = Path(estado_path) \
+            if estado_path is not None else None
+        self._estado_sucio = False
+        self._estado_ultima_escritura = 0.0
+        # Estado restaurado de disco, PENDIENTE de corroboración
+        # en vivo (ver _aplicar_restaurado): no se usa hasta que
+        # el gameid de una mano confirme el roomid guardado.
+        self._restaurado = None
+        self._roomid_restaurado = None
+        self._estado_restaurado_info = None
         # Codec por defecto: el mapa PPP confirmado en vivo
         # (CC_CARD_MAP, 52 códigos). Un codec explícito (p. ej. el
         # de pruebas o el de CC_CARD_MAP en feed_server.py) manda;
@@ -1169,6 +1282,22 @@ class CcTranslator:
         # permite el snapshot por indicios desde la segunda mano.
         self._roster = {}
         self._roster_by_uid = {}
+        # Asientos que SE LEVANTARON de la mesa (contrato 1..7):
+        # StandUpBRC / OtherLeaveRoomBRC los sacan del roster, pero
+        # el roster se vuelve a sembrar con TODOS los asientos en
+        # cada WinnerRSP (current_profit) — así que el roster solo
+        # NO basta para saber quién se fue. Este conjunto es el
+        # dato: lo consume la resincronización entre manos
+        # (_resync_snapshot), que ya no repone en 0 al asiento que
+        # se fue, para que la mano siguiente se arme sin él. No se
+        # persiste en disco: tras un reinicio, el roster guardado
+        # (sin el que se fue, si el guardado llegó después de que
+        # se levantara) hace el mismo papel. El héroe NUNCA entra
+        # aquí: si el héroe se levanta, la mano siguiente lo sigue
+        # trayendo en 0 (se reevalúa en la siguiente, como un
+        # asiento sentado sin fichas) en vez de romper el snapshot
+        # sin héroe.
+        self._asientos_levantados = set()
         # Pista de mesa: último RoundHintMultipleTableRSP (roomid,
         # variante en string, ciega, nº de asientos) y roomids
         # candidatos de cada fuente (gameid / RoundHint / WaitList).
@@ -1204,6 +1333,13 @@ class CcTranslator:
         self.hand_id_candidates = {}
         self.pending_hand_kind = None
         self.pending_hero_cards = None      # lista de int (sin traducir)
+        # Foto de la mano para el snapshot de promoción a doble
+        # board (ver _mano_para_snapshot): el botón, los asientos
+        # foldeados y las cartas del héroe ya emitidas. Se fijan al
+        # abrirse la mano y se limpian al cerrarse.
+        self._button = None
+        self._folded = set()
+        self._hero_cards = None             # lista de texto, ya emitidas
         self.pending_hero_actions = []      # (seat, action, amount, added)
         self.pending_bomb = None            # {handcard, actions, bombpotTimes}
         # Mano atorada (vivo 2026-12-03, mesa 4): el receptor no
@@ -1223,6 +1359,22 @@ class CcTranslator:
         self._prehand_gameid = None
         self.seen_board = []                # ints acumulados (board 1)
         self.seen_second_board = []         # ints acumulados (board 2)
+        # Board parcial (flop partido): cartas nuevas de una calle
+        # que llegaron en un mensaje incompleto y aún no se han
+        # emitido; se completan con el siguiente mensaje de esa
+        # calle (ver _on_round_start). Se vacía al emitir la calle
+        # y al cerrar la mano.
+        self._board_parcial = {}            # street -> {"board": [], "second": []}
+        # Doble board confirmado EN JUEGO: un second_board
+        # aceptado por el receptor (o un descriptor _DB restaurado
+        # de disco) marca la mesa como _DB y los snapshots
+        # siguientes deben declararla así (el receptor no acepta
+        # cambiar la variante después, salvo la promoción
+        # sencilla -> _DB del snapshot re-emitido). Con roomid:
+        # si la pantalla cambia de mesa, la marca no vale para la
+        # nueva.
+        self._doble_board_visto = False
+        self._doble_board_roomid = None
         self.streets_emitted = set()
         self.street_totals = {}             # seat -> total en la calle
         self.stacks = {}                    # seat -> stack seguido
@@ -1245,6 +1397,33 @@ class CcTranslator:
         self.last_applied_at = None
         self.last_rejected_at = None
         self._codec_pending_seen = set()
+        # Persistencia: si hay estado guardado para esta pantalla,
+        # se carga PENDIENTE (no se aplica todavía: lo vivo manda,
+        # ver _aplicar_restaurado). Un archivo corrupto/viejo se
+        # ignora en cargar_estado_dispositivo y se sigue como
+        # siempre; un fallo aquí nunca tumba el traductor.
+        if self._estado_path is not None:
+            try:
+                guardado = cargar_estado_dispositivo(
+                    self._estado_path, self.device_id)
+            except Exception as exc:  # el disco nunca tumba el CC
+                print("CC ingest: no se pudo leer el estado de mesa "
+                      "de %s: %s — se sigue sin restaurar"
+                      % (self.device_id, exc), flush=True)
+                guardado = None
+            if guardado is not None:
+                self._restaurado = guardado
+                self._roomid_restaurado = guardado["roomid"]
+                self._estado_restaurado_info = resumen_estado(guardado)
+                self._log_once(
+                    "estado_restaurado",
+                    "CC ingest: estado de mesa restaurado de disco "
+                    "para %s: roomid %s (%s), guardado %s — "
+                    "pendiente de corroboración en vivo (el gameid "
+                    "de la próxima mano debe coincidir)"
+                    % (self.device_id, guardado["roomid"],
+                       guardado["variante"],
+                       guardado["guardado_en"]))
 
     # ---------------------------------------------------------- seq
     def next_seq(self):
@@ -1330,6 +1509,11 @@ class CcTranslator:
                 "packet_id": record.packet_id_short,
                 "line_no": record.line_no,
                 "reason": str(exc)})
+        # Persistencia: un estado restaurado sin corroboración
+        # envejece y se descarta; los cambios de esta pasada se
+        # guardan (como mucho cada ESTADO_ESCRITURA_MIN_S).
+        self._descartar_restaurado_vencido()
+        self._guardar_estado()
         return self.sent - before
 
     def _sin_mapeo_por_packetid(self):
@@ -1376,6 +1560,27 @@ class CcTranslator:
                 "table_key": self.table_key,
                 "mesa_creada": self.mesa_creada,
                 "avisos": list(self.avisos),
+                # Persistencia de mesas (data/estado_mesas.json):
+                # si el estado se restauró de disco al arrancar
+                # y si se aplicó (o sigue pendiente de que el
+                # tráfico en vivo corrobore la mesa).
+                "estado_disco": {
+                    "archivo": str(self._estado_path)
+                    if self._estado_path is not None else None,
+                    "restaurado": self._estado_restaurado_info
+                    is not None,
+                    "aplicado": bool(
+                        (self._estado_restaurado_info or {}).get(
+                            "aplicado")),
+                    "roomid": (self._estado_restaurado_info or {}).get(
+                        "roomid"),
+                    "variante": (self._estado_restaurado_info or {}).get(
+                        "variante"),
+                    "guardado_en": (
+                        self._estado_restaurado_info or {}).get(
+                            "guardado_en"),
+                    "pendiente": self._restaurado is not None,
+                    "sucio": self._estado_sucio},
                 "paquetes": self.counts["paquetes"],
                 "registros": self.counts["registros"],
                 "eventos_aplicados": self.sent,
@@ -1472,6 +1677,14 @@ class CcTranslator:
             self.sent_by_type[ev["type"]] = \
                 self.sent_by_type.get(ev["type"], 0) + 1
             self.last_applied_at = _iso_now()
+            # Persistencia: el estado de la mesa cambió. Solo se
+            # marca sucio aquí: el guardado forzado lo hace el
+            # llamador DESPUÉS de fijar el estado (snapshot/
+            # hand_start/hand_end), porque dentro de _emit los
+            # campos aún no están puestos; el resto se guarda como
+            # mucho cada ESTADO_ESCRITURA_MIN_S, al final de
+            # feed_record.
+            self._estado_sucio = True
             return True
         # Rechazo del receptor: el seq no se consumió.
         self.rollback_seq()
@@ -1548,6 +1761,28 @@ class CcTranslator:
     def _warn(self, msg):
         if msg not in self.warnings:
             self.warnings.append(msg)
+
+    def _incidente(self, tipo, detalle):
+        """Un snapshot retenido va al historial de bugs
+        (docs/historial_bugs.md): la mano no arranca. El registro
+        es secundario y NUNCA puede romper la ingesta."""
+        if self._historial_path is None:
+            return
+        try:
+            roomid = self.table_key \
+                if isinstance(self.table_key, int) else None
+            gameid = self.hand_id \
+                if isinstance(self.hand_id, str) else None
+            _roomid_juego, mano = parsear_gameid(gameid) \
+                if gameid else (None, None)
+            if roomid is None:
+                roomid = _roomid_juego
+            registrar_incidente(
+                self._historial_path, tipo=tipo, detalle=detalle,
+                usuario=self.device_id, roomid=roomid, gameid=gameid,
+                mano=mano)
+        except Exception:
+            pass
 
     def _log_packetdata_shape(self, record):
         """Registra la forma del PacketData de un registro sin Json
@@ -1800,6 +2035,42 @@ class CcTranslator:
             return None, None
         return sb, bb
 
+    def _roomid_actual(self):
+        """roomid de la mesa en curso (snapshot, entrada o RoomInfo)."""
+        if self.snapshot_roomid is not None:
+            return self.snapshot_roomid
+        if self._roomid_entrada is not None:
+            return self._roomid_entrada
+        return _code_int((self.room_info or {}).get("roomid"))
+
+    def _marcar_doble_board(self):
+        """Marca esta mesa como doble board confirmado en juego."""
+        self._doble_board_visto = True
+        self._doble_board_roomid = self._roomid_actual()
+        self._estado_sucio = True
+
+    def _doble_board_confirmado(self):
+        """True si ESTA mesa (mismo roomid) ya confirmó en juego
+        que es doble board (un second_board aceptado, o un
+        descriptor _DB restaurado de disco)."""
+        return self._doble_board_visto \
+            and self._doble_board_roomid is not None \
+            and self._doble_board_roomid == self._roomid_actual()
+
+    def _variante_snapshot(self, base, room):
+        """Variante del snapshot: doble board por RoomInfo /
+        TableStatus, o por doble board confirmado en juego (el
+        segundo board llegó en una mano anterior y el receptor ya
+        aceptó la promoción; los snapshots siguientes deben
+        declarar _DB). Sin señal, la mesa queda sencilla (ver
+        _variante_doble_board)."""
+        variant = _variante_doble_board(
+            base, room, table_status=self.table_status)
+        if self._doble_board_confirmado() \
+                and variant in ("PLO5", "PLO6"):
+            variant = variant + "_DB"
+        return variant
+
     def _build_descriptor(self):
         """Descriptor del snapshot desde RoomInfo (+ DealerInfoRSP).
 
@@ -1811,16 +2082,15 @@ class CcTranslator:
         desc = {}
         room = self.room_info or {}
         if room.get("gameMode") is not None:
-            desc["variant"] = _variante_doble_board(
+            desc["variant"] = self._variante_snapshot(
                 _game_mode_variant(room.get("gameMode")), room)
-        boards = 1
-        if _as_int(room.get("additionalBoard")) \
-                or _as_int(room.get("bombpotAdditionalBoard")):
-            boards = 2
-        if self.table_status:
-            ts = self.table_status
-            if ts.get("multiBoards") or ts.get("secondBoard"):
-                boards = 2
+        # El nº de boards lo manda LA VARIANTE (2 en *_DB, 1 en el
+        # resto): un descriptor con boards=2 y variante sencilla
+        # (o al revés) es un descriptor que declara otra mesa y el
+        # receptor lo rechaza. La doble condición ya se resolvió
+        # en la variante (additionalBoard, TableStatus o doble
+        # board confirmado en juego).
+        boards = 2 if str(desc.get("variant") or "").endswith("_DB") else 1
         desc["boards"] = boards
         desc["format"] = _format_for_room(room)
         sb, bb = self._ciegas(room)
@@ -1828,6 +2098,14 @@ class CcTranslator:
             desc["sb"] = sb
         if bb is not None:
             desc["bb"] = bb
+        # Factor de presentación (números en pantalla): la
+        # cantidad del consejo se muestra en la unidad de la
+        # pantalla (ver display_factor). Sin RoundHint no hay
+        # factor y el descriptor no lo lleva: el mensaje cae a
+        # las fichas del tráfico.
+        factor = display_factor(sb, self._round_hint)
+        if factor is not None:
+            desc["display_factor"] = factor
         special = self._build_special_hands()
         if special:
             desc["special_hands"] = special
@@ -1955,6 +2233,246 @@ class CcTranslator:
                 return True
         return False
 
+    # ------------------------------------------- persistencia de mesas
+    def _estado_para_guardar(self):
+        """El estado de esta mesa para disco (o None si aún no hay
+        mesa que guardar: sin snapshot emitido no hay roomid ni
+        variante confirmados).
+
+        Se guarda mesa (roomid, variante, ciegas), roster (asiento/
+        uid/nombre/fichas), héroe, letra y descriptor; la mano
+        activa, solo su hand_id (diagnóstico: nunca se restaura
+        como mano en curso). Sin cartas ni historiales."""
+        roomid = self.snapshot_roomid
+        if roomid is None:
+            return None
+        descriptor = dict(self.snapshot_descriptor or {})
+        variante = descriptor.get("variant")
+        if variante not in ("PLO5", "PLO6", "PLO5_DB", "PLO6_DB",
+                            "HOLDEM"):
+            return None
+        game_mode = None
+        if self._round_hint is not None:
+            game_mode = self._round_hint.get("gameMode")
+        if game_mode is None and self.room_info is not None:
+            game_mode = self.room_info.get("gameMode")
+        if game_mode is None:
+            # Sin gameMode no hay de dónde sacar la variante al
+            # restaurar (el descriptor solo no basta): no se
+            # guarda; la mesa se re-aprende por indicios.
+            return None
+        sb = descriptor.get("sb")
+        if sb is None:
+            sb = self._sb_post or self._sb_hint
+        bb = descriptor.get("bb")
+        if bb is None:
+            bb = self._bb_post
+        if bb is None and sb is not None:
+            bb = 2 * sb
+        if not isinstance(sb, int) or not isinstance(bb, int) \
+                or sb <= 0 or sb >= bb:
+            return None
+        asientos = []
+        for seatid, entrada in sorted(self._roster.items()):
+            uid = entrada.get("uid")
+            if uid is None:
+                continue
+            asiento = _asiento_contrato(seatid)
+            if asiento is None:
+                continue
+            stack = self.stacks.get(asiento)
+            if stack is None:
+                stack = entrada.get("chips")
+            if stack is None:
+                continue
+            asientos.append({"seatid": seatid, "uid": uid,
+                             "name": entrada.get("name"),
+                             "stack": int(stack)})
+        if not any(a["uid"] == self.hero_uid for a in asientos):
+            return None
+        mano = None
+        if self.hand_active and self.hand_id:
+            mano = {"hand_id": self.hand_id}
+        return {
+            "version": 1,
+            "guardado_en": _iso_now(),
+            "roomid": roomid,
+            "variante": variante,
+            "game_mode": game_mode,
+            "sb": sb,
+            "bb": bb,
+            "num_seats": self.snapshot_num_seats,
+            "hero_uid": self.hero_uid,
+            "hero_seat": self.hero_seat,
+            "letra": self.letra,
+            "table": self.table,
+            "table_key": self.table_key,
+            "descriptor": descriptor,
+            "asientos": asientos,
+            "stacks": {str(s): int(v)
+                       for s, v in self.stacks.items()},
+            "mano_activa_guardada": mano,
+        }
+
+    def _guardar_estado(self, *, forzar=False):
+        """Guarda el estado en disco si hay cambios pendientes.
+
+        Como mucho cada ESTADO_ESCRITURA_MIN_S (el forzado de
+        snapshot/hand_start/hand_end no espera). Nunca lanza: un
+        fallo de disco se registra y se sigue sin guardar."""
+        if self._estado_path is None:
+            return
+        if not forzar and not self._estado_sucio:
+            return
+        ahora = time.monotonic()
+        if not forzar and ahora - self._estado_ultima_escritura \
+                < ESTADO_ESCRITURA_MIN_S:
+            return
+        estado = self._estado_para_guardar()
+        if estado is None:
+            self._estado_sucio = False
+            return
+        try:
+            ok = guardar_estado_dispositivo(
+                self._estado_path, self.device_id, estado)
+        except Exception as exc:  # el disco nunca tumba el CC
+            print("CC ingest: no se pudo guardar el estado de mesa "
+                  "de %s: %s — se sigue sin guardar"
+                  % (self.device_id, exc), flush=True)
+            return
+        if ok:
+            self._estado_sucio = False
+            self._estado_ultima_escritura = ahora
+
+    def _descartar_restaurado_vencido(self):
+        """Descarta el estado restaurado si lleva más de
+        ESTADO_TTL_S sin tráfico que lo corrobore (la mesa de la
+        sesión anterior ya no vale)."""
+        if self._restaurado is None:
+            return
+        if validar_estado(self._restaurado) is None:
+            self._restaurado = None
+            self._roomid_restaurado = None
+            self._log_once(
+                "estado_restaurado_vencido",
+                "CC ingest: estado restaurado de %s vencido "
+                "(más de %s min sin corroboración en vivo) — se "
+                "descarta" % (self.device_id, ESTADO_TTL_S // 60))
+
+    def _aplicar_restaurado(self):
+        """Aplica el estado restaurado de disco, si el roomid
+        confirmado EN VIVO coincide con el guardado; si la mesa
+        confirmada es otra, se descarta sin usarlo.
+
+        Solo rellena lo que falta en vivo (lo vivo manda): el
+        roster se fusiona sin pisar entradas vivas, y la
+        variante/ciegas restauradas solo valen para la mesa
+        guardada. La mano activa guardada NO se restaura nunca:
+        hand_active queda False y la mano se reabre con el
+        próximo DealerInfoRSP."""
+        if self._restaurado is None:
+            return
+        self._descartar_restaurado_vencido()
+        if self._restaurado is None:
+            return
+        guardado = self._restaurado
+        roomid = self._roomid_confirmado()
+        if roomid is None:
+            # Aún sin corroboración en vivo: se espera (el
+            # DealerInfoRSP/RoundHint de la próxima mano decide).
+            return
+        if roomid != guardado["roomid"]:
+            # Otra mesa: el estado guardado era de la anterior.
+            self._restaurado = None
+            self._roomid_restaurado = None
+            self._log_once(
+                "estado_descartado_otra_mesa",
+                "CC ingest: estado restaurado de %s descartado "
+                "(era de la mesa %s, la mesa en vivo es %s)"
+                % (self.device_id, guardado["roomid"], roomid))
+            return
+        if self._round_hint is None \
+                and guardado.get("game_mode") is not None:
+            pista = {
+                "gameMode": guardado["game_mode"],
+                "roomid": roomid,
+                "seatNum": guardado.get("num_seats")}
+            # La ciega de pantalla guardada (si el descriptor
+            # trae display_factor): se reconstruye la blind del
+            # RoundHint para que un snapshot rebuilt tras la
+            # restauración vuelva a derivar el mismo factor.
+            desc_g = guardado.get("descriptor") or {}
+            factor_g = desc_g.get("display_factor")
+            sb_g = guardado.get("sb")
+            if isinstance(factor_g, (int, float)) \
+                    and not isinstance(factor_g, bool) \
+                    and float(factor_g) > 0 \
+                    and isinstance(sb_g, (int, float)) \
+                    and float(sb_g) > 0:
+                pista["blind"] = int(round(
+                    float(factor_g) * float(sb_g) * 100))
+            self._round_hint = pista
+        if self._sb_post is None and guardado.get("sb") is not None:
+            self._sb_post = guardado["sb"]
+        if self._bb_post is None and guardado.get("bb") is not None:
+            self._bb_post = guardado["bb"]
+        if self._sb_hint is None and guardado.get("sb") is not None:
+            self._sb_hint = guardado["sb"]
+        for asiento in guardado.get("asientos") or []:
+            seatid = asiento["seatid"]
+            if seatid not in self._roster:
+                self._siembra_roster(
+                    seatid, asiento["uid"],
+                    name=asiento.get("name"),
+                    chips=asiento.get("stack"))
+        if not self.stacks and guardado.get("stacks"):
+            self.stacks = {int(k): v
+                           for k, v in guardado["stacks"].items()}
+        if self.hero_uid is None \
+                and guardado.get("hero_uid") is not None:
+            self.hero_uid = guardado["hero_uid"]
+        if self.hero_seat is None \
+                and guardado.get("hero_seat") is not None:
+            self.hero_seat = guardado["hero_seat"]
+        if not self.snapshot_descriptor and guardado.get("descriptor"):
+            self.snapshot_descriptor = dict(guardado["descriptor"])
+            # La variante restaurada es _DB: la mesa ya era doble
+            # board cuando se guardó el estado; los snapshots
+            # siguientes deben declararla así (PLO5: sin esta
+            # marca, un reinicio la declararía sencilla y el
+            # receptor rechazaría el snapshot).
+            if str(self.snapshot_descriptor.get("variant") or ""
+                   ).endswith("_DB"):
+                self._doble_board_visto = True
+                self._doble_board_roomid = guardado["roomid"]
+        if self.letra is None and guardado.get("letra") in (
+                "A", "B", "C"):
+            self.letra = guardado["letra"]
+            self.source_screen = guardado["letra"]
+        if self.table is None and guardado.get("table") is not None:
+            self.table = guardado["table"]
+        if self.table_key is None \
+                and guardado.get("table_key") is not None:
+            self.table_key = guardado["table_key"]
+        self._restaurado = None
+        # OJO: _roomid_restaurado NO se borra aquí: _roomid_confirmado
+        # lo consulta en cada intento de snapshot, y sin él la
+        # corroboración (gameid en vivo == roomid guardado) se
+        # perdería justo después de aplicar. Es seguro dejarlo:
+        # solo confirma si el gameid EN VIVO coincide con él, así
+        # que nunca confirma una mesa distinta (si el jugador
+        # cambia de mesa, el gameid nuevo no coincide y se sigue
+        # el camino normal). Se borra solo al descartar por
+        # mismatch o por vencimiento.
+        if self._estado_restaurado_info is not None:
+            self._estado_restaurado_info["aplicado"] = True
+        self._log_once(
+            "estado_aplicado",
+            "CC ingest: estado restaurado aplicado a %s: roomid "
+            "%s (%s) — variante/ciegas/roster de disco, mano "
+            "cerrada (se reabre con el próximo DealerInfoRSP)"
+            % (self.device_id, roomid, guardado["variante"]))
+
     def _ensure_snapshot(self, force=False):
         """Emite el snapshot (una sola vez) si ya hay RoomInfo +
         TableStatus.
@@ -1976,6 +2494,11 @@ class CcTranslator:
         """
         if self.snapshot_sent:
             return False
+        # Persistencia: si hay estado restaurado pendiente y la
+        # mesa en vivo coincide con la guardada, se aplica aquí
+        # (variante/ciegas/roster de disco) antes de decidir el
+        # snapshot; si es otra mesa, se descarta.
+        self._aplicar_restaurado()
         if self.room_info is None:
             if self._ensure_snapshot_pista(force):
                 return True
@@ -1984,6 +2507,8 @@ class CcTranslator:
                 "CC ingest: snapshot retenido de %s: falta RoomInfo "
                 "(aún no llega)" % self.device_id)
             self._warn("snapshot retenido: falta RoomInfo")
+            self._incidente("SNAPSHOT_RETENIDO",
+                            "falta RoomInfo (aún no llega)")
             return False
         if self.table_status is None:
             if self._ensure_snapshot_pista(force):
@@ -1993,6 +2518,8 @@ class CcTranslator:
                 "CC ingest: snapshot retenido de %s: falta "
                 "TableStatus (aún no llega)" % self.device_id)
             self._warn("snapshot retenido: falta TableStatus")
+            self._incidente("SNAPSHOT_RETENIDO",
+                            "falta TableStatus (aún no llega)")
             return False
         if not force and self.dealer_info is None:
             self._log_once(
@@ -2001,6 +2528,9 @@ class CcTranslator:
                 "DealerInfoRSP (aún no llega; el snapshot espera "
                 "sb/bb)" % self.device_id)
             self._warn("snapshot retenido: falta DealerInfoRSP")
+            self._incidente("SNAPSHOT_RETENIDO",
+                            "falta DealerInfoRSP (aún no llega; el "
+                            "snapshot espera sb/bb)")
             return False
         # El héroe se fija con el Uuid del primer registro; si ese
         # Uuid era 0 (gameData.uuid aún no asignado) o no es el uid
@@ -2018,6 +2548,9 @@ class CcTranslator:
                 % self.device_id)
             self._warn("snapshot retenido: hero_uid no resuelto "
                        "(ninguna línea trae 'Uuid')")
+            self._incidente("SNAPSHOT_RETENIDO",
+                            "hero_uid no resuelto (ninguna línea trae "
+                            "'Uuid' válido)")
             return False
         descriptor = self._build_descriptor()
         seats = self._build_seats()
@@ -2033,6 +2566,10 @@ class CcTranslator:
             self._warn("snapshot retenido: se esperaba exactamente un "
                        "héroe (uid=%s) en %s asientos, llegaron %s"
                        % (self.hero_uid, len(seats), len(heroes)))
+            self._incidente("SNAPSHOT_RETENIDO",
+                            "se esperaba exactamente un héroe (uid=%s) "
+                            "en %s asientos, llegaron %s"
+                            % (self.hero_uid, len(seats), len(heroes)))
             return False
         self.hero_seat = heroes[0]["seat"]
         # Mesas dinámicas (cerebro v2.13): la huella es SOLO el roomid
@@ -2055,6 +2592,10 @@ class CcTranslator:
         self.snapshot_roomid = roomid
         self.snapshot_num_seats = num_seats
         self.stacks = {s["seat"]: s["stack"] for s in seats}
+        # Persistencia: el snapshot ya está fijado; se guarda ya
+        # (sin esperar al throttle), para que un reinicio justo
+        # después no pierda la mesa.
+        self._guardar_estado(forzar=True)
         # El board que traiga TableStatus es la línea base para el
         # diff de RoundStartBRC (no se emite como evento de board).
         ts = self.table_status or {}
@@ -2134,6 +2675,16 @@ class CcTranslator:
         gid = self._roomid_gameid
         if gid is None:
             return None
+        # El roomid guardado en disco (persistencia de mesas): el
+        # gameid EN VIVO de la mano nueva lo corrobora si coincide
+        # — es tráfico vivo, no un dato inventado. Si el jugador
+        # cambió de mesa, no coincide y se sigue el camino normal
+        # de dos fuentes (el estado guardado se descarta en
+        # _aplicar_restaurado). Sin esta corroboración, la primera
+        # mano tras un reinicio se retendría por falta de roomid.
+        if self._roomid_restaurado is not None \
+                and gid == self._roomid_restaurado:
+            return gid
         for otro in (self._roomid_hint, self._roomid_waitlist,
                      self._roomid_finish_hint, self._roomid_bomba,
                      self._roomid_historial):
@@ -2159,6 +2710,11 @@ class CcTranslator:
             "chips": chips if chips is not None else actual.get("chips"),
         }
         self._roster_by_uid[uid] = seat
+        # Persistencia: el roster cambió (un jugador se sentó o
+        # sus fichas se actualizaron): el estado en disco queda
+        # sucio y se guarda (como mucho cada
+        # ESTADO_ESCRITURA_MIN_S, al final de feed_record).
+        self._estado_sucio = True
 
     def _build_seats_pista(self, start_info):
         """Asientos del snapshot por indicios: DealerInfoRSP.startInfo
@@ -2259,6 +2815,9 @@ class CcTranslator:
                 "falta roomid (gameid sin corroboración de RoundHint "
                 "o WaitList)" % self.device_id)
             self._warn("snapshot por indicios retenido: falta roomid")
+            self._incidente("SNAPSHOT_RETENIDO",
+                            "falta roomid (gameid sin corroboración de "
+                            "RoundHint o WaitList)")
             return False
         room = self.room_info or {}
         # La pista solo vale si es de ESTA mesa (roomid igual al
@@ -2275,9 +2834,10 @@ class CcTranslator:
         else:
             variant = None
         # Doble board: la variante del snapshot ya es la doble
-        # (additionalBoard=1); el receptor no acepta cambiarla
-        # después (ver _variante_doble_board).
-        variant = _variante_doble_board(variant, room)
+        # (PLO6 siempre; PLO5 con additionalBoard, TableStatus o
+        # doble board confirmado en juego); el receptor no acepta
+        # cambiarla después (ver _variante_doble_board).
+        variant = self._variante_snapshot(variant, room)
         if variant not in ("PLO5", "PLO6", "PLO5_DB", "PLO6_DB",
                            "HOLDEM"):
             self._log_once(
@@ -2286,6 +2846,8 @@ class CcTranslator:
                 "variante no conocida (%r)" % (self.device_id, variant))
             self._warn("snapshot por indicios retenido: variante "
                        "no conocida (%r)" % (variant,))
+            self._incidente("SNAPSHOT_RETENIDO",
+                            "variante no conocida (%r)" % (variant,))
             return False
         dealer = self.dealer_info
         if dealer is None:
@@ -2300,6 +2862,8 @@ class CcTranslator:
                 % self.device_id)
             self._warn("snapshot por indicios retenido: falta "
                        "DealerInfoRSP")
+            self._incidente("SNAPSHOT_RETENIDO",
+                            "falta DealerInfoRSP (gameid y asientos)")
             return False
         if self.table_status is not None:
             seats = self._build_seats()
@@ -2317,15 +2881,15 @@ class CcTranslator:
                    len(heroes)))
             self._warn("snapshot por indicios retenido: falta el "
                        "asiento del héroe en el roster")
+            self._incidente("SNAPSHOT_RETENIDO",
+                            "falta el asiento del héroe en el roster "
+                            "(uid=%s)" % (self.hero_uid,))
             return False
-        descriptor = {"variant": variant, "boards": 1}
-        if _as_int(room.get("additionalBoard")) \
-                or _as_int(room.get("bombpotAdditionalBoard")):
-            descriptor["boards"] = 2
-        if self.table_status:
-            ts = self.table_status
-            if ts.get("multiBoards") or ts.get("secondBoard"):
-                descriptor["boards"] = 2
+        # El nº de boards lo manda LA VARIANTE (2 en *_DB, 1 en el
+        # resto): declarar boards=2 con variante sencilla es un
+        # descriptor que declara otra mesa y el receptor lo rechaza.
+        descriptor = {"variant": variant,
+                      "boards": 2 if str(variant).endswith("_DB") else 1}
         if room.get("roomType") is not None:
             descriptor["format"] = _format_for_room(room)
         elif hint is not None:
@@ -2342,9 +2906,19 @@ class CcTranslator:
                 % self.device_id)
             self._warn("snapshot por indicios retenido: falta ciega "
                        "grande")
+            self._incidente("SNAPSHOT_RETENIDO",
+                            "falta ciega grande (ni posteos SB/BB ni "
+                            "cur_blind)")
             return False
         descriptor["bb"] = bb
         descriptor["sb"] = sb
+        # Factor de presentación (números en pantalla): la
+        # ciega chica en fichas es la resuelta de _ciegas
+        # (posteos/cur_blind; en vivo coincide con
+        # RoomInfo.blind) y la de pantalla sale del RoundHint.
+        factor = display_factor(sb, hint)
+        if factor is not None:
+            descriptor["display_factor"] = factor
         special = self._build_special_hands()
         if special:
             descriptor["special_hands"] = special
@@ -2366,6 +2940,8 @@ class CcTranslator:
         self.snapshot_num_seats = num_seats
         self.hero_seat = heroes[0]["seat"]
         self.stacks = {s["seat"]: s["stack"] for s in seats}
+        # Persistencia: el snapshot ya está fijado; se guarda ya.
+        self._guardar_estado(forzar=True)
         return True
 
     # ---------------------------------------------------------- handlers
@@ -2474,20 +3050,36 @@ class CcTranslator:
 
         Solo entre manos (sin mano activa) y solo para la mesa del
         snapshot emitido. Se reemite si algo cambió (stacks,
-        asientos o nombres) O si hay una mano atorada
+        asientos o kind) O si hay una mano atorada
         (``_mano_atorada``): en ese caso el snapshot sin mano es
         lo que resetea la sesión del receptor y destraba la mesa,
         aunque los stacks sean idénticos — sin esto el ciclo no se
         rompe (vivo 2026-12-03: todo rechazado, los stacks del
-        cerebro no cambiaron y el resync nunca reemitía).
+        cerebro no cambiaron y el resync nunca reemitía). Un cambio
+        SOLO de nombre no reemite — los nombres vienen de fuentes
+        distintas según la vía (TableStatus trae los reales, el
+        roster trae «seatN» cuando no conoce el nombre) y reemitir
+        por eso degradaba el snapshot (perdía los nombres reales)
+        y duplicaba el snapshot tras un reinicio con estado
+        restaurado (persistencia de mesas).
 
         Un asiento que estaba en el snapshot anterior y NO aparece
         en start_info queda en 0 (vivo, mesa doble, mano #324: el
         asiento con 0 fichas no sale en start_info): no recibe
         cartas esa mano, se salta en el orden de turnos y se
         reevalúa en la mano siguiente por si recompró (Hugo,
-        2026-12-03). Un asiento nuevo en start_info entra con sus
-        fichas y su roster.
+        2026-12-03). SALVO que se haya LEVANTADO de la mesa
+        (StandUpBRC / OtherLeaveRoomBRC, ver
+        ``_asientos_levantados``): ese asiento NO se repone en 0,
+        se cae del snapshot y la mano siguiente se arma sin él —
+        si se repusiera, la mano nueva lo traería sentado y el
+        resync siguiente lo seguiría arrastrando. Tampoco se
+        repone un asiento del que no queda rastro de seguir
+        sentado (fuera del roster): un asiento sentado de verdad
+        siempre deja rastro (SitDownBRC o current_profit de
+        WinnerRSP); el que solo vive en el snapshot anterior es
+        un fantasma de arranque en frío que vuelve a entrar por
+        start_info si lo reparten.
         """
         if not self.snapshot_sent or self.hand_active:
             return False
@@ -2500,9 +3092,17 @@ class CcTranslator:
             return False
         fresh = self._build_seats_pista(start_info)
         fresh_by_seat = {s["seat"]: s for s in fresh}
+        # Un levantado que vuelve a aparecer en start_info está de
+        # vuelta en la mesa (recompró y lo reparten): deja de ser
+        # un levantado aunque todavía no se haya reemitido nada.
+        self._asientos_levantados -= set(fresh_by_seat)
         seats = list(fresh)
         for prev in self.snapshot_seats:
             if prev["seat"] not in fresh_by_seat:
+                if prev["seat"] in self._asientos_levantados:
+                    continue
+                if (prev["seat"] - 1) not in self._roster:
+                    continue
                 seats.append({**prev, "stack": 0})
         seats.sort(key=lambda s: s["seat"])
         heroes = [s for s in seats if s["kind"] == "yo"]
@@ -2510,7 +3110,10 @@ class CcTranslator:
             return False
 
         def _clave(s):
-            return (s["seat"], s["kind"], s["name"], s["stack"])
+            # Solo asiento/kind/stack: el nombre no decide (ver
+            # arriba): dos vías distintas lo traen de fuentes
+            # distintas y compararlo reemitía sin necesidad.
+            return (s["seat"], s["kind"], s["stack"])
 
         changed = [_clave(s) for s in seats] != \
             [_clave(s) for s in self.snapshot_seats]
@@ -2525,8 +3128,16 @@ class CcTranslator:
             return False
         self._mano_atorada = False
         self.snapshot_seats = seats
+        # Los levantados que el snapshot reemitido ya no trae quedan
+        # consumidos: la mano siguiente ya se arma sin ellos. Si la
+        # reemisión falló (return de arriba), el conjunto se
+        # conserva y el próximo resync lo vuelve a intentar.
+        self._asientos_levantados &= {s["seat"] for s in seats}
         self.hero_seat = heroes[0]["seat"]
         self.stacks = {s["seat"]: s["stack"] for s in seats}
+        # Persistencia: los stacks resincronizados ya están
+        # fijados; se guardan ya.
+        self._guardar_estado(forzar=True)
         return True
 
     def _force_close_local_hand(self, reason):
@@ -2551,6 +3162,17 @@ class CcTranslator:
         self.pending_hero_actions = []
         self._codec_pending_seen.clear()
         self._mano_atorada = True
+        # La línea base del board y el board parcial son DE ESTA
+        # mano: sin limpiarlos, las cartas de la mano anterior
+        # contaminan el diff de la siguiente (un flop que comparte
+        # una carta con el board anterior se rechazaba como
+        # inconsistente). La foto de la mano también se limpia.
+        self.seen_board = []
+        self.seen_second_board = []
+        self._board_parcial = {}
+        self._button = None
+        self._folded = set()
+        self._hero_cards = None
 
     def _on_dealer_info(self, record, js):
         self.dealer_info = js
@@ -2664,10 +3286,21 @@ class CcTranslator:
         self.streets_emitted = set()
         self.street_totals = {}
         self._mano_atorada = False
+        # Foto de la mano (ver _mano_para_snapshot): el botón y
+        # los foldeados/cartas se siguen desde aquí; el board
+        # parcial de la mano anterior no vale para esta.
+        self._button = button
+        self._folded = set()
+        self._hero_cards = None
+        self._board_parcial = {}
         # Acciones pre-mano retenidas (posteos que llegaron antes de
         # que se abriera la mano): se reemiten ahora, en orden, para
         # que el orden de turnos no quede desfasado.
         self._replay_prehand_actions(record)
+        # Persistencia: la mano ya está abierta; se guarda ya (con
+        # su hand_id, para diagnóstico: al restaurar nunca se
+        # reabre como mano en curso).
+        self._guardar_estado(forzar=True)
         # Mano bomba: sus cartas y posteos retenidos se emiten ahora.
         if self.pending_bomb is not None:
             self._emite_bomba_retenida(record)
@@ -2726,6 +3359,10 @@ class CcTranslator:
             return False
         self.pending_hero_cards = None
         self.hero_cards_sent = True
+        # Se retienen las cartas ya emitidas: el snapshot de
+        # promoción a doble board las necesita en su bloque hand
+        # (known_cards) para conservar la mano en el receptor.
+        self._hero_cards = list(cards)
         self._flush_hero_actions(record)
         return True
 
@@ -2759,6 +3396,109 @@ class CcTranslator:
         self.pending_hero_cards = codes
         self._emit_hero_cards(record)
 
+    def _mano_para_snapshot(self):
+        """Bloque hand para el snapshot de promoción a doble board
+        (o None si la foto no se puede reconstruir).
+
+        Solo es fiel si aún no se emitió ninguna calle (la
+        promoción llega con el flop, el caso vivo): la mano está en
+        preflop, boards vacíos, el bote es la suma de las apuestas
+        de la calle y hand_bet == street_bet (aún no hay calles
+        anteriores que barrer). El botón, los foldeados y las
+        cartas del héroe se siguen en el traductor (ver
+        _start_hand/_note_amount/_emit_hero_cards). Si ya avanzó
+        alguna calle, la foto no se reconstruye (los botes de
+        calles anteriores y las inversiones por calle no se siguen)
+        y se devuelve None: el snapshot se reemite sin mano y la
+        mano en curso se cierra en el receptor (la siguiente abre
+        limpia)."""
+        if not self.hand_active or self.hand_id is None:
+            return None
+        if self.streets_emitted:
+            return None
+        if self._button is None:
+            return None
+        seats_state = []
+        for s in self.snapshot_seats:
+            seat = s["seat"]
+            apostado = self.street_totals.get(seat, 0)
+            seats_state.append({
+                "seat": seat,
+                "stack": self.stacks.get(seat, s["stack"]),
+                "street_bet": apostado,
+                "hand_bet": apostado,
+                "folded": seat in self._folded,
+            })
+        hand = {
+            "hand_id": self.hand_id,
+            "button": self._button,
+            "street": "preflop",
+            "boards": [[], []],
+            "pot_carried": 0,
+            "current_bet": max(self.street_totals.values(), default=0),
+            "turn_seat": None,
+            "seats_state": seats_state,
+        }
+        if self.hero_cards_sent and self._hero_cards:
+            hand["known_cards"] = {
+                str(self.hero_seat): list(self._hero_cards)}
+        return hand
+
+    def _promover_doble_board(self, record):
+        """Re-emite el snapshot como *_DB al detectar el segundo
+        board en juego.
+
+        La mesa se declaró sencilla (sin additionalBoard en la
+        entrada, o sin EnterRoomRSP fresco tras un reinicio) pero
+        el tráfico trae second_board: es doble board y se enruta
+        al cerebro de doble board. El snapshot re-emitido lleva la
+        variante _DB y, si la mano aún no avanzó de calle, el
+        bloque hand que la conserva en el receptor (ver
+        _mano_para_snapshot). Devuelve True si el receptor aceptó
+        la promoción (la variante queda fijada y los snapshots
+        siguientes ya declaran _DB); False si la rechazó (el board
+        de 2 no se emite: el receptor lo rechazaría con
+        NUMERO_CARTAS)."""
+        base = str(self.snapshot_descriptor.get("variant") or "")
+        if base.endswith("_DB"):
+            return True
+        if base not in ("PLO5", "PLO6"):
+            return False
+        descriptor = dict(self.snapshot_descriptor)
+        descriptor["variant"] = base + "_DB"
+        descriptor["boards"] = 2
+        seats = []
+        for s in self.snapshot_seats:
+            row = dict(s)
+            if s["seat"] in self.stacks:
+                row["stack"] = self.stacks[s["seat"]]
+            seats.append(row)
+        hand = self._mano_para_snapshot()
+        try:
+            ok = self._emit(build_snapshot_event, seats=seats,
+                            descriptor=descriptor, hand=hand,
+                            table_key=self.snapshot_roomid,
+                            tid=_code_int(
+                                (self.table_status or {}).get("tid")),
+                            num_seats=self.snapshot_num_seats)
+        except IngestError as exc:
+            self._warn("promoción a doble board sin construir (%s)" % exc)
+            return False
+        if not ok:
+            self._warn("promoción a doble board rechazada por el receptor "
+                       "(la mesa sigue %s)" % base)
+            return False
+        self.snapshot_descriptor = descriptor
+        self.snapshot_seats = seats
+        self._marcar_doble_board()
+        self._guardar_estado(forzar=True)
+        self._log_once(
+            "doble_board_en_juego",
+            "CC ingest: mesa %s detectada doble board en juego "
+            "(second_board): snapshot re-emitido como %s"
+            % (self.snapshot_roomid, descriptor["variant"]))
+        return True
+
     def _on_round_start(self, record, js):
         # La ciega chica de PRE_FLOP (cur_blind): ES el monto de la
         # ciega chica en fichas de la mesa (verificado en vivo:
@@ -2786,16 +3526,26 @@ class CcTranslator:
         street = _stage_to_street(js.get("stage"))
         if street is None:
             # Preflop (stage 1) o complete (stage 5): no hay board nuevo;
-            # se actualiza la línea base para el diff.
+            # se actualiza la línea base para el diff, PERO solo con
+            # cartas de calles ya emitidas. Un RoundStartBRC de
+            # preflop que ya trae el flop (o el board completo en
+            # complete) NO debe sembrar la línea base con cartas de
+            # una calle que aún no se emitió: eso dejaba el diff del
+            # flop en 0 cartas nuevas y el flop se rechazaba como
+            # inconsistente (vivo 2026-12-03). Las cartas de la calle
+            # que toca las trae su propio RoundStartBRC.
+            emitida = self._longitud_emitida()
             if isinstance(js.get("board"), list):
-                self.seen_board = [c for c in
-                                   (_code_int(x) for x in js["board"])
-                                   if c is not None]
+                ints = [c for c in (_code_int(x) for x in js["board"])
+                        if c is not None]
+                if len(ints) <= emitida:
+                    self.seen_board = ints
             if isinstance(js.get("secondBoard"), list):
-                self.seen_second_board = [c for c in
-                                          (_code_int(x)
-                                           for x in js["secondBoard"])
-                                          if c is not None]
+                ints2 = [c for c in
+                         (_code_int(x) for x in js["secondBoard"])
+                         if c is not None]
+                if len(ints2) <= emitida:
+                    self.seen_second_board = ints2
             return
         if street in self.streets_emitted:
             self._skip(record, "board de %s duplicado (calle ya emitida "
@@ -2808,43 +3558,190 @@ class CcTranslator:
                 ).endswith("_DB"):
             # La mesa ES doble board en juego (llega second_board)
             # pero el snapshot se declaró sencilla: el RoomInfo de
-            # entrada (additionalBoard=1) no llegó. El receptor
-            # rechazaría el evento de 2 boards (NUMERO_CARTAS) y
-            # uno sencillo mentiría: se salta con diagnóstico (la
-            # sesión necesita re-entrar para re-declarar la mesa
-            # como doble). Ver _variante_doble_board.
-            self._log_once(
-                "doble_board_sin_declarar",
-                "CC ingest: segundo board en mesa declarada sencilla "
-                "(variante %s): el RoomInfo de entrada no llegó; "
-                "el board de %s no se emite"
-                % (self.snapshot_descriptor.get("variant"), street))
-            self._warn("segundo board en mesa declarada sencilla "
-                       "(sin RoomInfo de entrada con additionalBoard)")
-            self._skip(record, "segundo board de %s en mesa "
-                       "declarada sencilla (snapshot sin doble board: "
-                       "falta el RoomInfo de entrada)" % street)
-            return
-        new1 = self._diff_board(board, self.seen_board, street)
+            # entrada no trajo additionalBoard (o no llegó EnterRoom
+            # fresco tras un reinicio). Se detecta por el tráfico y
+            # se enruta a _DB con el snapshot re-emitido (ver
+            # _promover_doble_board). Un board de 2 en una mesa
+            # sencilla mentiría: si la promoción no se acepta, el
+            # board se salta con diagnóstico.
+            if not self._promover_doble_board(record):
+                self._skip(record, "segundo board de %s en mesa "
+                           "declarada sencilla y promoción a doble "
+                           "board rechazada por el receptor" % street)
+                return
+        # Calles perdidas: si el flop se perdió pero llega el board
+        # del turn (acumulado, o con la línea base de TableStatus),
+        # se reconstruye el flop ANTES del turn (ver
+        # _emitir_calles_perdidas). Sin el flop, el receptor seguiría
+        # en preflop y rechazaría el turn con CALLE_INCORRECTA.
+        if street in ("turn", "river"):
+            if not self._emitir_calles_perdidas(record, street,
+                                                board, second):
+                # Sin cartas para reconstruir la calle perdida, la
+                # lista de este mensaje queda como línea base para
+                # el siguiente intento (no se pierde lo visto).
+                self._registrar_visto(board, second)
+                perdidas = [c for c in ("flop", "turn")
+                            if c != street
+                            and c not in self.streets_emitted]
+                self._skip(record, "board de %s sin emitir: la calle "
+                           "%s perdida sin cartas para reconstruirla "
+                           "(el board no las trae)"
+                           % (street, " y ".join(perdidas)))
+                return
+        new1, new2 = self._diff_boards_con_parcial(
+            record, street, board, second)
         if new1 is None:
             self._skip(record, "board de %s inconsistente: la lista "
                        "acumulada %s no da %s cartas nuevas frente a lo "
                        "visto" % (street, board, STREET_NEW[street]))
             return
+        if not self._emit_board_street(record, street, new1, new2):
+            return
+
+    def _registrar_visto(self, board, second):
+        """Actualiza la línea base del diff con lo visto en un
+        mensaje que no se pudo emitir (calle perdida sin cartas
+        para reconstruirla): la lista acumulada manda si es más
+        larga que la base; si no, se suman las cartas nuevas."""
+        ints = [c for c in (_code_int(x) for x in (board or []))
+                if c is not None]
+        if len(ints) > len(self.seen_board):
+            self.seen_board = ints
+        else:
+            self.seen_board = self.seen_board + [
+                c for c in ints if c not in self.seen_board]
+        ints2 = [c for c in (_code_int(x) for x in (second or []))
+                 if c is not None]
+        if ints2:
+            if len(ints2) > len(self.seen_second_board):
+                self.seen_second_board = ints2
+            else:
+                self.seen_second_board = self.seen_second_board + [
+                    c for c in ints2 if c not in self.seen_second_board]
+
+    def _cartas_calle_perdida(self, perdida, actual, ints, seen):
+        """Cartas de una calle perdida, o None si no se saben.
+
+        Fuentes, en orden: el prefijo de la lista ACUMULADA del
+        mensaje actual (el board del turn trae el flop en sus 3
+        primeras cartas) y la línea base vista (TableStatus.board
+        al entrar, o un board anterior). Solo vale si la fuente
+        trae EXACTAMENTE la longitud acumulada de la calle
+        perdida: a medias no se inventa nada."""
+        cum = STREET_CUMULATIVE[perdida]
+        nuevo = STREET_NEW[perdida]
+        if len(ints) == STREET_CUMULATIVE[actual]:
+            inicio = cum - nuevo
+            return list(ints[inicio:cum])
+        if len(seen) == cum:
+            return list(seen)
+        return None
+
+    def _emitir_calles_perdidas(self, record, street, board, second):
+        """Emite las calles anteriores a ``street`` que aún no se
+        emitieron, si se conocen sus cartas (ver
+        _cartas_calle_perdida). Devuelve True si no faltaba ninguna
+        o si todas se emitieron; False si alguna no se puede
+        reconstruir (el mensaje actual no se emite: el receptor
+        seguiría en preflop y lo rechazaría)."""
+        faltan = []
+        for candidata in ("flop", "turn"):
+            if candidata == street:
+                break
+            if candidata not in self.streets_emitted:
+                faltan.append(candidata)
+        if not faltan:
+            return True
+        ints = [c for c in (_code_int(x) for x in (board or []))
+                if c is not None]
+        ints2 = [c for c in (_code_int(x) for x in (second or []))
+                 if c is not None]
+        doble = bool(second) or bool(ints2) or str(
+            self.snapshot_descriptor.get("variant") or ""
+            ).endswith("_DB")
+        for perdida in faltan:
+            nuevas1 = self._cartas_calle_perdida(
+                perdida, street, ints, self.seen_board)
+            if nuevas1 is None:
+                self._log_once(
+                    "calle_perdida_sin_cartas_%s" % perdida,
+                    "CC ingest: calle %s perdida sin cartas para "
+                    "reconstruirla (el board de %s no las trae)"
+                    % (perdida, street))
+                return False
+            nuevas2 = None
+            if doble:
+                nuevas2 = self._cartas_calle_perdida(
+                    perdida, street, ints2, self.seen_second_board)
+                if nuevas2 is None:
+                    self._log_once(
+                        "calle_perdida_sin_cartas_2_%s" % perdida,
+                        "CC ingest: calle %s perdida sin cartas para "
+                        "el segundo board (el board de %s no las trae)"
+                        % (perdida, street))
+                    return False
+            if not self._emit_board_street(record, perdida,
+                                           nuevas1, nuevas2):
+                return False
+        return True
+
+    def _diff_boards_con_parcial(self, record, street, board, second):
+        """Diff de los boards con el buffer de board partido.
+
+        Un flop partido en dos RoundStartBRC ([F1, F2] y luego
+        [F3], o [F1, F2] y luego el acumulado [F1, F2, F3]) no
+        tumba la calle: las cartas nuevas del mensaje incompleto
+        se guardan y se suman a las del siguiente mensaje de esa
+        calle. Devuelve (new1, new2) o (None, None) si ni con el
+        buffer cuadran (el mensaje parcial queda guardado para el
+        siguiente intento)."""
+        ints = [c for c in (_code_int(x) for x in (board or []))
+                if c is not None]
+        ints2 = [c for c in (_code_int(x) for x in (second or []))
+                 if c is not None]
+        parcial = self._board_parcial.get(street) or {}
+        cand1 = list(parcial.get("board") or []) + [
+            c for c in ints if c not in (parcial.get("board") or [])]
+        cand2 = list(parcial.get("second") or []) + [
+            c for c in ints2 if c not in (parcial.get("second") or [])]
+        # El segundo board puede venir solo en el primer mensaje
+        # del flop partido: si el buffer ya lo trae, sigue siendo
+        # doble board aunque este mensaje no lo traiga.
+        tiene_second = bool(second) or bool(ints2) \
+            or bool(parcial.get("second"))
+        new1 = self._diff_board(cand1, self.seen_board, street)
         new2 = None
-        if second:
-            new2 = self._diff_board(second, self.seen_second_board, street)
-            if new2 is None:
-                self._skip(record, "segundo board de %s inconsistente "
-                           "(no da las cartas nuevas)" % street)
-                return
-        self.seen_board = [c for c in (_code_int(x) for x in board)
-                           if c is not None] or new1
-        if second:
-            self.seen_second_board = [c for c in
-                                      (_code_int(x) for x in second)
-                                      if c is not None]
-        if second:
+        if tiene_second:
+            new2 = self._diff_board(cand2, self.seen_second_board, street)
+        if new1 is None or (tiene_second and new2 is None):
+            # Parcial: guarda lo nuevo que trajo este mensaje
+            # (sin duplicar lo ya guardado ni lo ya visto) y
+            # espera al siguiente mensaje de la calle.
+            nuevos1 = [c for c in ints if c not in self.seen_board
+                       and c not in (parcial.get("board") or [])]
+            nuevos2 = [c for c in ints2
+                       if c not in self.seen_second_board
+                       and c not in (parcial.get("second") or [])]
+            if nuevos1 or nuevos2:
+                self._board_parcial[street] = {
+                    "board": list(parcial.get("board") or []) + nuevos1,
+                    "second": list(parcial.get("second") or []) + nuevos2,
+                }
+            return None, None
+        self._board_parcial.pop(street, None)
+        return new1, new2
+
+    def _emit_board_street(self, record, street, new1, new2):
+        """Traduce y emite el board de UNA calle (sencillo o doble).
+
+        Actualiza la línea base, marca la calle emitida y, si el
+        board es doble y se aceptó, marca la mesa como doble board
+        confirmado. Devuelve True si se emitió (o si el codec lo
+        retuvo: la calle se reintentará con el siguiente mensaje);
+        False solo si el receptor rechazó el evento. En ese caso
+        NO se marca la calle: el siguiente mensaje la reintenta."""
+        if new2 is not None:
             cards1 = self.codec.translate_list(new1)
             cards2 = self.codec.translate_list(new2)
             if cards1 is None or cards2 is None:
@@ -2852,7 +3749,7 @@ class CcTranslator:
                 self._warn("board de %s retenido: codec PPP pendiente "
                            "(códigos %s/%s sin mapa)"
                            % (street, new1, new2))
-                return
+                return True
             ok = self._emit(build_board_event, hand_id=self.hand_id,
                             street=street, boards=[cards1, cards2])
         else:
@@ -2861,12 +3758,26 @@ class CcTranslator:
                 self._note_codec_pending("board:" + street)
                 self._warn("board de %s retenido: codec PPP pendiente "
                            "(códigos %s sin mapa)" % (street, new1))
-                return
+                return True
             ok = self._emit(build_board_event, hand_id=self.hand_id,
                             street=street, cards=cards)
-        if ok:
-            self.streets_emitted.add(street)
-            self.street_totals = {}
+        if not ok:
+            return False
+        # La línea base avanza con las cartas emitidas (el board
+        # acumulado hasta esta calle): el diff de la calle
+        # siguiente las descuenta. Sin esto, un board acumulado
+        # de la calle siguiente se leería como todo nuevo.
+        self.seen_board = self.seen_board + [
+            c for c in new1 if c not in self.seen_board]
+        if new2 is not None:
+            self.seen_second_board = self.seen_second_board + [
+                c for c in new2 if c not in self.seen_second_board]
+        self.streets_emitted.add(street)
+        self.street_totals = {}
+        self._board_parcial.pop(street, None)
+        if new2 is not None:
+            self._marcar_doble_board()
+        return True
 
     def _diff_board(self, board, seen, street):
         """Cartas nuevas de una calle desde la lista acumulada.
@@ -2876,6 +3787,20 @@ class CcTranslator:
         exactamente ese número y no comparte cartas con lo visto, se
         trata como lista de solo-nuevas (algunos mensajes traen la
         calle, no el acumulado).
+
+        Aceptación posicional (vivo 2026-12-03, mesa 15084276: el
+        flop se rechazaba como inconsistente y el turn llegaba con
+        el cerebro aún en preflop): si la lista trae EXACTAMENTE
+        la longitud acumulada de la calle (flop 3, turn 4, river
+        5), las cartas de la calle son las ÚLTIMAS ``expected`` por
+        posición, aunque alguna (o todas) ya estuviera en ``seen``.
+        ``seen`` mezcla cartas ya emitidas con cartas solo VISTAS
+        en una línea base (TableStatus.board al entrar, o un
+        RoundStartBRC de preflop que ya traía el flop): esas cartas
+        nunca se emitieron, así que no son duplicadas — son la
+        calle que toca. Sin este rescate, una línea base con el
+        flop dejaba ``new`` en 0 y el flop se perdía, y con él
+        toda la mano (el turn llegaba con CALLE_INCORRECTA).
         """
         expected = STREET_NEW[street]
         ints = [c for c in (_code_int(x) for x in (board or []))
@@ -2885,7 +3810,15 @@ class CcTranslator:
             return new
         if len(ints) == expected and not set(ints) & set(seen):
             return ints
+        if len(ints) == STREET_CUMULATIVE[street]:
+            return ints[-expected:]
         return None
+
+    def _longitud_emitida(self):
+        """Longitud acumulada del board ya emitido (0/3/4/5)."""
+        emitidas = [STREET_CUMULATIVE[s] for s in self.streets_emitted
+                    if s in STREET_CUMULATIVE]
+        return max(emitidas) if emitidas else 0
 
     def _on_action_brc(self, record, js):
         # Posteos de ciega: se anotan SIEMPRE (haya mano activa o
@@ -3022,6 +3955,11 @@ class CcTranslator:
         bet/raise, ``chips``): el stack solo baja por lo añadido, no
         por el total de calle.
         """
+        if action == "fold":
+            # Asientos foldeados: la foto de la mano del snapshot
+            # de promoción a doble board los necesita (ver
+            # _mano_para_snapshot).
+            self._folded.add(seat)
         if action == "call":
             self.street_totals[seat] = self.street_totals.get(seat, 0) \
                 + (amount or 0)
@@ -3081,6 +4019,7 @@ class CcTranslator:
         chips = _as_int(js.get("chips"))
         if seat is not None and chips:
             self.stacks[seat] = self.stacks.get(seat, 0) + chips
+            self._estado_sucio = True
         self._skip(record, "ChipsBackBRC: fichas devueltas al "
                    "asiento, sin evento del contrato")
 
@@ -3151,6 +4090,17 @@ class CcTranslator:
         self.pending_hero_cards = None
         self.hero_cards_sent = False
         self._codec_pending_seen.clear()
+        # Como en _force_close_local_hand: la línea base del board
+        # y la foto de la mano son de la mano que se cierra.
+        self.seen_board = []
+        self.seen_second_board = []
+        self._board_parcial = {}
+        self._button = None
+        self._folded = set()
+        self._hero_cards = None
+        # Persistencia: la mano ya está cerrada; se guarda ya (sin
+        # mano activa guardada).
+        self._guardar_estado(forzar=True)
         return ok
 
     def _on_bomb_pot_start(self, record, js):
@@ -3309,6 +4259,14 @@ class CcTranslator:
             if second:
                 if len(second) != STREET_NEW[street]:
                     continue
+                # Segundo board en mesa declarada sencilla: se
+                # detecta y se enruta a _DB como en RoundStartBRC
+                # (ver _promover_doble_board); sin promoción no se
+                # emite (el receptor lo rechazaría).
+                if not str(self.snapshot_descriptor.get("variant") or ""
+                           ).endswith("_DB"):
+                    if not self._promover_doble_board(record):
+                        continue
                 cards2 = self.codec.translate_list(second)
                 if cards2 is None:
                     self._note_codec_pending("board:" + street)
@@ -3321,6 +4279,15 @@ class CcTranslator:
             if ok:
                 self.streets_emitted.add(street)
                 self.street_totals = {}
+                # La línea base avanza con las cartas emitidas
+                # (igual que en _emit_board_street).
+                self.seen_board = self.seen_board + [
+                    c for c in codes if c not in self.seen_board]
+                if second:
+                    self.seen_second_board = self.seen_second_board + [
+                        c for c in second
+                        if c not in self.seen_second_board]
+                    self._marcar_doble_board()
                 emitted = True
         return emitted
 
@@ -3382,11 +4349,24 @@ class CcTranslator:
         chips); StandUpBRC trae {"seatid"}; OtherLeaveRoomBRC trae
         {"uid"}. Así que el roster se mantiene de verdad (asiento
         -> uid/nombre/fichas): sin snapshot, el dato queda retenido
-        para el próximo snapshot (ya no se pierde); con snapshot, se
-        registra sin aplicar — el contrato no tiene evento de roster
-        y el snapshot emitido (seq=1) no se reemite.
+        para el próximo snapshot.
+
+        Con snapshot Y mano en curso, el que se levanta NO puede
+        esperar: sale de la rotación DE INMEDIATO con un evento
+        ``seat_left`` (vivo 2026-12-03, mano #554: Breveraise se
+        levantó en media mano y el cerebro dejó de aconsejar porque
+        siguió esperando su turno). El resync NO sirve aquí: solo
+        corre entre manos, y un snapshot a media mano con el elenco
+        cambiado resetearía la sesión del receptor (bote, calle y
+        apuestas perdidos). El ``seat_left`` no toca nada de eso:
+        solo marca la mano del asiento como muerta y avanza el
+        turno si era él quien estaba en turno. Sin mano en curso,
+        no hay nada que destrabar: se registra sin aplicar y la
+        resincronización entre manos arma la siguiente sin él
+        (ver ``_resync_snapshot`` y ``_asientos_levantados``).
         """
         short = record.packet_id_short
+        asiento = None  # asiento del contrato que se fue (si lo hay)
         if short == "SitDownBRC":
             seat = _as_int(js.get("seatid"))
             brief = js.get("brief") or {}
@@ -3398,22 +4378,51 @@ class CcTranslator:
                 or _as_str(player.get("name"))
             self._siembra_roster(seat, uid, name=name,
                                  chips=_as_int(js.get("chips")))
+            # Vuelve a sentarse: ya no es un levantado (si se había
+            # ido en media mano y recompró entre manos, la siguiente
+            # lo trae en start_info y juega normal).
+            contrato = _asiento_contrato(seat)
+            if contrato is not None:
+                self._asientos_levantados.discard(contrato)
         elif short == "StandUpBRC":
             seat = _as_int(js.get("seatid"))
             if seat is not None and seat in self._roster:
                 viejo = self._roster.pop(seat)
                 if viejo.get("uid") is not None:
                     self._roster_by_uid.pop(viejo["uid"], None)
+                self._estado_sucio = True
+                asiento = _asiento_contrato(seat)
         elif short == "OtherLeaveRoomBRC":
             uid = _as_int(js.get("uid"))
             if uid is not None and uid in self._roster_by_uid:
                 seat = self._roster_by_uid.pop(uid)
                 self._roster.pop(seat, None)
+                self._estado_sucio = True
+                asiento = _asiento_contrato(seat)
+        if asiento is not None and asiento != self.hero_seat:
+            # El héroe nunca entra: si se levanta, la mano
+            # siguiente lo sigue trayendo en 0 (ver __init__).
+            self._asientos_levantados.add(asiento)
         if not self.snapshot_sent:
             self._skip(record, "roster sin snapshot (%s): cambio de "
                        "asientos sin snapshot previo; el dato queda "
                        "retenido para el próximo snapshot"
                        % short)
+            return
+        if asiento is not None and self.hand_active \
+                and self.hand_id is not None \
+                and any(s["seat"] == asiento
+                        for s in self.snapshot_seats):
+            # El que se fue estaba en la mano en curso: sale de la
+            # rotación ahora mismo. Sin _skip: el registro produjo
+            # un evento del contrato (no es un descarte).
+            ok = self._emit(build_seat_left_event,
+                            hand_id=self.hand_id, seat=asiento)
+            if ok:
+                return
+            self._skip(record, "roster seat_left rechazado (%s): "
+                       "el receptor no aplicó la salida del asiento "
+                       "%s en media mano" % (short, asiento))
             return
         self._skip(record, "roster sin evento del contrato (%s): "
                    "cambio de asientos, se registra sin aplicar"

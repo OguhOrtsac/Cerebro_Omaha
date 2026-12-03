@@ -180,13 +180,65 @@ las cartas conocidas de la mesa).
   (con saldo alto no aparece la etiqueta «LB»).
 - `SCAction` (tipo 4): `type` (enum ACTION: BET=1, CHECK=2,
   FOLD=3, RAISE=4, CALL=5...), `subtype` (0 normal, 1 all-in),
-  `delay` (ms, 800 por defecto: el overlay se ve antes de
-  ejecutar), `amount` (float32, fichas a AÑADIR, tal cual las
-  da el cerebro), `message` (p. ej. «CALL 20», lo que muestra
-  el overlay), `arguments` (JSON, vacío en jugadas normales).
+  `delay` (ms, pausa aleatoria por decisión — ver «Pausa de
+  meditación» abajo —; el overlay se ve antes de ejecutar),
+  `amount` (float32, fichas a AÑADIR, tal cual las
+  da el cerebro), `message` (lo que muestra el overlay; ver
+  «Números en pantalla» abajo), `arguments` (JSON, vacío en
+  jugadas normales).
   No hay ACK. Una sola orden por turno: si llega otra antes
   de ejecutar, la APK descarta la anterior (solo sobrevive la
   última programada).
+
+## Números en pantalla
+
+La pantalla muestra los montos en otra escala que las fichas
+del tráfico (un CALL de 8 fichas se ve como 0.28), y el
+overlay debe mostrar los números de la pantalla: el `message`
+del SCAction lleva la cantidad en la unidad de la pantalla
+(«CALL 0.28»), mientras el `amount` sigue en fichas del
+tráfico (8.0) — la ejecución no cambia, la APK sigue poniendo
+la cantidad correcta en fichas. Nada se multiplica en el
+sistema: es la misma ficha contada en otra escala, solo
+presentación.
+
+El factor es por mesa y viaja con el snapshot: el traductor
+(`cc_ingest.py`, `display_factor`) lo deriva de la ciega
+chica en fichas y de `RoundHint.blind` — factor =
+(RoundHint.blind / 100) / ciega chica en fichas (PLO5: 0.035;
+doble: 0.03) — y lo declara como `display_factor` en el
+descriptor; el feed lo guarda en la mesa (`feed.declared`) y
+lo pone en cada decisión (`decision["display_factor"]`), y
+`feed_server._cc_send_advice` lo completa desde la mesa si la
+decisión aún no lo trae. El puente (`cc_server.py`,
+`screen_amount` en `send_decision`) multiplica el `amount`
+por el factor y redondea a 2 decimales para el `message`. Sin
+factor en la mesa (sin RoundHint), el mensaje cae a las
+fichas del tráfico («CALL 8») y el envío nunca se rompe.
+
+## Pausa de meditación
+
+El SCAction se manda DE INMEDIATO cuando la decisión está
+tomada — el texto del consejo llega rápido al overlay — pero
+la ACCIÓN (el clic) se toma después, con una pausa aleatoria
+POR DECISIÓN (`decision_delay_ms()` en
+`app_local/cc_server.py`): un solo rango, 2000–6000 ms,
+para TODAS las decisiones. El retraso VARIABLE enmascara el
+motivo ante los rivales (no saben si se tarda por duda o por
+buena mano); la decisión en sí no cambia, solo el momento de
+la acción. En MANUAL el consejo llega lo más rápido que se
+pueda, sin retraso: Hugo lee el mensaje y decide si lo sigue
+o no; los 2–6 s son su tiempo para meditarlo antes de
+picarle él. El tope es 6000 y no 8000 porque en el código no
+hay ninguna señal en vivo del temporizador de turno del
+juego: `CALLTIME` es solo el tipo 28 del protocolo CC y
+`calltimeMinutes` la duración configurada de la mesa, no una
+cuenta atrás del turno en curso. Un retardo explícito del
+llamador (`delay_ms` de `send_decision`/`send_action`) se
+usa tal cual, sin aleatoriedad ni tope; y un retardo fijo en
+el constructor del puente (o la variable
+`CC_ACTION_DELAY_MS`) también fija el retardo para todas.
+Todo en fichas y ciegas; el `delay` es tiempo, no dinero.
 
 ## Quién recibe la orden
 
@@ -223,7 +275,7 @@ El puente arranca solo con el servidor (`feed_server.py`,
 |---|---|---|
 | `CC_ENABLED` | `1` | `!= 1` apaga el puente (el feed sigue). |
 | `CC_PORT` | `19001` | Puerto TCP del servidor CC. |
-| `CC_ACTION_DELAY_MS` | `800` | Retardo del SCAction (ms). |
+| `CC_ACTION_DELAY_MS` | *(vacío)* | Retardo fijo del SCAction (ms). Sin ella, pausa aleatoria por decisión (2500–4500 ms; FOLD 3500–6000 ms; tope 6000 ms). |
 | `CC_FUEL_COINS` | `1000000` | Saldo que se responde al ping. |
 | `CC_CARD_MAP` | *(vacío)* | Ruta a un JSON `{"int_to_card": {...}}` con el mapa de enteros PPP a cartas (p. ej. `{"12": "As"}`). Sin él, las cartas quedan pendientes y el resto del flujo sigue. Se carga una sola vez al arrancar el puente. |
 

@@ -148,17 +148,29 @@ esperar a que lleguen más. Dos caminos, en este orden:
      compara: la huella lo excluye por diseño (cada pantalla
      llama «yo» a SU asiento; es privado, no público).
 
-   Cualquier otra diferencia — asiento quitado, nombre
-   cambiado, descriptor distinto, solo stacks movidos — sigue
-   siendo alarma (`snapshot_publico_discrepa`) como antes: la
-   parte pública ya aplicada manda.
+   Cualquier otra diferencia — nombre cambiado, descriptor
+   distinto, solo stacks movidos — sigue siendo alarma
+   (`snapshot_publico_discrepa`) como antes: la parte pública ya
+   aplicada manda. Un asiento quitado ya NO es alarma: es la
+   regla simétrica de encogimiento (`snapshot_is_roster_shrink`
+   en `app_local/feed_union.py`, 2026-12-03, rama
+   standup-media-mano, vivo mano #554): un snapshot posterior
+   cuya parte pública difiere SOLO por quitar asientos (mismo
+   descriptor; cada asiento del snapshot nuevo estaba en el
+   aplicado con el MISMO nombre; al menos uno menos, ninguno
+   añadido, ningún nombre cambiado) SE APLICA y la mesa encoge —
+   es el que se levantó en media mano y ya no sale en la mano
+   siguiente. El nº de asientos FÍSICOS no encoge: la mesa sigue
+   en su capacidad, solo quedan menos ocupados.
 
    Un matiz: el crecimiento NO rebobina la mano. Si el
    snapshot de crecimiento llega en medio de una mano, NO se
    aplica (alarma con `roster_growth_pending` en la
    respuesta) y se aplica con el próximo snapshot entre
    manos. La respuesta del crecimiento aplicado lleva
-   `detail.roster_growth: true`.
+   `detail.roster_growth: true`. Lo mismo vale para el
+   encogimiento (`roster_shrink_pending` /
+   `detail.roster_shrink: true`).
 
 ## Límites declarados
 
@@ -218,9 +230,11 @@ python3 -m unittest discover -s tests
 - `app_local/feed_core.py`: posiciones para 7, crecimiento
   en `_ev_snapshot` (asiento más alto o `num_seats`
   declarado), asientos validados por mesa, regla de
-  crecimiento en `_union_snapshot` (`roster_growth`).
+  crecimiento en `_union_snapshot` (`roster_growth`) y regla
+  simétrica de encogimiento (`roster_shrink`).
 - `app_local/feed_union.py`: `snapshot_is_roster_growth`
-  (la comparación exacta de «solo añadir asientos»).
+  (la comparación exacta de «solo añadir asientos») y
+  `snapshot_is_roster_shrink` («solo quitar asientos»).
 - `feed_server.py`: resolución antes del candado, letra al
   sentarse, login/latido sin asignar, campos nuevos en la
   respuesta y en el panel.

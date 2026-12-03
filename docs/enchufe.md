@@ -33,8 +33,9 @@ modo 6 cartas. La integración completa está asentada en
 **Actualización v2.3 (2026-11-09 — DOBLE BOARD integrado).** El
 receptor acepta también las mesas de doble board: `variant:
 "PLO6_DB"` o `"PLO5_DB"` con `boards: 2`, en cash y en torneo.
-Las reglas nuevas, en corto (detalle en la sección 5.8 y en
-`docs/plo6_doble.md` §12): el descriptor declara `boards: 2`; el
+Las reglas nuevas, en corto (detalle en la sección 5.9 y en
+`docs/plo6_doble.md` — §2 detección y enrutado, §3–§4 board
+robusto y avance de calle): el descriptor declara `boards: 2`; el
 evento `board` trae **las dos listas por separado** en el campo
 `boards` (`[[...],[...]]`, en el mismo orden que la mesa las
 muestra); el `snapshot` con mano trae `hand.boards` con las dos
@@ -328,7 +329,7 @@ descriptor (sección 5.1), tal como viajan en la foto de estado
   `T`. Ejemplos: `"As"`, `"Kd"`, `"Th"`, `"7c"`.
 - **Variantes**: el enchufe sigue **PLO5 y PLO6 de board simple**
   y **PLO5_DB y PLO6_DB de doble board** (cash y torneo en
-  todas), desde la v2.3 (sección 5.8), y **HOLDEM** (Texas
+  todas), desde la v2.3 (sección 5.9), y **HOLDEM** (Texas
   Hold'em, un board, no-limit) desde la v2.9. El nº de boards lo manda
   la variante de la mesa creada; el descriptor que declare otra
   cosa se rechaza (`VARIANTE_NO_SOPORTADA` si el conteo no es el
@@ -423,7 +424,14 @@ variante y su ciega grande) y **la mesa manda**. El descriptor debe
 coincidir con ella: si tu snapshot declara otra variante que la de
 la mesa creada, se rechaza con
 `SNAPSHOT_INVALIDO` **sin tocar el estado** — crea la mesa con los
-valores de tu partida, o corrige el descriptor. Con huella
+valores de tu partida, o corrige el descriptor. **Excepción: la
+promoción a doble board en juego** (detalle en
+`docs/plo6_doble.md` §2): si la mesa se declaró sencilla y el
+tráfico trae un `second_board`, el alimentador re-emite el snapshot
+como `_DB` y el programa SÍ acepta ese cambio (solo sencilla →
+`_DB`), enruta la mesa al cerebro de doble board y reconstruye la
+mano en curso desde el bloque `hand` del snapshot. Cualquier otro
+cambio de variante sigue rechazándose. Con huella
 (`table_key`, v2.13) la mesa se crea SOLA al primer avistamiento:
 el descriptor de ese snapshot ES la mesa (variante, ciega y
 asientos); sin huella, la mesa debe existir creada a mano y el
@@ -624,6 +632,20 @@ solo cuando la acción de la calle anterior ya cerró (eso lo sabes
 tú: eres quien lee la mesa). Al llegar el `board`, el programa barre
 las aportaciones de la calle al bote y abre la calle siguiente.
 
+**Avance de calle aunque el flop se pierda (v2.3, detalle en
+`docs/plo6_doble.md` §3–§4).** Si el flop no se emitió pero llega
+el board del turn con el acumulado (flop 3 + turn 1), la calle
+avanza al turn: el programa parte el acumulado en las calles que
+faltan, verifica que el prefijo coincida con el board ya emitido
+y las aplica en orden (el detalle lleva `calles_recuperadas`).
+Si el evento trae solo la carta nueva del turn (sin el acumulado),
+se rechaza con `CALLE_INCORRECTA`: el flop no se emitió y el board
+no trae sus cartas. El flop tampoco se rechaza porque la lista
+acumulada trajera alguna carta ya vista: si trae la longitud
+acumulada de la calle, se aceptan sus últimas cartas nuevas
+(aceptación posicional); un board partido en dos mensajes se
+completa antes de emitirse.
+
 <!-- ejemplo-evento -->
 ```json
 {
@@ -803,7 +825,50 @@ el único ganador.
 }
 ```
 
-### 5.8 Doble board: una mano PLO6_DB completa (v2.3)
+### 5.8 `seat_left` — un asiento se levanta en media mano
+
+| Campo | Tipo | Qué es |
+|---|---|---|
+| `seat` | entero | El asiento que se levanta (1..nº de asientos de la mesa). |
+
+Un jugador que se levanta en media mano (vivo 2026-12-03, mano #554:
+Breveraise se levantó y el cerebro dejó de aconsejar porque siguió
+esperando su turno) sale de la rotación de turnos DE INMEDIATO: su
+mano muere y, si era él quien estaba en turno, el turno pasa al
+siguiente asiento vivo; si no era su turno, el turno NO se mueve. El
+bote, la calle y las apuestas NO se tocan: no es un snapshot y no
+resetea la sesión (un snapshot a media mano con el elenco cambiado
+sí la resetearía). Las fichas que ya puso en el bote se quedan.
+
+No es una acción `fold`: un `fold` exige ser el asiento en turno y se
+rechazaría `FUERA_DE_TURNO` justo cuando el que se fue NO era el
+siguiente en actuar, que es el atorón que esto arregla. Por eso el
+`seat_left` no exige turno.
+
+Si la mano ya cerró o el asiento ya estaba retirado cuando llega, se
+aplica como no-op (no se rechaza): el asiento ya está fuera de la
+mano en ambos casos. Un asiento que no está ocupado sí se rechaza
+(`ASIENTO_INVALIDO`).
+
+La mano siguiente se arma sin él: entre manos, el snapshot
+resincronizado ya no lo trae (ni en 0) y la mesa encoge el elenco —
+la unión aplica un snapshot que SOLO QUITA asientos igual que uno
+que solo añade (`detail.roster_shrink: true`).
+
+Ejemplo (ilustrativo, fuera de la sesión ejemplo-1):
+
+```json
+{
+  "table": 1,
+  "session": "ejemplo-1",
+  "seq": 14,
+  "type": "seat_left",
+  "hand_id": "ejemplo-1",
+  "seat": 3
+}
+```
+
+### 5.9 Doble board: una mano PLO6_DB completa (v2.3)
 
 Sesión de ejemplos ejecutable sobre una mesa creada como **PLO6_DB**
 (el receptor los corre tal cual en sus pruebas de contrato, sesión
@@ -1151,7 +1216,7 @@ mismo `seq`.
 | `FUENTE_EN_PRUEBA` | 409 | La fuente está en `prueba`: manda el sintético interno. | Cambia la fuente a `externa` para alimentar tú. |
 | `SESION_DISTINTA` | 409 | Tu `session` no es la activa (o aún no hay ninguna) y el evento no es un `snapshot` con `seq=1`. | Abre tu sesión con un `snapshot` con `seq=1`, o usa la sesión activa. |
 | `SEQ_FUERA_DE_ORDEN` | 409 | El `seq` no es el siguiente esperado (la respuesta trae `expected_seq` y `needs_snapshot: true`). | Resincroniza con un `snapshot` (como siguiente `seq` de la sesión o como sesión nueva con `seq=1`). |
-| `TIPO_DESCONOCIDO` | 400 | `type` no es uno de los seis del contrato. | Corrige el tipo. |
+| `TIPO_DESCONOCIDO` | 400 | `type` no es uno de los siete del contrato. | Corrige el tipo. |
 | `VARIANTE_NO_SOPORTADA` | 400 | Lo no soportado de verdad (v2.3): la variante declarada está fuera del motor (p. ej. `PLO7`) o el conteo de `boards` no es el de la mesa creada (`boards: 2` en una mesa sencilla, `boards: 1` en una DB). | El enchufe sigue PLO5, PLO6, PLO5_DB, PLO6_DB y HOLDEM (cash y torneo). Declara la variante y los boards de la mesa creada. |
 | `DESCRIPTOR_INVALIDO` | 400 | El descriptor de mesa está mal formado: `boards` que no es 1 ni 2, `format` que no es `cash`/`torneo`, `sb` que no es un monto en fichas > 0 y menor que la ciega grande, o `bb` y `big_blind` que no coinciden entre sí. | Corrige el descriptor según la sección 5.1. |
 | `MESA_SIN_HEROE` | 400 | La mesa (o el snapshot) no tiene EXACTAMENTE un asiento `yo`. | Sienta un único «yo». |

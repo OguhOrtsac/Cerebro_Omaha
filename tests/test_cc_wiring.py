@@ -73,6 +73,26 @@ class TestCCSendAdvice(unittest.TestCase):
         feed_server._cc_send_advice(2, None, advice)
         self.assertEqual(self.bridge.sent, [])
 
+    def test_consejo_con_display_factor_llega_al_puente(self):
+        advice = {"available": True, "seat": 1,
+                  "decision": {"action": "CALL", "amount": 8.0,
+                               "display_factor": 0.035}}
+        feed_server._cc_send_advice(2, "A", advice)
+        self.assertEqual(
+            self.bridge.sent,
+            [("jugador1", {"action": "CALL", "amount": 8.0,
+                           "display_factor": 0.035})])
+
+    def test_sin_factor_en_la_mesa_no_se_inventa_ninguno(self):
+        # La mesa 2 no tiene factor guardado en este feed: la
+        # decisión viaja tal cual y el puente cae a las fichas.
+        advice = {"available": True, "seat": 1,
+                  "decision": {"action": "CALL", "amount": 8.0}}
+        feed_server._cc_send_advice(2, "A", advice)
+        self.assertEqual(
+            self.bridge.sent,
+            [("jugador1", {"action": "CALL", "amount": 8.0})])
+
     def test_sin_puente_no_rompe_el_feed(self):
         feed_server._CC = None
         advice = {"available": True, "seat": 1,
