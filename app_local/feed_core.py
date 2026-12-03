@@ -135,6 +135,7 @@ from feed_union import (  # noqa: E402
     public_fingerprint,
     snapshot_is_level_up,
     snapshot_is_roster_growth,
+    snapshot_is_roster_replacement,
     snapshot_is_roster_shrink,
     snapshot_is_variant_promotion,
     source_screen_of,
@@ -317,12 +318,24 @@ def clip_raise_to_legal(action: str, amount: float, *, limits,
 
 
 def position_name(occupied: list[int], button, seat: int):
-    """Nombre de posición del asiento entre los OCUPADOS de la mesa."""
+    """Nombre de posición del asiento entre los OCUPADOS de la mesa.
+
+    Botón muerto (Hugo, 2026-12-03): si el botón está en un asiento
+    VACÍO (el del botón se salió), el botón se QUEDA ahí y la rotación
+    lo incluye como BTN (no es un jugador): el siguiente ocupado es
+    la ciega chica. Sin esto, el botón muerto se tomaba como si
+    estuviera en el primer ocupado y la ciega chica salía marcada
+    como BTN.
+    """
     if button is None or seat not in occupied:
         return None
     order = sorted(occupied)
-    start = order.index(button) if button in order else 0
-    rotated = order[start:] + order[:start]
+    if button in order:
+        rotated = order[order.index(button):] + order[:order.index(button)]
+    else:
+        seats = sorted(order + [button])
+        start = seats.index(button)
+        rotated = seats[start:] + seats[:start]
     if seat not in rotated:
         return None
     names = _POSITION_TABLE.get(len(rotated))
@@ -1559,6 +1572,8 @@ class FeedHub:
         promotion = False
         level_up = False
         level_up_pending = False
+        replacement = False
+        replacement_pending = False
         if union.snapshot_fingerprint is None:
             apply_it = True
         elif fp == union.snapshot_fingerprint:
@@ -1626,6 +1641,23 @@ class FeedHub:
                 # entre manos (entonces la regla lo aplica).
                 shrink_pending = True
                 discrepancy = True
+        elif snapshot_is_roster_replacement(
+                union.snapshot_fingerprint, event):
+            # Reemplazo COMPLETO del elenco (balance de mesa de
+            # torneo, 2026-12-03, jugador3): misma mesa, mismo
+            # descriptor, pero el elenco cambió entero (ni crecer ni
+            # encoger: el héroe cambia de asiento y los rivales son
+            # otros). Se aplica y la mesa cambia de elenco. El mismo
+            # guarda que crecer/encoger: si la mano está en curso,
+            # el cambio espera al próximo snapshot entre manos
+            # (entonces la regla lo aplica).
+            if feed.phase != "hand" \
+                    or feed.last_seq == union.last_snapshot_apply_seq:
+                apply_it = True
+                replacement = True
+            else:
+                replacement_pending = True
+                discrepancy = True
         else:
             discrepancy = True
         if apply_it:
@@ -1646,6 +1678,8 @@ class FeedHub:
                 detail["variant_promotion"] = True
             if level_up:
                 detail["level_up"] = True
+            if replacement:
+                detail["roster_replacement"] = True
             return {"applied": True, "detail": detail}
         union.merged_cards.update(merged_new)
         for seat, cards in merged_new.items():
@@ -1671,6 +1705,12 @@ class FeedHub:
                            "torneo, pero la mano está en curso: NO se "
                            "aplicó para no rebobinarla; se aplicará "
                            "con el próximo snapshot entre manos.")
+            elif replacement_pending:
+                message = ("El snapshot REEMPLAZA el elenco entero "
+                           "(cambio de mesa del torneo), pero la mano "
+                           "está en curso: NO se aplicó para no "
+                           "rebobinarla; se aplicará con el próximo "
+                           "snapshot entre manos.")
             else:
                 message = ("La parte pública del snapshot de esta "
                            "pantalla no coincide con la ya aplicada "
@@ -2509,8 +2549,12 @@ class FeedHub:
             raise FeedError("SNAPSHOT_INVALIDO",
                             "La mano del snapshot necesita «hand_id».")
         button = hand.get("button")
+        # Botón muerto (Hugo, 2026-12-03): el botón puede estar en
+        # un asiento vacío (el del botón se salió y se queda ahí);
+        # basta con que sea un asiento de la mesa, no uno ocupado.
+        table_max = int(table.get("num_seats") or 6)
         if isinstance(button, bool) or not isinstance(button, int) \
-                or button not in cast:
+                or not 1 <= button <= table_max:
             raise FeedError("SNAPSHOT_INVALIDO",
                             f"Botón inválido en el snapshot: {button!r}")
         street = hand.get("street")
@@ -2745,11 +2789,23 @@ class FeedHub:
             session = self._get_session(table)
         button = event.get("button")
         occupied = [s["seat"] for s in table["seats"] if s["kind"] != "empty"]
+        num_seats = int(table.get("num_seats") or 6)
         if isinstance(button, bool) or not isinstance(button, int) \
-                or button not in occupied:
+                or not 1 <= button <= num_seats:
             raise FeedError(
                 "ASIENTO_INVALIDO",
                 f"Botón inválido: {button!r} (asientos ocupados: {occupied}).")
+        if button not in occupied:
+            # Botón muerto (Hugo, 2026-12-03, mesa 6): el jugador
+            # del botón se salió y el botón se QUEDA en ese asiento
+            # vacío — NO se mueve al siguiente ocupado. La mano se
+            # abre igual; las ciegas las postean los siguientes
+            # ocupados (obligadas) y el turno las salta. Antes, el
+            # hand_start se rechazaba entero y la mano se saltaba
+            # («mano que no juega»).
+            feed.note("boton_muerto", {
+                "boton": button, "ocupados": occupied,
+                "mano": hand_id})
         # Asientos en 0 (Hugo, vivo 2026-12-03 — sustituye el
         # blindaje v2.2): un asiento ocupado con el stack vivo en 0
         # NO juega la mano (no recibe cartas; la sesión nunca le da
