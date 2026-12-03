@@ -101,6 +101,8 @@ from __future__ import annotations
 
 import json
 import re
+import time
+from datetime import datetime, timezone
 
 from cc_server import parse_cspacket  # noqa: F401  (re-exportado)
 
@@ -655,6 +657,74 @@ def parse_traffic_json(data):
     return obj
 
 
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _motivo_descarte(reason):
+    """Motivo corto de un descarte, desde el texto del registro.
+
+    Los motivos son los que ya existen en el traductor (skips,
+    errores de emisión, JSON inválido); aquí solo se normalizan
+    a una clave contable para el estado instantáneo (cc-estado
+    y /salud)."""
+    r = reason or ""
+    if "receptor rechazó" in r:
+        return "receptor_rechazo"
+    if "error al aplicar el evento" in r:
+        return "error_aplicar"
+    if r.startswith("ActionType") or "actionType" in r:
+        return "actiontype_sin_mapeo"
+    if "no es JSON de tráfico" in r:
+        return "json_invalido"
+    if "sin data (bytes)" in r:
+        return "sin_data"
+    if "no es un dict" in r:
+        return "paquete_invalido"
+    if "registro no es un objeto JSON" in r:
+        return "registro_invalido"
+    if "ClientToServer" in r:
+        return "eco_cliente_servidor"
+    if "sin Json parseado" in r:
+        return "sin_json"
+    if "sin mapeo en la tabla" in r:
+        return "packetid_sin_mapeo"
+    if "sin mano activa" in r:
+        return "sin_mano_activa"
+    if "sin hand_id" in r:
+        return "sin_hand_id"
+    if "sin button" in r:
+        return "sin_button"
+    if "sin snapshot previo" in r:
+        return "sin_snapshot"
+    if "sin hand_end previo" in r:
+        return "mano_solapada"
+    if "sin seatid" in r:
+        return "sin_seatid"
+    if "sin chips" in r:
+        return "sin_chips"
+    if "inconsistente" in r:
+        return "board_inconsistente"
+    if "duplicado" in r:
+        return "duplicado"
+    if "canViewHand=false" in r:
+        return "cartas_no_visibles"
+    if "sin cartas" in r:
+        return "sin_cartas"
+    if "sin ganadores" in r:
+        return "sin_ganadores"
+    if "notificación de turno" in r:
+        return "notificacion_turno"
+    if "estadísticas de sala" in r or "recarga de fichas" in r \
+            or "estado de ciegas" in r or "solo trae botes" in r:
+        return "no_evento_mano"
+    if "es historial" in r:
+        return "historial"
+    if "retenida sin hero_cards" in r:
+        return "accion_heroe_retenida"
+    return "otro"
+
+
 class _Record:
     """Un registro de tráfico PPP, con la forma que el traductor
     espera (la misma que PppRecord del laboratorio, sin el log)."""
@@ -750,6 +820,17 @@ class CcTranslator:
         self.untranslated = []
         self.pending = []
         self.warnings = []
+        # --- contadores de estado instantáneo (cc-estado y /salud) ---
+        # paquetes: CSPackets recibidos; registros: registros PPP
+        # procesados; descartados: por motivo (ver _motivo_descarte);
+        # cartas_pendientes_codec: hero_cards/board retenidos por
+        # falta del mapa de cartas (una vez por qué+mano).
+        self.counts = {"paquetes": 0, "registros": 0, "descartados": 0,
+                       "descartados_por_motivo": {},
+                       "cartas_pendientes_codec": 0}
+        self.last_applied_at = None
+        self.last_rejected_at = None
+        self._codec_pending_seen = set()
 
     # ---------------------------------------------------------- seq
     def next_seq(self):
@@ -769,20 +850,21 @@ class CcTranslator:
         JSON de tráfico de su campo data y lo traduce. Devuelve el
         nº de eventos aplicados. Un paquete sin JSON válido se
         registra y se descarta, sin romper nada."""
+        self.counts["paquetes"] += 1
         if not isinstance(packet, dict):
-            self.untranslated.append({
+            self._register_untranslated({
                 "packet_id": None,
                 "reason": "CSPacket no es un dict"})
             return 0
         data = packet.get("data")
         if not isinstance(data, (bytes, bytearray)):
-            self.untranslated.append({
+            self._register_untranslated({
                 "packet_id": packet.get("type"),
                 "reason": "CSPacket sin data (bytes)"})
             return 0
         raw = parse_traffic_json(bytes(data))
         if raw is None:
-            self.untranslated.append({
+            self._register_untranslated({
                 "packet_id": packet.get("type"),
                 "reason": "data del CSPacket no es JSON de tráfico "
                           "PPP (sin PacketId)"})
@@ -794,10 +876,11 @@ class CcTranslator:
         Devuelve el nº de eventos aplicados."""
         self._record_no += 1
         if not isinstance(raw, dict):
-            self.untranslated.append({
+            self._register_untranslated({
                 "packet_id": None, "line_no": self._record_no,
                 "reason": "registro no es un objeto JSON"})
             return 0
+        self.counts["registros"] += 1
         if self.hero_uid is None:
             uid = raw.get("Uuid", raw.get("uuid"))
             if isinstance(uid, int) and not isinstance(uid, bool):
@@ -807,14 +890,20 @@ class CcTranslator:
         try:
             self.translate_record(record)
         except IngestError as exc:
-            self.untranslated.append({
+            self._register_untranslated({
                 "packet_id": record.packet_id_short,
                 "line_no": record.line_no,
                 "reason": str(exc)})
         return self.sent - before
 
     def stats(self):
-        """Resumen de la traducción (como el del alimentador)."""
+        """Resumen de la traducción (como el del alimentador).
+
+        Además de lo de antes, trae los contadores de estado
+        instantáneo: paquetes/registros recibidos, descartados
+        por motivo, cartas pendientes por falta del mapa de
+        cartas y las marcas de tiempo de última aplicación y
+        último rechazo."""
         return {"sent": self.sent,
                 "sent_by_type": dict(self.sent_by_type),
                 "untranslated": list(self.untranslated),
@@ -830,7 +919,24 @@ class CcTranslator:
                 "table": self.table,
                 "table_key": self.table_key,
                 "mesa_creada": self.mesa_creada,
-                "avisos": list(self.avisos)}
+                "avisos": list(self.avisos),
+                "paquetes": self.counts["paquetes"],
+                "registros": self.counts["registros"],
+                "eventos_aplicados": self.sent,
+                "descartados": self.counts["descartados"],
+                "descartados_por_motivo": dict(
+                    self.counts["descartados_por_motivo"]),
+                "cartas_pendientes_codec":
+                    self.counts["cartas_pendientes_codec"],
+                "cartas_pendientes_ahora": {
+                    "hero_cards":
+                        self.pending_hero_cards is not None,
+                    "acciones_heroe_retenidas":
+                        len(self.pending_hero_actions)},
+                "last_applied_at": self.last_applied_at,
+                "last_rejected_at": self.last_rejected_at,
+                "codec_configurado": self.codec.configured,
+                "codec_faltantes": len(self.codec.missing)}
 
     def adopt(self, payload):
         """Adopta lo que el cerebro respondió al evento: su letra en
@@ -872,7 +978,7 @@ class CcTranslator:
             payload = self._apply(self.device_id, ev)
         except Exception as exc:  # el cableado nunca debe tumbar el CC
             self.rollback_seq()
-            self.untranslated.append({
+            self._register_untranslated({
                 "packet_id": ev.get("type"),
                 "line_no": self._record_no,
                 "reason": "error al aplicar el evento: "
@@ -883,11 +989,12 @@ class CcTranslator:
             self.sent += 1
             self.sent_by_type[ev["type"]] = \
                 self.sent_by_type.get(ev["type"], 0) + 1
+            self.last_applied_at = _iso_now()
             return True
         # Rechazo del receptor: el seq no se consumió.
         self.rollback_seq()
         err = (payload or {}).get("error") or {}
-        self.untranslated.append({
+        self._register_untranslated({
             "packet_id": ev.get("type"),
             "line_no": self._record_no,
             "reason": "receptor rechazó seq=%s (%s): %s"
@@ -895,8 +1002,31 @@ class CcTranslator:
                          err.get("message"))})
         return False
 
+    def _register_untranslated(self, entry):
+        """Un descarte: a la lista (capada a los últimos 50) y al
+        contador por motivo. La lista no crece sin límite: el
+        diagnóstico en vivo lee los contadores, no el historial."""
+        self.untranslated.append(entry)
+        if len(self.untranslated) > 50:
+            del self.untranslated[:-50]
+        self.counts["descartados"] += 1
+        motivo = _motivo_descarte(entry.get("reason") or "")
+        bucket = self.counts["descartados_por_motivo"]
+        bucket[motivo] = bucket.get(motivo, 0) + 1
+        self.last_rejected_at = _iso_now()
+
+    def _note_codec_pending(self, what):
+        """Una hero_cards/board retenida por falta del mapa de
+        cartas. Se cuenta una vez por (qué, mano): los reintentos
+        de la misma calle/mano no inflan el contador."""
+        key = (what, self.hand_id)
+        if key in self._codec_pending_seen:
+            return
+        self._codec_pending_seen.add(key)
+        self.counts["cartas_pendientes_codec"] += 1
+
     def _skip(self, record, reason):
-        self.untranslated.append({
+        self._register_untranslated({
             "packet_id": record.packet_id_short,
             "direction": record.direction,
             "line_no": record.line_no,
@@ -1222,6 +1352,7 @@ class CcTranslator:
             return True
         cards = self.codec.translate_list(codes)
         if cards is None:
+            self._note_codec_pending("hero_cards")
             self._warn("hero_cards retenidas: codec PPP pendiente "
                        "(códigos %s sin mapa; usar CC_CARD_MAP con el "
                        "mapa del emulador)" % (codes,))
@@ -1312,6 +1443,7 @@ class CcTranslator:
             cards1 = self.codec.translate_list(new1)
             cards2 = self.codec.translate_list(new2)
             if cards1 is None or cards2 is None:
+                self._note_codec_pending("board:" + street)
                 self._warn("board de %s retenido: codec PPP pendiente "
                            "(códigos %s/%s sin mapa)"
                            % (street, new1, new2))
@@ -1321,6 +1453,7 @@ class CcTranslator:
         else:
             cards = self.codec.translate_list(new1)
             if cards is None:
+                self._note_codec_pending("board:" + street)
                 self._warn("board de %s retenido: codec PPP pendiente "
                            "(códigos %s sin mapa)" % (street, new1))
                 return
@@ -1467,7 +1600,7 @@ class CcTranslator:
         if self.pending_hero_actions:
             held, self.pending_hero_actions = self.pending_hero_actions, []
             for seat, action, amount, added in held:
-                self.untranslated.append({
+                self._register_untranslated({
                     "packet_id": record.packet_id_short,
                     "direction": record.direction,
                     "line_no": record.line_no,
@@ -1494,6 +1627,7 @@ class CcTranslator:
         self.street_totals = {}
         self.pending_hero_cards = None
         self.hero_cards_sent = False
+        self._codec_pending_seen.clear()
         return ok
 
     def _on_bomb_pot_start(self, record, js):
@@ -1531,6 +1665,7 @@ class CcTranslator:
                 continue
             cards = self.codec.translate_list(codes)
             if cards is None:
+                self._note_codec_pending("board:" + street)
                 self._warn("board de %s (HandsInfo) retenido: codec PPP "
                            "pendiente" % street)
                 continue
@@ -1541,6 +1676,7 @@ class CcTranslator:
                     continue
                 cards2 = self.codec.translate_list(second)
                 if cards2 is None:
+                    self._note_codec_pending("board:" + street)
                     continue
                 ok = self._emit(build_board_event, hand_id=self.hand_id,
                                 street=street, boards=[cards, cards2])
