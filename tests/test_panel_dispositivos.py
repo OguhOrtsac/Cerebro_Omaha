@@ -277,7 +277,10 @@ class TestLetrasPorDispositivo(unittest.TestCase):
         a = self._panel.auto_assign(self.j1, 2, variant="PLO5")
         self.assertEqual(a["letra"], "A")
         self.assertEqual(a["dispositivo"], "jugador1")
-        self.assertEqual(a["modelo"], "BASE")
+        # Regla 2026-12-03 (punto 9 de la lista): el modelo
+        # automático ya no es el neutro fijo — manda el default
+        # por composición medido; solo = BASE_C1.
+        self.assertEqual(a["modelo"], "BASE_C1")
         # Sin dispositivo se comporta como antes: el mismo
         # usuario conserva su letra y no se duplica.
         otra_vez = self._panel.auto_assign(self.j1, 2,
@@ -290,8 +293,13 @@ class TestLetrasPorDispositivo(unittest.TestCase):
         cuarto = self._panel.create_user("jugador4",
                                          "secreto4")["id"]
         self._panel.player_login("jugador4", "secreto4")
-        self.assertIsNone(
-            self._panel.auto_assign(cuarto, 2, variant="PLO5"))
+        # Regla 2026-12-03 (punto 6): las letras ya no topan
+        # en la C — van de la A a la Z, así que el cuarto
+        # jugador recibe la D (antes se quedaba sin letra).
+        cuarto_asign = self._panel.auto_assign(
+            cuarto, 2, variant="PLO5")
+        self.assertIsNotNone(cuarto_asign)
+        self.assertEqual(cuarto_asign["letra"], "D")
         # El admin mueve la letra del usuario: el upsert va por
         # dispositivo y no deja dos filas del mismo usuario.
         movida = self._panel.assign(2, self.j1, "B", "SUELTO",

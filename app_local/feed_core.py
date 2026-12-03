@@ -133,6 +133,7 @@ from feed_union import (  # noqa: E402
     UNION_PENDING_TIMEOUT_S,
     UnionTableState,
     public_fingerprint,
+    snapshot_is_level_up,
     snapshot_is_roster_growth,
     snapshot_is_roster_shrink,
     snapshot_is_variant_promotion,
@@ -1460,7 +1461,8 @@ class FeedHub:
             "hand": None,
         }
         for field in ("variant", "boards", "format", "sb", "bb",
-                      "big_blind", "display_factor", "special_hands"):
+                      "big_blind", "display_factor", "special_hands",
+                      "tournament"):
             if event.get(field) is not None:
                 canonical[field] = event[field]
         # La capacidad declarada de la mesa (v2.13): el snapshot
@@ -1555,6 +1557,8 @@ class FeedHub:
         shrink = False
         shrink_pending = False
         promotion = False
+        level_up = False
+        level_up_pending = False
         if union.snapshot_fingerprint is None:
             apply_it = True
         elif fp == union.snapshot_fingerprint:
@@ -1586,6 +1590,23 @@ class FeedHub:
                 # la mano. El cambio espera al próximo snapshot
                 # entre manos (entonces la regla lo aplica).
                 growth_pending = True
+                discrepancy = True
+        elif snapshot_is_level_up(union.snapshot_fingerprint, event):
+            # Subida de nivel del torneo (BlindStatusBRC): misma
+            # mesa, mismo elenco, misma variante, ciegas MAYORES.
+            # Se aplica y la mesa sube de nivel (la corrección
+            # A-108 del receptor la fija como ciega vigente); sin
+            # esta rama la unión la tomaba por discrepancia pública
+            # y la mesa se quedaba con las ciegas del nivel viejo.
+            # El mismo guarda que crecer/encoger: si la mano está
+            # en curso, la subida espera al próximo snapshot entre
+            # manos (entonces la regla la aplica).
+            if feed.phase != "hand" \
+                    or feed.last_seq == union.last_snapshot_apply_seq:
+                apply_it = True
+                level_up = True
+            else:
+                level_up_pending = True
                 discrepancy = True
         elif snapshot_is_roster_shrink(union.snapshot_fingerprint, event):
             # Cambio de elenco, no mala lectura: mismo descriptor,
@@ -1623,6 +1644,8 @@ class FeedHub:
                 detail["roster_shrink"] = True
             if promotion:
                 detail["variant_promotion"] = True
+            if level_up:
+                detail["level_up"] = True
             return {"applied": True, "detail": detail}
         union.merged_cards.update(merged_new)
         for seat, cards in merged_new.items():
@@ -1643,6 +1666,11 @@ class FeedHub:
                            "en curso: NO se aplicó para no "
                            "rebobinarla; se aplicará con el próximo "
                            "snapshot entre manos.")
+            elif level_up_pending:
+                message = ("El snapshot es una SUBIDA DE NIVEL del "
+                           "torneo, pero la mano está en curso: NO se "
+                           "aplicó para no rebobinarla; se aplicará "
+                           "con el próximo snapshot entre manos.")
             else:
                 message = ("La parte pública del snapshot de esta "
                            "pantalla no coincide con la ya aplicada "
@@ -1658,6 +1686,8 @@ class FeedHub:
                 extra["roster_growth_pending"] = True
             if shrink_pending:
                 extra["roster_shrink_pending"] = True
+            if level_up_pending:
+                extra["level_up_pending"] = True
         else:
             extra["union_confirmed"] = True
         return extra
@@ -3094,24 +3124,42 @@ class FeedHub:
             raise FeedError(
                 "ASIENTO_FOLDEADO",
                 f"El asiento {seat} ya se retiró en esta mano.")
+        # Resincronización de turno (vivo 2026-12-03, mesa 6 mano
+        # #101 y mesa 7): el turno del cerebro se queda atrás — un
+        # asiento con el stack desfasado que sí juega (emmaunav
+        # marca 2 fichas y apuesta 10), o una acción perdida — y las
+        # acciones reales llegan en orden pero con otro asiento en
+        # turno. El tráfico vivo manda: el asiento del evento ES el
+        # que actúa ahora. Se resincroniza el turno al evento y se
+        # sigue (no se tira el evento: tirarlo dejaba al cerebro
+        # atrás, sin consejo, y en cascada de rechazos — cada
+        # acción siguiente también se rechazaba). La marca queda en
+        # el resultado para que la bitácora lo vea. El «post» sigue
+        # exento como siempre (FORCE_BB fuera de turno por diseño).
+        # PERO la acción debe poder ser válida: un «call» sin nada
+        # que igualar (to_call==0) o un «check» con apuesta
+        # enfrente nunca son válidos, ni en turno ni fuera de él.
+        # En ese caso se rechaza como FUERA_DE_TURNO (el contrato
+        # anterior: el error es de turno, no de acción), sin
+        # resincronizar. Solo se resincroniza cuando la acción
+        # podría ser válida (bet/raise, call con algo que igualar,
+        # fold, check sin apuesta enfrente).
+        resync = False
         if session.turn_seat is not None and seat != session.turn_seat \
                 and action != "post":
-            # FORCE_BB (2026-12-03, mesa 7 mano #30): un posteo
-            # fuera de turno por diseño — el jugador que se acaba
-            # de sentar postea la ciega para que lo repartan (y lo
-            # mismo el ante y el straddle, que se postean fuera de
-            # turno). Se acepta y suma al pozo SIN mover el turno;
-            # el turno solo avanza con fold/check/call/bet/raise y
-            # con los posteos de SB/BB en orden. (El «post» que sí
-            # es su turno — SB/BB en orden — pasa por aquí igual y
-            # avanza el turno como siempre.)
-            raise FeedError(
-                "FUERA_DE_TURNO",
-                f"Actúa el asiento {session.turn_seat} y el evento "
-                f"trae al {seat}: las acciones llegan en el orden de "
-                "la mesa, una por turno (las ciegas también, en su "
-                "turno de posteo).",
-                status=409)
+            limits_ahora = session.legal_limits(seat)
+            if (action == "call" and limits_ahora["to_call"] <= 0) \
+                    or (action == "check"
+                        and limits_ahora["to_call"] > 0):
+                raise FeedError(
+                    "FUERA_DE_TURNO",
+                    f"Actúa el asiento {session.turn_seat} y el evento "
+                    f"trae al {seat}: las acciones llegan en el orden de "
+                    "la mesa, una por turno (las ciegas también, en su "
+                    "turno de posteo).",
+                    status=409)
+            resync = True
+            session.turn_seat = seat
         if seat == hero and not feed.hero_cards \
                 and action != "post":
             # Un posteo no es una decisión: no necesita las cartas
@@ -3133,6 +3181,16 @@ class FeedHub:
                         "MONTO_INVALIDO",
                         "«post» necesita «amount» positivo (las fichas "
                         f"que pone el asiento); llegó {amount!r}.")
+                if _money(amount) > _money(snap_seat["stack"]):
+                    # Resincronización de stack: el stack del
+                    # cerebro está desfasado y el posteo real lo
+                    # supera. El evento prueba que el asiento tiene
+                    # al menos eso: se repone lo justo.
+                    resync = True
+                    session.resync_stack(seat, float(amount))
+                    snap_seat = next(
+                        s for s in session.snapshot()["seats"]
+                        if s["seat"] == seat)
                 if _money(amount) > _money(snap_seat["stack"]):
                     raise FeedError(
                         "MONTO_EXCEDE_STACK",
@@ -3168,12 +3226,31 @@ class FeedHub:
                             "MONTO_INVALIDO",
                             f"«amount» de call debe ser número; llegó {amount!r}.")
                     if _money(amount) != _money(limits["call_amount"]):
-                        raise FeedError(
-                            "MONTO_NO_COINCIDE",
-                            "En «call», amount es lo que el asiento AÑADE "
-                            f"y debe ser exactamente {limits['call_amount']:.2f} "
-                            f"(lo que falta por igualar, o su resto si es "
-                            f"all-in); llegó {float(amount):.2f}.")
+                        # Resincronización de la apuesta (vivo
+                        # 2026-12-03, mesa 7: el call debía ser
+                        # 110.00 y el cerebro esperaba otro monto —
+                        # la apuesta vigente está desfasada porque se
+                        # perdió una subida). El evento trae lo que
+                        # el asiento AÑADE para igualar; la apuesta
+                        # vigente real es su apuesta de calle más
+                        # eso. Se fija y se sigue.
+                        resync = True
+                        session.current_bet = _money(
+                            snap_seat["street_bet"] + float(amount))
+                        # El stack también puede estar desfasado (el
+                        # asiento iguala más de lo que el cerebro le
+                        # da): se repone lo justo para este call.
+                        session.resync_stack(
+                            seat, float(amount))
+                        limits = session.legal_limits(seat)
+                        if _money(amount) != _money(
+                                limits["call_amount"]):
+                            raise FeedError(
+                                "MONTO_NO_COINCIDE",
+                                "En «call», amount es lo que el asiento AÑADE "
+                                f"y debe ser exactamente {limits['call_amount']:.2f} "
+                                f"(lo que falta por igualar, o su resto si es "
+                                f"all-in); llegó {float(amount):.2f}.")
                 result = session.call(seat)
             else:  # bet / raise: amount = TOTAL de la calle tras la acción
                 if not _es_numero(amount) or float(amount) <= 0:
@@ -3186,6 +3263,23 @@ class FeedHub:
                 limits = session.legal_limits(seat)
                 stack_total = _money(snap_seat["street_bet"] + snap_seat["stack"])
                 if total > stack_total:
+                    # Resincronización de stack (vivo 2026-12-03,
+                    # mesa 6 mano #104: emmaunav sube a 10.00 con
+                    # stack 2.00 en el cerebro — su stack real es
+                    # mayor, el del cerebro está desfasado). El
+                    # evento prueba que el asiento tiene al menos
+                    # lo que su subida exige: se repone lo justo.
+                    resync = True
+                    session.resync_stack(
+                        seat,
+                        _money(total - snap_seat["street_bet"]))
+                    snap_seat = next(
+                        s for s in session.snapshot()["seats"]
+                        if s["seat"] == seat)
+                    stack_total = _money(
+                        snap_seat["street_bet"] + snap_seat["stack"])
+                    limits = session.legal_limits(seat)
+                if total > stack_total:
                     raise FeedError(
                         "MONTO_EXCEDE_STACK",
                         f"Subir a {total:.2f} supera lo que el asiento "
@@ -3194,23 +3288,42 @@ class FeedHub:
                         f"(máximo posible {stack_total:.2f}).")
                 if limits["max_raise_to"] is not None \
                         and total > _money(limits["max_raise_to"]):
-                    raise FeedError(
-                        "SUBIDA_ILEGAL",
-                        f"Subir a {total:.2f} supera el máximo pot-limit "
-                        f"del spot ({limits['max_raise_to']:.2f}): bote "
-                        f"{session.pot_total:.2f}, por igualar "
-                        f"{limits['to_call']:.2f}.")
+                    if not resync:
+                        # Sin evidencia de desync, la subida es
+                        # genuinamente ilegal (supera el máximo
+                        # pot-limit del spot): se rechaza.
+                        raise FeedError(
+                            "SUBIDA_ILEGAL",
+                            f"Subir a {total:.2f} supera el máximo pot-limit "
+                            f"del spot ({limits['max_raise_to']:.2f}): bote "
+                            f"{session.pot_total:.2f}, por igualar "
+                            f"{limits['to_call']:.2f}.")
+                    # Con desync (turno o stack ya resincronizados),
+                    # el bote del cerebro está desfasado y el tope
+                    # calculado no vale (vivo 2026-12-03, mesa 6
+                    # mano #101: la subida a 44.00 supera el máximo
+                    # calculado con el bote desfasado — el bote real
+                    # es mayor porque se perdió el preflop). El
+                    # juego ya validó la subida; se aplica con force
+                    # (salta solo el tope pot-limit).
                 if total <= _money(session.current_bet):
                     raise FeedError(
                         "SUBIDA_ILEGAL",
                         f"Subir a {total:.2f} no supera la apuesta "
                         f"vigente ({session.current_bet:.2f}): eso es "
                         "igualar (call), no subir.")
-                result = session.raise_to(seat, total)
+                result = session.raise_to(seat, total, force=resync)
         except TableSessionError as exc:
             raise FeedError("SUBIDA_ILEGAL", str(exc)) from exc
-        return {"action": result["action"], "seat": seat,
-                "amount": result.get("amount")}
+        out = {"action": result["action"], "seat": seat,
+               "amount": result.get("amount")}
+        if resync:
+            # La acción se aplicó tras resincronizar turno/apuesta/
+            # stack con el tráfico vivo (el estado del cerebro estaba
+            # desfasado). Queda marcado para que la bitácora y el
+            # diagnóstico lo vean.
+            out["resync"] = True
+        return out
 
     def _ev_seat_left(self, table_id: int, table: dict, feed: _TableFeed,
                       event: dict) -> dict:
@@ -3392,6 +3505,16 @@ class FeedHub:
         from plo6_engine.brain import DecisionState, decide
 
         hero_row = next(s for s in snap["seats"] if s["seat"] == target)
+        # Héroe retirado (2026-12-03, mesa 7): una vez que el héroe
+        # foldea, NO vuelve a haber consejo en esa mano — está fuera
+        # y cualquier consejo posterior (p. ej. un CALL en el flop
+        # tras foldear preflop) es para una mano que ya no juega.
+        # El turno solo no basta como freno: si el fold no quedó
+        # registrado o el turno se desincronizó, el turno puede
+        # volver al héroe y el consejo saldría igual sin esta guarda.
+        if hero_row.get("folded"):
+            return {"available": False,
+                    "note": "El héroe ya se retiró en esta mano."}
         limits = hero_row["limits"] or session.legal_limits(target)
         occupied = [s["seat"] for s in snap["seats"] if s["kind"] != "empty"]
         # Rivales en la mano: solo asientos con fichas. Un asiento
@@ -3503,6 +3626,28 @@ class FeedHub:
             ),
             partner_actives=tuple(partner_actives_list),
         )
+        # Sin decisión real: la BB aún no ha posteado (preflop,
+        # solo la SB). El posteo de la ciega es forzado, no una
+        # decisión: aconsejar ahí es aconsejar foldear la ciega
+        # antes de postearla (vivo 2026-12-03, torneo foto1: tras
+        # el posteo de la SB, el cerebro aconsejó FOLD a la BB con
+        # to_call=100000 — la BB aún no posteada — y luego CHECK
+        # con to_call=0; el FOLD es espurio y en semi/automático
+        # la APK lo ejecutaría). La señal es inequívoca: preflop,
+        # héroe en BB, sin nada aportado en la calle y la apuesta
+        # vigente es justo la SB (la mitad de la BB). En bomba no
+        # hay posteo de ciegas (la apuesta vigente es 0), así que
+        # no se suprime nada ahí; postflop el street_bet se
+        # resetea cada calle y la BB sí decide de verdad.
+        if (snap.get("street") == "preflop"
+                and state.position == "BB"
+                and not state.hero_committed
+                and snap.get("big_blind")
+                and snap.get("current_bet")
+                == snap["big_blind"] / 2):
+            return {"available": False,
+                    "note": "La BB aún no ha posteado (solo la SB); "
+                            "el posteo es forzado, sin decisión."}
         n_sims = sims if sims else self._advice_sims
         seed = snap["hand_number"] * 100000 + len(snap["action_log"])
         # La MARCHA del asiento del héroe (selector por asiento,
@@ -3618,6 +3763,19 @@ class FeedHub:
             decision.action.value, decision.amount,
             limits=limits,
             street_bet=float(hero_row["street_bet"]))
+        # Guarda dura (Hugo 2026-12-03, mesa 6): si no hay nada que
+        # igualar (to_call <= 0), el consejo NUNCA es FOLD — pasar
+        # es gratis y siempre al menos tan bueno como foldear. Si
+        # el motor dice FOLD con to_call == 0 (mano débil o estado
+        # desincronizado), se convierte a CHECK. El motor ya tiene
+        # la rama to_call == 0 (check o apuesta por valor); esta
+        # guarda es el último freno, no el camino normal.
+        if action == "FOLD" and float(limits["to_call"]) <= 0:
+            action = "CHECK"
+            amount = 0.0
+            cap_note = (
+                "FOLD con to_call==0 convertido a CHECK "
+                "(pasar es gratis)")
         ex = decision.explanation
         if cap_note is not None:
             ex = dict(ex)
@@ -3768,6 +3926,15 @@ class FeedHub:
         action, amount, cap_note = clip_raise_to_legal(
             action, amount, limits=limits,
             street_bet=float(hero_row["street_bet"]))
+        # Guarda dura (Hugo 2026-12-03, mesa 6): si no hay nada que
+        # igualar (to_call <= 0), el consejo NUNCA es FOLD — pasar
+        # es gratis. Igual que en Omaha.
+        if action == "FOLD" and float(limits["to_call"]) <= 0:
+            action = "CHECK"
+            amount = 0.0
+            cap_note = (
+                "FOLD con to_call==0 convertido a CHECK "
+                "(pasar es gratis)")
         if cap_note is not None:
             ex = dict(ex)
             ex["raise_capado"] = cap_note
