@@ -1188,10 +1188,15 @@ class CcTranslator:
 
     Uso (el cableado vive en feed_server.py)::
 
-        translator = CcTranslator(device_id="jugador1",
-                                  apply=_cc_apply_event,
-                                  card_codec=codec)
+        translator = CcTranslator(
+            device_id="jugador1-43827d55533492b0",
+            apply=_cc_apply_event, card_codec=codec)
         translator.feed_packet(parse_cspacket(datos_del_puente))
+
+    ``device_id`` es la CLAVE DE DISPOSITIVO (``usuario`` o
+    ``usuario-AndroidID``): un traductor por pantalla CC, no por
+    usuario — dos emuladores del mismo usuario tienen cada uno el
+    suyo. Sin serial, la clave es solo el usuario.
 
     ``apply(device_id, event)`` devuelve el payload de aplicar el
     evento por el camino interno del feed (resolutor + unión +
@@ -1238,8 +1243,9 @@ class CcTranslator:
         # un PppCardCodec() vacío explícito sigue significando «sin
         # mapa» (las cartas quedan pendientes, sin inventarlas).
         self.codec = card_codec or PppCardCodec(CC_CARD_MAP)
-        # La pantalla firma con su usuario hasta que el primer
-        # snapshot le da letra; desde ahí firma con la letra.
+        # La pantalla firma con su clave de dispositivo hasta que
+        # el primer snapshot le da letra; desde ahí firma con la
+        # letra.
         self.source_screen = self.device_id
         self.table = None
         self.letra = None

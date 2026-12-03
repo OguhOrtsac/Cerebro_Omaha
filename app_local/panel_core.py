@@ -32,7 +32,11 @@ Piezas:
 - **Asignaciones**: por mesa, el admin asigna a un usuario su
   LETRA (A/B/C, única por mesa) y su MODELO, filtrado por la
   variante de la mesa (ver ``models_for_variant``): Omaha
-  ofrece marchas; Hold'em, perfiles; nunca se mezcla.
+  ofrece marchas; Hold'em, perfiles; nunca se mezcla. La
+  letra es POR DISPOSITIVO (la clave es usuario + "-" +
+  AndroidID): un mismo usuario desde dos pantallas tiene dos
+  letras en la misma mesa, y el usuario sigue siendo el
+  dueño a efectos de estadísticas.
 - **Asignación AUTOMÁTICA por orden de conexión** (regla del
   Ingeniero, 2026-12-01 00:33): al entrar a una mesa, el
   jugador recibe solo la primera letra libre (el primero es
@@ -309,11 +313,12 @@ CREATE TABLE IF NOT EXISTS asignaciones (
     table_id INTEGER NOT NULL,
     letra TEXT NOT NULL,
     user_id INTEGER NOT NULL REFERENCES usuarios (id),
+    dispositivo TEXT NOT NULL,
     modelo TEXT,
     origen TEXT NOT NULL DEFAULT 'manual',
     actualizado_en REAL NOT NULL,
     PRIMARY KEY (table_id, letra),
-    UNIQUE (table_id, user_id)
+    UNIQUE (table_id, dispositivo)
 );
 CREATE TABLE IF NOT EXISTS registro_asignaciones (
     id INTEGER PRIMARY KEY,
@@ -321,6 +326,7 @@ CREATE TABLE IF NOT EXISTS registro_asignaciones (
     table_id INTEGER NOT NULL,
     letra TEXT,
     user_id INTEGER,
+    dispositivo TEXT,
     accion TEXT NOT NULL,
     modelo TEXT
 );
@@ -385,6 +391,48 @@ class PanelStore:
                 self._conn.execute(
                     "ALTER TABLE asignaciones ADD COLUMN "
                     "origen TEXT NOT NULL DEFAULT 'manual'")
+            # Migración multi-sesión: la letra es POR DISPOSITIVO
+            # (usuario + "-" + AndroidID), no por usuario. Una
+            # base vieja no trae la columna «dispositivo»: se
+            # reconstruye la tabla (SQLite no deja cambiar el
+            # UNIQUE con ALTER) y cada fila vieja queda con
+            # dispositivo = su usuario (sin reclamar); si el
+            # user_id no tiene usuario, 'u' + user_id para no
+            # perder la fila.
+            cols = [r[1] for r in self._conn.execute(
+                "PRAGMA table_info(asignaciones)").fetchall()]
+            if "dispositivo" not in cols:
+                self._conn.execute(
+                    "CREATE TABLE asignaciones_nueva ("
+                    "table_id INTEGER NOT NULL, "
+                    "letra TEXT NOT NULL, "
+                    "user_id INTEGER NOT NULL REFERENCES usuarios "
+                    "(id), "
+                    "dispositivo TEXT NOT NULL, "
+                    "modelo TEXT, "
+                    "origen TEXT NOT NULL DEFAULT 'manual', "
+                    "actualizado_en REAL NOT NULL, "
+                    "PRIMARY KEY (table_id, letra), "
+                    "UNIQUE (table_id, dispositivo))")
+                self._conn.execute(
+                    "INSERT INTO asignaciones_nueva (table_id, "
+                    "letra, user_id, dispositivo, modelo, origen, "
+                    "actualizado_en) SELECT a.table_id, a.letra, "
+                    "a.user_id, COALESCE(u.usuario, 'u' || "
+                    "a.user_id), a.modelo, a.origen, "
+                    "a.actualizado_en FROM asignaciones a LEFT "
+                    "JOIN usuarios u ON u.id = a.user_id")
+                self._conn.execute("DROP TABLE asignaciones")
+                self._conn.execute(
+                    "ALTER TABLE asignaciones_nueva RENAME TO "
+                    "asignaciones")
+            log_cols = [r[1] for r in self._conn.execute(
+                "PRAGMA table_info(registro_asignaciones)"
+                ).fetchall()]
+            if "dispositivo" not in log_cols:
+                self._conn.execute(
+                    "ALTER TABLE registro_asignaciones ADD COLUMN "
+                    "dispositivo TEXT")
             self._conn.commit()
 
     def close(self) -> None:
@@ -802,13 +850,14 @@ class PanelStore:
     # asignaciones (letra + modelo por mesa)
     # ------------------------------------------------------------------
     def _log_assignment(self, table_id, letra, user_id, accion,
-                        modelo) -> None:
+                        modelo, dispositivo=None) -> None:
         self._conn.execute(
             "INSERT INTO registro_asignaciones (at, table_id, "
-            "letra, user_id, accion, modelo) VALUES (?, ?, ?, ?, "
-            "?, ?)", (_now(), int(table_id), letra,
-                      int(user_id) if user_id is not None else None,
-                      accion, modelo))
+            "letra, user_id, dispositivo, accion, modelo) VALUES "
+            "(?, ?, ?, ?, ?, ?, ?)",
+            (_now(), int(table_id), letra,
+             int(user_id) if user_id is not None else None,
+             dispositivo, accion, modelo))
 
     def _release_auto_assignments(self, user_id: int) -> int:
         """Libera TODAS las letras automáticas de un usuario
@@ -830,6 +879,31 @@ class PanelStore:
                                  row["modelo"])
         return len(rows)
 
+    def release_auto_assignments_for_device(
+            self, dispositivo: str) -> int:
+        """Libera TODAS las letras automáticas de UN DISPOSITIVO
+        (todas las mesas): vuelven al pool. Las manuales no se
+        tocan, y las de los OTROS dispositivos del mismo usuario
+        tampoco. Devuelve cuántas liberó. Como los demás métodos
+        públicos: toma el candado y confirma (commit) dentro —
+        el único llamador es la desconexión CC, un evento
+        aislado, no parte de una transacción mayor."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT table_id, letra, user_id, modelo FROM "
+                "asignaciones WHERE dispositivo = ? AND origen = "
+                "'automatica'", (str(dispositivo),)).fetchall()
+            for row in rows:
+                self._conn.execute(
+                    "DELETE FROM asignaciones WHERE table_id = ? "
+                    "AND letra = ?",
+                    (row["table_id"], row["letra"]))
+                self._log_assignment(row["table_id"], row["letra"],
+                                     row["user_id"], "auto_liberada",
+                                     row["modelo"], str(dispositivo))
+            self._conn.commit()
+            return len(rows)
+
     def _user_is_live(self, user_id: int) -> bool:
         """¿Tiene este usuario una sesión con latido dentro de
         la ventana de presencia? Solo un jugador VIVO sostiene
@@ -843,7 +917,8 @@ class PanelStore:
         return bool(row and row[0])
 
     def assign(self, table_id: int, user_id: int, letra: str,
-               modelo: str | None, *, variant: str) -> dict:
+               modelo: str | None, *, variant: str,
+               dispositivo: str | None = None) -> dict:
         """Asigna letra y modelo a un usuario en una mesa:
         es la palabra del ADMINISTRADOR (origen «manual»).
 
@@ -855,6 +930,12 @@ class PanelStore:
         le rellenará otra libre en su próximo latido). El
         modelo se valida contra el catálogo de la variante:
         un modelo de otro juego es error, nunca se guarda.
+
+        El «dispositivo» es la clave usuario + "-" + AndroidID
+        de la pantalla; sin él la asignación queda reservada
+        para el usuario (dispositivo = su usuario, sin
+        reclamar) y el primer dispositivo suyo que entre con
+        ``auto_assign`` la reclama.
         """
         letra = (letra or "").strip().upper()
         if letra not in LETRAS:
@@ -869,11 +950,14 @@ class PanelStore:
                 f"{variant}: los de esta mesa son "
                 f"{', '.join(allowed) or 'ninguno'}.")
         with self._lock:
-            if self._get_user(user_id) is None:
+            fila_usuario = self._get_user(user_id)
+            if fila_usuario is None:
                 raise PanelError("USUARIO_NO_EXISTE",
                                  "Ese usuario no existe.", 404)
+            dispositivo = dispositivo or fila_usuario["usuario"]
             holder = self._conn.execute(
-                "SELECT user_id, origen FROM asignaciones WHERE "
+                "SELECT user_id, origen, dispositivo FROM "
+                "asignaciones WHERE "
                 "table_id = ? AND letra = ?",
                 (int(table_id), letra)).fetchone()
             if holder is not None \
@@ -891,67 +975,108 @@ class PanelStore:
                     (int(table_id), letra))
                 self._log_assignment(
                     table_id, letra, holder["user_id"],
-                    "auto_desplazada", None)
+                    "auto_desplazada", None, holder["dispositivo"])
             self._conn.execute(
                 "INSERT INTO asignaciones (table_id, letra, "
-                "user_id, modelo, origen, actualizado_en) VALUES "
-                "(?, ?, ?, ?, 'manual', ?) "
-                "ON CONFLICT(table_id, user_id) "
+                "user_id, dispositivo, modelo, origen, "
+                "actualizado_en) VALUES "
+                "(?, ?, ?, ?, ?, 'manual', ?) "
+                "ON CONFLICT(table_id, dispositivo) "
                 "DO UPDATE SET letra = excluded.letra, "
+                "user_id = excluded.user_id, "
                 "modelo = excluded.modelo, "
                 "origen = 'manual', "
                 "actualizado_en = excluded.actualizado_en",
-                (int(table_id), letra, int(user_id), modelo, _now()))
+                (int(table_id), letra, int(user_id), dispositivo,
+                 modelo, _now()))
             self._log_assignment(table_id, letra, user_id,
-                                 "asignar", modelo)
+                                 "asignar", modelo, dispositivo)
             self._conn.commit()
             return self._assignment_row(table_id, letra)
 
     def auto_assign(self, user_id: int, table_id: int, *,
-                    variant: str) -> dict | None:
+                    variant: str, dispositivo: str | None = None,
+                    is_live=None) -> dict | None:
         """LA ASIGNACIÓN AUTOMÁTICA por orden de conexión
         (regla del Ingeniero, 2026-12-01 00:33).
 
-        Al entrar a una mesa, el jugador recibe SOLO la
-        primera letra libre (A, luego B, luego C) con el
-        modelo por defecto de la variante, y ya puede jugar
-        sin esperar al administrador. Devuelve la asignación
-        o None si las tres letras están ocupadas (queda
-        conectado, en espera).
+        Al entrar a una mesa, el DISPOSITIVO (no el usuario:
+        un mismo usuario puede jugar desde varias pantallas a
+        la vez) recibe SOLO la primera letra libre (A, luego
+        B, luego C) con el modelo por defecto de la variante,
+        y ya puede jugar sin esperar al administrador.
+        Devuelve la asignación o None si las tres letras están
+        ocupadas (queda conectado, en espera).
 
         Nunca pisa lo manual: una letra con asignación manual
         está ocupada aunque su dueño no esté conectado, y un
-        jugador que ya tiene asignación en la mesa (manual o
-        automática) la conserva tal cual. Las letras
-        automáticas de pantallas que ya no están vivas
-        (sin latido en la ventana de presencia) se reciclan.
+        dispositivo que ya tiene asignación en la mesa (manual
+        o automática) la conserva tal cual. Si el admin reservó
+        una letra manual para este usuario sin reclamar
+        (dispositivo == usuario), este dispositivo la RECLAMA.
+        Las letras automáticas de dispositivos que ya no están
+        vivos se reciclan: la vida se pregunta con ``is_live``
+        (por dispositivo) cuando se pasa, o con la presencia
+        del usuario (``_user_is_live``) cuando no.
         """
         with self._lock:
-            if self._get_user(user_id) is None:
+            fila_usuario = self._get_user(user_id)
+            if fila_usuario is None:
                 return None
-            existing = self.assignment_for_user_on(user_id,
-                                                   table_id)
+            usuario = fila_usuario["usuario"]
+            dispositivo = dispositivo or usuario
+            # (a) Este dispositivo YA tiene letra en la mesa.
+            existing = self.assignment_for_device_on(
+                dispositivo, table_id)
             if existing is not None:
                 return existing
+            # (b) Reclamo de manual: el admin reservó una letra
+            # para el usuario sin dispositivo; el primer
+            # dispositivo suyo que entra se la queda.
+            manual = self._conn.execute(
+                "SELECT letra, modelo FROM asignaciones WHERE "
+                "table_id = ? AND user_id = ? AND origen = "
+                "'manual' AND dispositivo = ?",
+                (int(table_id), int(user_id), usuario)).fetchone()
+            if manual is not None:
+                self._conn.execute(
+                    "UPDATE asignaciones SET dispositivo = ?, "
+                    "actualizado_en = ? WHERE table_id = ? "
+                    "AND letra = ?",
+                    (dispositivo, _now(), int(table_id),
+                     manual["letra"]))
+                self._log_assignment(
+                    table_id, manual["letra"], user_id,
+                    "auto_reclamar", manual["modelo"], dispositivo)
+                self._conn.commit()
+                return self._assignment_row(table_id,
+                                            manual["letra"])
             rows = self._conn.execute(
-                "SELECT letra, user_id, origen FROM "
+                "SELECT letra, user_id, dispositivo, origen FROM "
                 "asignaciones WHERE table_id = ?",
                 (int(table_id),)).fetchall()
             occupied = set()
             for row in rows:
-                if row["origen"] == "manual" \
-                        or self._user_is_live(row["user_id"]):
+                if row["origen"] == "manual":
                     occupied.add(row["letra"])
                 else:
-                    # Automática de una pantalla muerta: se
-                    # recicla y la letra vuelve al pool.
-                    self._conn.execute(
-                        "DELETE FROM asignaciones WHERE "
-                        "table_id = ? AND letra = ?",
-                        (int(table_id), row["letra"]))
-                    self._log_assignment(
-                        table_id, row["letra"], row["user_id"],
-                        "auto_reciclada", None)
+                    if is_live is not None:
+                        vive = is_live(row["dispositivo"])
+                    else:
+                        vive = self._user_is_live(row["user_id"])
+                    if vive:
+                        occupied.add(row["letra"])
+                    else:
+                        # Automática de un dispositivo muerto: se
+                        # recicla y la letra vuelve al pool.
+                        self._conn.execute(
+                            "DELETE FROM asignaciones WHERE "
+                            "table_id = ? AND letra = ?",
+                            (int(table_id), row["letra"]))
+                        self._log_assignment(
+                            table_id, row["letra"], row["user_id"],
+                            "auto_reciclada", None,
+                            row["dispositivo"])
             free = [letra for letra in LETRAS
                     if letra not in occupied]
             if not free:
@@ -961,12 +1086,13 @@ class PanelStore:
             modelo = default_model_for_variant(variant)
             self._conn.execute(
                 "INSERT INTO asignaciones (table_id, letra, "
-                "user_id, modelo, origen, actualizado_en) "
-                "VALUES (?, ?, ?, ?, 'automatica', ?)",
-                (int(table_id), letra, int(user_id), modelo,
-                 _now()))
+                "user_id, dispositivo, modelo, origen, "
+                "actualizado_en) "
+                "VALUES (?, ?, ?, ?, ?, 'automatica', ?)",
+                (int(table_id), letra, int(user_id), dispositivo,
+                 modelo, _now()))
             self._log_assignment(table_id, letra, user_id,
-                                 "auto_asignar", modelo)
+                                 "auto_asignar", modelo, dispositivo)
             self._conn.commit()
             return self._assignment_row(table_id, letra)
 
@@ -993,6 +1119,7 @@ class PanelStore:
             "AND a.letra = ?", (int(table_id), letra)).fetchone()
         return {"table_id": row["table_id"], "letra": row["letra"],
                 "user_id": row["user_id"], "usuario": row["usuario"],
+                "dispositivo": row["dispositivo"],
                 "modelo": row["modelo"],
                 "origen": row["origen"],
                 "actualizado_en": _iso(row["actualizado_en"])}
@@ -1024,6 +1151,23 @@ class PanelStore:
                 "SELECT letra FROM asignaciones WHERE "
                 "table_id = ? AND user_id = ?",
                 (int(table_id), int(user_id))).fetchone()
+            if row is None:
+                return None
+            return self._assignment_row(int(table_id), row["letra"])
+
+    def assignment_for_device_on(self, dispositivo: str,
+                                 table_id) -> dict | None:
+        """La asignación de ESTE DISPOSITIVO en ESTA mesa, o
+        None: un mismo usuario puede tener dos letras en la
+        misma mesa (una por pantalla) y esta es la que distingue
+        cada pantalla."""
+        if table_id is None or not dispositivo:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT letra FROM asignaciones WHERE "
+                "table_id = ? AND dispositivo = ?",
+                (int(table_id), str(dispositivo))).fetchone()
             if row is None:
                 return None
             return self._assignment_row(int(table_id), row["letra"])

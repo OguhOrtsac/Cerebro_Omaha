@@ -772,9 +772,12 @@ async function cargarCcEstado() {
     const punto = !d.conectado ? "apagado" : verde ? "parpadea" : "fuera";
     const estado = !d.conectado ? "desconectado" : verde ? "llegan paquetes" : "conectado, sin paquetes >60 s";
     let fila = `<div class="fila"><span class="punto ${punto}"></span><div class="crece">` +
-      `<span class="nombre">${esc(d.device_id)}</span> ` +
+      `<span class="nombre">${esc(d.usuario || d.device_id)}</span> ` +
       (g && g.letra ? `<span class="letra">${esc(g.letra)}</span> ` : "") +
       `<span class="detalle">${esc(estado)}` +
+      // Multi-sesión: dos emuladores del mismo usuario se
+      // distinguen por su AndroidID (los 8 primeros caracteres).
+      (d.android_id ? ` · dispositivo ${esc(d.android_id.slice(0, 8))}…` : "") +
       (g && g.table !== null && g.table !== undefined ? ` · mesa nº ${fmt(g.table)}` : "") +
       (g && g.table_key ? ` · huella ${esc(g.table_key)}` : "") +
       (d.game_type ? ` · ${esc(d.game_type)}` : "") +

@@ -31,6 +31,7 @@ from cc_server import (  # noqa: E402
     SC_SETTINGS,
     _parse_protobuf,
     decision_delay_ms,
+    device_key,
     encode_cslogin,
     encode_scsettings,
     frame_package,
@@ -57,9 +58,10 @@ class MockApk:
     def recv(self):
         return read_package(self.sock)
 
-    def login(self, device_id="jugador1", password="cc"):
+    def login(self, device_id="jugador1", password="cc", serial=""):
         self.send(CS_LOGIN, encode_cslogin(device_id=device_id,
-                                           password=password))
+                                           password=password,
+                                           serial=serial))
         pkg_type, data = self.recv()
         assert pkg_type == SC_LOGIN, pkg_type
         fields = dict((f, v) for f, _w, v in _parse_protobuf(data))
@@ -562,6 +564,153 @@ class TestNumerosEnPantalla(unittest.TestCase):
         self.assertEqual(action["delay"], 123)
         self.assertEqual(action["message"], "CALL 0.28")
         self.assertAlmostEqual(action["amount"], 8.0, places=5)
+
+
+class TestCCBridgeMultisesion(unittest.TestCase):
+    """Multi-sesión: dos emuladores del mismo usuario del panel
+    (AndroidID distinto) coexisten; cada SCAction va solo a su
+    dispositivo. La clave es ``usuario-AndroidID`` (campo 7 del
+    CSLogin, que la APK ya manda); sin serial, la clave es el
+    usuario (un solo dispositivo, como antes)."""
+
+    def setUp(self):
+        self.bridge = CCBridge("127.0.0.1", 0,
+                               fuel_coins=1_000_000,
+                               action_delay_ms=800)
+        self.bridge.start()
+        self.port = self.bridge._server.server_address[1]
+
+    def tearDown(self):
+        self.bridge.stop()
+
+    def _dos_emuladores(self):
+        a = MockApk(self.port)
+        b = MockApk(self.port)
+        a.login("jugador1", serial="43827d55533492b0")
+        b.login("jugador1", serial="258634aeb3e3871d")
+        return a, b
+
+    def test_clave_de_dispositivo(self):
+        self.assertEqual(device_key("jugador1", "43827d55533492b0"),
+                         "jugador1-43827d55533492b0")
+        self.assertEqual(device_key("jugador1", ""), "jugador1")
+        self.assertEqual(device_key("jugador1"), "jugador1")
+        self.assertNotIn(":", device_key("jugador1", "abc"))
+
+    def test_dos_emuladores_mismo_usuario_coexisten(self):
+        a, b = self._dos_emuladores()
+        try:
+            devices = self.bridge.connected_devices()
+            self.assertIn("jugador1-43827d55533492b0", devices)
+            self.assertIn("jugador1-258634aeb3e3871d", devices)
+            self.assertEqual(
+                devices["jugador1-43827d55533492b0"]["usuario"],
+                "jugador1")
+            self.assertEqual(
+                devices["jugador1-258634aeb3e3871d"]["serial"],
+                "258634aeb3e3871d")
+            self.assertEqual(
+                self.bridge.stats()["dispositivos_conectados"], 2)
+            # La segunda conexión NO reemplaza a la primera: el
+            # usuario dueño se resuelve igual para las dos.
+            self.assertEqual(
+                self.bridge.usuario_de_dispositivo(
+                    "jugador1-43827d55533492b0"), "jugador1")
+            self.assertEqual(
+                self.bridge.usuario_de_dispositivo(
+                    "jugador1-258634aeb3e3871d"), "jugador1")
+        finally:
+            a.close()
+            b.close()
+
+    def test_consejo_llega_solo_a_su_dispositivo(self):
+        a, b = self._dos_emuladores()
+        try:
+            sent = self.bridge.send_decision(
+                "jugador1-43827d55533492b0",
+                {"action": "CALL", "amount": 20.0})
+            self.assertTrue(sent)
+            pkg_type, data = a.recv()
+            self.assertEqual(pkg_type, SC_ACTION)
+            action = parse_scaction(data)
+            self.assertEqual(action["type"], ACTION["CALL"])
+            # El campo deviceId del SCAction sigue siendo el
+            # usuario del panel, no la clave de dispositivo.
+            self.assertEqual(action["device_id"], "jugador1")
+            # El otro emulador no recibe nada.
+            b.sock.settimeout(0.3)
+            with self.assertRaises(socket.timeout):
+                b.recv()
+            # Y al revés: el consejo para B no llega a A.
+            sent = self.bridge.send_decision(
+                "jugador1-258634aeb3e3871d",
+                {"action": "FOLD", "amount": 0.0})
+            self.assertTrue(sent)
+            pkg_type, data = b.recv()
+            self.assertEqual(pkg_type, SC_ACTION)
+            self.assertEqual(parse_scaction(data)["type"],
+                             ACTION["FOLD"])
+            a.sock.settimeout(0.3)
+            with self.assertRaises(socket.timeout):
+                a.recv()
+        finally:
+            a.close()
+            b.close()
+
+    def test_reconexion_reemplaza_solo_su_dispositivo(self):
+        a, b = self._dos_emuladores()
+        try:
+            a2 = MockApk(self.port)
+            try:
+                # El emulador A se reconecta (mismo serial): su
+                # conexión vieja se cierra, la de B sigue viva.
+                a2.login("jugador1", serial="43827d55533492b0")
+                devices = self.bridge.connected_devices()
+                self.assertEqual(
+                    sorted(devices),
+                    ["jugador1-258634aeb3e3871d",
+                     "jugador1-43827d55533492b0"])
+                self.assertEqual(
+                    devices["jugador1-43827d55533492b0"]["logins"], 2)
+                self.assertTrue(self.bridge.send_decision(
+                    "jugador1-258634aeb3e3871d",
+                    {"action": "CHECK", "amount": 0.0}))
+                pkg_type, _data = b.recv()
+                self.assertEqual(pkg_type, SC_ACTION)
+            finally:
+                a2.close()
+        finally:
+            a.close()
+            b.close()
+
+    def test_sin_serial_la_clave_es_el_usuario(self):
+        apk = MockApk(self.port)
+        try:
+            apk.login("jugador1")
+            devices = self.bridge.connected_devices()
+            self.assertIn("jugador1", devices)
+            self.assertEqual(devices["jugador1"]["serial"], "")
+            self.assertTrue(self.bridge.send_decision(
+                "jugador1", {"action": "CHECK", "amount": 0.0}))
+            pkg_type, _data = apk.recv()
+            self.assertEqual(pkg_type, SC_ACTION)
+        finally:
+            apk.close()
+
+    def test_desconexion_avisa_con_la_clave(self):
+        avisos = []
+        self.bridge.on_device_disconnect = avisos.append
+        apk = MockApk(self.port)
+        apk.login("jugador1", serial="43827d55533492b0")
+        apk.close()
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if avisos:
+                break
+            time.sleep(0.05)
+        self.assertEqual(avisos, ["jugador1-43827d55533492b0"])
+        self.assertNotIn("jugador1-43827d55533492b0",
+                         self.bridge.connected_devices())
 
 
 if __name__ == "__main__":

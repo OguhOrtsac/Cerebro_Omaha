@@ -101,9 +101,10 @@ class MockApk:
     def recv(self):
         return read_package(self.sock)
 
-    def login(self, device_id="jugador1", password="cc"):
+    def login(self, device_id="jugador1", password="cc", serial=""):
         self.send(CS_LOGIN, encode_cslogin(device_id=device_id,
-                                           password=password))
+                                           password=password,
+                                           serial=serial))
         pkg_type, data = self.recv()
         assert pkg_type == SC_LOGIN, pkg_type
         fields = dict((f, v) for f, _w, v in _parse_protobuf(data))
@@ -1045,6 +1046,338 @@ class TestEndpointCcEstado(unittest.TestCase):
         self.assertIsNone(cc["ultimo_rechazo"], cc)
         self.assertFalse(cc["cartas_pendientes"], cc)
         self.assertIsNone(cc["desde"], cc)
+
+
+class TestMultisesionCc(unittest.TestCase):
+    """Multi-sesión por el camino real: dos emuladores del mismo
+    usuario del panel (AndroidID distinto) en la misma mesa
+    reciben letras distintas y el consejo de cada una llega solo
+    a su dispositivo. El mismo usuario en mesas distintas sigue
+    con su A en cada una. Sin serial, un solo dispositivo sigue
+    igual que antes (cubierto por las clases de arriba)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        tmp = Path(self._tmp.name)
+        self.tables_path = tmp / "mesas.sqlite"
+        self._sessions = {}
+        self._panel = PanelStore(db_path=tmp / "panel.sqlite",
+                                 hands_db_path=None)
+        for i in (1, 2, 3):
+            self._panel.create_user(f"jugador{i}", f"secreto{i}")
+
+        def get_table(tid):
+            s = TableStore(self.tables_path)
+            try:
+                return s.get_table(int(tid))
+            except Exception:
+                return None
+            finally:
+                s.close()
+
+        def get_session(table):
+            session = self._sessions.get(int(table["id"]))
+            if session is None:
+                session = TableSession(table)
+                self._sessions[int(table["id"])] = session
+            return session
+
+        def reset_session(tid):
+            self._sessions.pop(int(tid), None)
+
+        def get_photo(tid):
+            table = get_table(tid)
+            if table is None:
+                return None
+            return build_table_state(table,
+                                     get_session(table).snapshot())
+
+        def bump(tid):
+            s = TableStore(self.tables_path)
+            try:
+                s.bump_version(int(tid))
+            finally:
+                s.close()
+
+        def reseat(tid, cast):
+            s = TableStore(self.tables_path)
+            try:
+                table = s.get_table(int(tid))
+                for row in table["seats"]:
+                    if row["kind"] != "empty":
+                        s.unseat(int(tid), row["seat"])
+                for seat in sorted(cast):
+                    c = cast[seat]
+                    s.seat_player(int(tid), seat, c["kind"],
+                                  c["name"], stack_bb=c["stack"])
+            finally:
+                s.close()
+
+        def set_stacks(tid, stacks):
+            s = TableStore(self.tables_path)
+            try:
+                for seat, stack in stacks.items():
+                    s.set_stack(int(tid), int(seat), float(stack))
+            finally:
+                s.close()
+
+        def set_big_blind(tid, bb):
+            s = TableStore(self.tables_path)
+            try:
+                s.set_big_blind(int(tid), float(bb))
+            finally:
+                s.close()
+
+        def grow_table(tid, n):
+            s = TableStore(self.tables_path)
+            try:
+                s.grow_table(int(tid), int(n))
+            finally:
+                s.close()
+
+        self._feed = FeedHub(
+            get_table=get_table, get_session=get_session,
+            reset_session=reset_session, get_photo=get_photo,
+            bump=bump, reseat=reseat, set_stacks=set_stacks,
+            set_big_blind=set_big_blind, grow_table=grow_table,
+            advice_sims=50, config_path=None, log_path=None,
+            hand_recorder=None, gear_store=GearStore(config_path=None))
+        # Puente REAL: la APK simulada conecta de verdad y sus
+        # CSPackets entran por el callback de ingesta; al caer
+        # una conexión se liberan sus letras automáticas.
+        self.bridge = CCBridge("127.0.0.1", 0,
+                               fuel_coins=1_000_000,
+                               action_delay_ms=800)
+        self.bridge.start()
+        self.bridge.on_cspacket = feed_server._cc_ingest_packet
+        self.bridge.on_device_disconnect = \
+            feed_server._cc_device_disconnect
+        self.port = self.bridge._server.server_address[1]
+        self._old = {}
+        for name, value in {
+                "_PANEL": self._panel,
+                "_FEED": self._feed,
+                "_GEARS": GearStore(config_path=None),
+                "_KEYS": {},
+                "_CC": self.bridge,
+                "_PANEL_CFG": {
+                    "admin_usuario": "admin",
+                    "admin_password_hash": hash_password(
+                        "secreto-admin"),
+                },
+                "DATA_DIR": tmp / "data",
+        }.items():
+            self._old[name] = getattr(feed_server, name)
+            setattr(feed_server, name, value)
+        self._old_open_store = feed_server._open_store
+        feed_server._open_store = lambda: TableStore(self.tables_path)
+        feed_server._SESSIONS.clear()
+        feed_server._CC_TRANSLATORS.clear()
+        self._old_ingest = dict(feed_server._CC_INGEST_STATS)
+        feed_server._CC_INGEST_STATS.clear()
+        feed_server._CC_INGEST_STATS.update(
+            {"paquetes": 0, "excepciones": 0})
+        self._old_codec = feed_server._CC_CARD_CODEC
+        self._old_codec_loaded = feed_server._CC_CARD_CODEC_LOADED
+        feed_server._CC_CARD_CODEC = load_card_map_text(json.dumps(
+            {"int_to_card": MAPA_PRUEBA}))
+        feed_server._CC_CARD_CODEC_LOADED = True
+        self._apks = []
+
+    def tearDown(self):
+        for apk in self._apks:
+            apk.close()
+        self.bridge.stop()
+        for name, value in self._old.items():
+            setattr(feed_server, name, value)
+        feed_server._open_store = self._old_open_store
+        feed_server._SESSIONS.clear()
+        feed_server._CC_TRANSLATORS.clear()
+        feed_server._CC_INGEST_STATS.clear()
+        feed_server._CC_INGEST_STATS.update(self._old_ingest)
+        feed_server._CC_CARD_CODEC = self._old_codec
+        feed_server._CC_CARD_CODEC_LOADED = self._old_codec_loaded
+        self._panel.close()
+        self._tmp.cleanup()
+
+    # -- ayudas ----------------------------------------------------
+
+    def _conectar(self, serial):
+        apk = MockApk(self.port)
+        self._apks.append(apk)
+        apk.login("jugador1", serial=serial)
+        return apk
+
+    def _alimentar(self, apk, registros):
+        for registro in registros:
+            apk.send(CS_PACKET, bytes_cspacket(registro))
+
+    def _tabla_de(self, device_key):
+        tr = feed_server._CC_TRANSLATORS.get(device_key)
+        return tr.stats().get("table") if tr else None
+
+    def _esperar_letras(self, table_id, n, timeout_s=5.0):
+        return _esperar_hasta(
+            lambda: len(self._panel.assignments(table_id)) >= n,
+            timeout_s)
+
+    def _snapshot_segunda_pantalla(self, roomid=101):
+        """La misma mano y mesa que mano_plo5_legal(), vista desde
+        la SEGUNDA cuenta de juego del mismo usuario: otro Uuid y
+        otro héroe (asiento 2), misma mesa y misma mano (dos
+        emuladores en la misma mesa, misma mano, asientos
+        distintos)."""
+        registros = json.loads(json.dumps(mano_plo5_legal()))
+        # Misma mano que la primera pantalla (mismo gameid) cuando
+        # es la misma mesa; otra mano si es otra mesa.
+        gameid = ("game-cc-plo5-001" if roomid == 101
+                  else "game-cc-plo5-%03d" % roomid)
+        for registro in registros:
+            registro["Uuid"] = 2001
+            js = registro["Json"]
+            if isinstance(js, str):
+                js = json.loads(js)
+            if registro["PacketId"] == "RoomInfo":
+                js["roomid"] = roomid
+            elif registro["PacketId"] == "TableStatus":
+                js["tid"] = roomid
+                js["gameid"] = gameid
+                for asiento in js["seat"]:
+                    if asiento["seatid"] == 2:
+                        asiento["player"] = {"uid": 2001,
+                                             "name": "HeroB"}
+            elif registro["PacketId"] == "DealerInfoRSP":
+                js["gameid"] = gameid
+            elif registro["PacketId"] == "HandCardRSP":
+                # La segunda cuenta tiene SUS cartas (distintas de
+                # las de la primera: si no, la unión las rechaza
+                # como duplicadas del mismo mazo).
+                for i, carta in enumerate(
+                        (41, 7, 9, 11, 13), start=1):
+                    js["card%d" % i] = carta
+            registro["Json"] = js
+        return registros
+
+    def _dos_pantallas_en_mesa_101(self):
+        a = self._conectar("aaa111")
+        b = self._conectar("bbb222")
+        # En serie (no a la vez): la primera en sentarse es A y
+        # la segunda es B, sin depender del orden de los hilos.
+        self._alimentar(a, mano_plo5_legal()[:5])
+        self.assertTrue(_esperar_hasta(
+            lambda: self._tabla_de("jugador1-aaa111") is not None))
+        table_id = self._tabla_de("jugador1-aaa111")
+        self.assertTrue(self._esperar_letras(table_id, 1))
+        self._alimentar(b, self._snapshot_segunda_pantalla()[:5])
+        self.assertTrue(self._esperar_letras(table_id, 2))
+        return a, b, table_id
+
+    # -- pruebas ---------------------------------------------------
+
+    def test_dos_pantallas_mismo_usuario_misma_mesa(self):
+        a, b, table_id = self._dos_pantallas_en_mesa_101()
+        asign = {r["letra"]: r
+                 for r in self._panel.assignments(table_id)}
+        self.assertEqual(sorted(asign), ["A", "B"])
+        self.assertEqual(asign["A"]["usuario"], "jugador1")
+        self.assertEqual(asign["B"]["usuario"], "jugador1")
+        self.assertEqual(asign["A"]["dispositivo"],
+                         "jugador1-aaa111")
+        self.assertEqual(asign["B"]["dispositivo"],
+                         "jugador1-bbb222")
+        # Cada traductor adoptó su letra.
+        self.assertEqual(
+            feed_server._CC_TRANSLATORS[
+                "jugador1-aaa111"].stats()["letra"], "A")
+        self.assertEqual(
+            feed_server._CC_TRANSLATORS[
+                "jugador1-bbb222"].stats()["letra"], "B")
+        # cc-estado distingue los dos emuladores.
+        estado = feed_server._cc_estado()
+        por_clave = {d["device_id"]: d
+                     for d in estado["dispositivos"]}
+        self.assertIn("jugador1-aaa111", por_clave)
+        self.assertIn("jugador1-bbb222", por_clave)
+        self.assertEqual(por_clave["jugador1-aaa111"]["usuario"],
+                         "jugador1")
+        self.assertEqual(por_clave["jugador1-aaa111"]["android_id"],
+                         "aaa111")
+        self.assertEqual(por_clave["jugador1-bbb222"]["android_id"],
+                         "bbb222")
+
+    def test_mismo_usuario_mesas_distintas_letra_A_en_cada_una(self):
+        a = self._conectar("aaa111")
+        b = self._conectar("bbb222")
+        self._alimentar(a, mano_plo5_legal()[:5])
+        self._alimentar(b, self._snapshot_segunda_pantalla(
+            roomid=202)[:5])
+        self.assertTrue(_esperar_hasta(
+            lambda: self._tabla_de("jugador1-aaa111") is not None))
+        self.assertTrue(_esperar_hasta(
+            lambda: self._tabla_de("jugador1-bbb222") is not None))
+        t1 = self._tabla_de("jugador1-aaa111")
+        t2 = self._tabla_de("jugador1-bbb222")
+        self.assertNotEqual(t1, t2)
+        self.assertEqual(
+            [r["letra"] for r in self._panel.assignments(t1)], ["A"])
+        self.assertEqual(
+            [r["letra"] for r in self._panel.assignments(t2)], ["A"])
+        self.assertEqual(
+            self._panel.assignments(t1)[0]["dispositivo"],
+            "jugador1-aaa111")
+        self.assertEqual(
+            self._panel.assignments(t2)[0]["dispositivo"],
+            "jugador1-bbb222")
+
+    def test_consejo_de_cada_letra_llega_a_su_dispositivo(self):
+        a, b, table_id = self._dos_pantallas_en_mesa_101()
+        # Drenar lo que el feed haya mandado solo durante el
+        # setup (el snapshot puede traer consejo): a partir de
+        # aquí, cada SCAction que llegue es del envío de abajo.
+        a.drenar_hasta_fuel()
+        b.drenar_hasta_fuel()
+        consejo = {"available": True,
+                   "decision": {"action": "CALL", "amount": 20.0}}
+        feed_server._cc_send_advice(table_id, "A", consejo)
+        recibidos_a = a.drenar_hasta_fuel()
+        self.assertEqual(len(recibidos_a), 1, recibidos_a)
+        self.assertEqual(recibidos_a[0]["type"], 5)  # CALL
+        self.assertEqual(recibidos_a[0]["device_id"], "jugador1")
+        # A B no le llegó nada.
+        self.assertEqual(b.drenar_hasta_fuel(), [])
+        # Y al revés.
+        feed_server._cc_send_advice(table_id, "B", consejo)
+        recibidos_b = b.drenar_hasta_fuel()
+        self.assertEqual(len(recibidos_b), 1, recibidos_b)
+        self.assertEqual(recibidos_b[0]["type"], 5)
+        self.assertEqual(a.drenar_hasta_fuel(), [])
+
+    def test_desconexion_libera_solo_su_letra_y_se_recicla(self):
+        a, b, table_id = self._dos_pantallas_en_mesa_101()
+        letra_a = {r["dispositivo"]: r["letra"]
+                   for r in self._panel.assignments(table_id)}[
+                       "jugador1-aaa111"]
+        letra_b = {r["dispositivo"]: r["letra"]
+                   for r in self._panel.assignments(table_id)}[
+                       "jugador1-bbb222"]
+        a.close()
+        self._apks.remove(a)
+        self.assertTrue(_esperar_hasta(
+            lambda: len(self._panel.assignments(table_id)) == 1))
+        queda = self._panel.assignments(table_id)
+        self.assertEqual(queda[0]["letra"], letra_b)
+        self.assertEqual(queda[0]["dispositivo"], "jugador1-bbb222")
+        # Un tercer emulador del mismo usuario toma la letra libre.
+        c = self._conectar("ccc333")
+        self._alimentar(c, self._snapshot_segunda_pantalla()[:5])
+        self.assertTrue(self._esperar_letras(table_id, 2))
+        asign = {r["letra"]: r
+                 for r in self._panel.assignments(table_id)}
+        self.assertEqual(sorted(asign), sorted([letra_a, letra_b]))
+        self.assertEqual(asign[letra_a]["dispositivo"],
+                         "jugador1-ccc333")
+        self.assertEqual(asign[letra_b]["dispositivo"],
+                         "jugador1-bbb222")
 
 
 if __name__ == "__main__":
