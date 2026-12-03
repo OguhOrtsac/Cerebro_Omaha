@@ -90,6 +90,50 @@ class TestRoomInfoDecode(unittest.TestCase):
         })
 
 
+class TestEnterRoomRspDecode(unittest.TestCase):
+    def test_enterroomrsp_campo6_roominfo_doble_board(self):
+        # Vivo 2026-12-03, mesa 15101584 (entrada 00:40:50,
+        # jugador2): el RoomInfo completo llega en el campo 6 del
+        # EnterRoomRSP. Valores exactos del informe
+        # report_plo6_doble_datos.md §12 (decodificados de los
+        # bytes reales y verificados en 8 entradas).
+        room = b"".join([
+            _f_varint(1, 15101584),        # roomid
+            _f_string(2, "🔥💣PL6 50BB💣"),  # roomName
+            _f_long(4, 1),                 # blind: SB=1 ficha, BB=2
+            _f_varint(9, 5),               # seatNum
+            _f_long(19, 100),              # defaultBuyin: 50 BB
+            _f_varint(38, 18),             # gameMode PLO6
+            _f_varint(72, 1),              # bombpotType: cada mano
+            _f_varint(73, 1),              # cycleBombpotHands
+            _f_varint(75, 1),              # handsToBombpot
+            _f_bool(77, True),             # isInBombpot
+            _f_varint(78, 3),              # minBombTimes
+            _f_varint(79, 5),              # maxBombTimes
+            _f_varint(80, 0),              # bombpotAdditionalBoard
+            _f_varint(81, 1),              # additionalBoard: DOBLE
+        ])
+        raw = b"".join([
+            _f_msg(6, room),               # campo 6 = RoomInfo
+            _f_varint(99, 7),              # campo desconocido: salta
+        ])
+        out = decode_packet_data("EnterRoomRSP", _b64(raw))
+        self.assertEqual(out["roomInfo"], {
+            "roomid": 15101584, "roomName": "🔥💣PL6 50BB💣",
+            "blind": 1, "seatNum": 5, "defaultBuyin": 100,
+            "gameMode": 18, "bombpotType": 1,
+            "cycleBombpotHands": 1, "handsToBombpot": 1,
+            "isInBombpot": True, "minBombTimes": 3,
+            "maxBombTimes": 5, "bombpotAdditionalBoard": 0,
+            "additionalBoard": 1,
+        })
+
+    def test_enterroomrsp_sin_campo6(self):
+        self.assertEqual(
+            decode_packet_data("EnterRoomRSP", _b64(b"")),
+            {})
+
+
 class TestTableStatusDecode(unittest.TestCase):
     def test_tablestatus_board_packed_y_pool_mixto(self):
         seat_raw = _f_varint(1, 2) + _f_string(3, "x")  # SeatStatus sin tabla

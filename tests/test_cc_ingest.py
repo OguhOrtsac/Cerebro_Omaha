@@ -17,6 +17,7 @@ flop lo abre el botón — así que el mock solo se usa en la prueba
 pura del traductor, con un apply falso que no valida turnos.
 """
 
+import base64
 import contextlib
 import io
 import json
@@ -109,7 +110,10 @@ def mano_plo5_legal():
     Los seatid del tráfico son 0-based (fieles al vivo: el asiento
     1 del contrato es seatid 0); el contrato numera 1..7. La ciega
     chica de PRE_FLOP (curBlind) es su monto en fichas (10)."""
-    room = {"roomid": 101, "roomName": "Mesa CC 101", "blind": 20,
+    room = {"roomid": 101, "roomName": "Mesa CC 101", "blind": 10,
+            # RoomInfo.blind es la CIEGA CHICA en fichas (vivo
+            # 2026-12-03, 8 entradas): SB=10, BB=20 (posteos 10/20
+            # y curBlind=10 lo confirman).
             "ante": 0, "seatNum": 6, "roomType": 1, "gameMode": 10,
             "roomMode": 3, "bombpotType": 0, "cycleBombpotHands": 10,
             "cycleBombpotSeconds": 0, "handsToBombpot": 7,
@@ -1222,6 +1226,401 @@ class TestIngestaServidor(unittest.TestCase):
         self.assertEqual(asientos[3]["stack"], 0, stats)
         # El consejo fluyó en las dos manos.
         self.assertGreaterEqual(len(self.bridge.sent), 2, stats)
+        for device_id, decision in self.bridge.sent:
+            self.assertEqual(device_id, "jugador1")
+            self.assertIn(decision["action"],
+                          ("CHECK", "CALL", "BET", "RAISE", "FOLD"))
+
+    # --- La mano atorada (vivo 2026-12-03, mesa 15084276) ---
+    def _apertura_pista(self, gameid, chips, *, dealer=3, sb=4, bb=5,
+                        prefijo="m", con_cierre_previo=True,
+                        hero_cards=True, seat_num=6, retener_sb=False,
+                        con_notify=True, notify_seat=0):
+        """Apertura de mano por indicios (vivo 15084276): WinnerRSP
+        de cierre previo (siembra roster) + DealerInfoRSP parcial
+        y completo + RoundHint PLO5 + RoundStartBRC + HandCardRSP
+        + posteos SB/BB + notificación de turno. Con retener_sb,
+        el posteo de la SB llega ANTES del RoundHint (sin mano
+        activa todavía): es el caso de la mano #523."""
+        profit = [{"seatid": i, "uid": 1001 + i,
+                   "current_profit": 0} for i in range(len(chips))]
+        hint = {"roomtype": 24, "blind": 7, "ante": 0,
+                "roomid": 15084276, "room_name": "PLO5 100BB",
+                "seat_num": seat_num, "room_mode": "ROOM_MODE_CLUB",
+                "room_type": "OMAHA_ROOM",
+                "game_mode": "GAME_MODE_PLO_5_CARDS"}
+        start_info = [{"seatid": i, "chips": c, "isInGame": True}
+                      for i, c in enumerate(chips)]
+        post_sb = rec(prefijo + "-sb", "ActionBRC",
+                      {"seatid": sb, "actionType": "ACTION_SB",
+                       "chips": 2, "handChips": chips[sb] - 2})
+        secuencia = []
+        if con_cierre_previo:
+            secuencia.append(rec(prefijo + "-win", "WinnerRSP",
+                                 {"winner": [],
+                                  "current_profit": profit}))
+        secuencia += [
+            rec(prefijo + "-dp", "DealerInfoRSP",
+                {"start_info": [dict(s) for s in start_info],
+                 "gameid": gameid, "is_in_squid_round": False}),
+            rec(prefijo + "-d", "DealerInfoRSP",
+                {"start_info": [dict(s) for s in start_info],
+                 "gameid": gameid, "is_in_squid_round": False,
+                 "dealer": dealer, "small_blind": sb,
+                 "big_blind": bb}),
+        ]
+        if retener_sb:
+            secuencia.append(post_sb)
+        secuencia += [
+            rec(prefijo + "-hint", "RoundHintMultipleTableRSP",
+                dict(hint)),
+            rec(prefijo + "-rs", "RoundStartBRC",
+                {"stage": "ROUND_PRE_FLOP", "cur_blind": 2}),
+        ]
+        if hero_cards:
+            secuencia.append(rec(prefijo + "-hc", "HandCardRSP",
+                                 {"card1": 262, "card2": 774, "card3": 515,
+                                  "card4": 516, "card5": 523,
+                                  "canViewHand": True}))
+        if not retener_sb:
+            secuencia.append(post_sb)
+        secuencia.append(rec(prefijo + "-bb", "ActionBRC",
+                             {"seatid": bb, "actionType": "ACTION_BB",
+                              "chips": 4, "handChips": chips[bb] - 4}))
+        if con_notify:
+            secuencia.append(rec(prefijo + "-n", "ActionNotifyBRC",
+                                 {"seatid": notify_seat,
+                                  "call_need_chips": 4,
+                                  "min_chipin": 4, "max_chipin": 500}))
+        return secuencia
+
+    def _sin_rechazos_de_atoron(self, stats):
+        """Ningún rechazo de los del ciclo del atorón."""
+        self.assertFalse(any(
+            "MANO_ACTIVA" in u["reason"]
+            or "FUERA_DE_TURNO" in u["reason"]
+            or "GANADORES_INVALIDOS" in u["reason"]
+            or "ASIENTO_SIN_FICHAS" in u["reason"]
+            for u in stats["untranslated"]), stats)
+
+    def test_mano_atorada_a_posteo_retenido_antes_del_roundhint(self):
+        # Vivo 2026-12-03, mano #523: el DealerInfoRSP llega ANTES
+        # que el RoundHint (snapshot retenido «variante no
+        # conocida») y el posteo de la SB llega sin mano activa.
+        # Antes se perdía y el orden de turnos quedaba desfasado
+        # toda la mano (FUERA_DE_TURNO en cada acción). Ahora el
+        # posteo se retiene y se reemite al abrirse la mano: el
+        # posteo de la BB se acepta y el consejo fluye.
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        gameid = "261202202334-15084276-0000471-1"
+        secuencia = self._apertura_pista(
+            gameid, [560, 134, 5244, 3690, 536, 5154],
+            prefijo="a", retener_sb=True)
+        for registro in secuencia:
+            feed_server._cc_ingest_packet(
+                "jugador1", paquete_cspacket(registro))
+        translator = feed_server._CC_TRANSLATORS["jugador1"]
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("snapshot"), 1,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hand_start"), 1,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hero_cards"), 1,
+                         stats)
+        # Posteo de la SB reemitido + posteo de la BB: 2 acciones.
+        self.assertEqual(stats["sent_by_type"].get("action"), 2,
+                         stats)
+        self.assertEqual(stats["descartados_por_motivo"], {
+            # Sin pista_mesa: el posteo retenido ya dejó _sb_hint=2,
+            # así que el snapshot se completa CON el RoundHint y la
+            # mano se abre ahí mismo (el hint no se descarta como
+            # pista, se consume abriendo la mano).
+            "sin_mano_activa": 1, "sin_snapshot": 2,
+            "notificacion_turno": 1}, stats)
+        self._sin_rechazos_de_atoron(stats)
+        self.assertTrue(self.bridge.sent,
+                        "el consejo debió llegar como SCAction")
+        for device_id, decision in self.bridge.sent:
+            self.assertEqual(device_id, "jugador1")
+            self.assertIn(decision["action"],
+                          ("CHECK", "CALL", "BET", "RAISE", "FOLD"))
+
+    def test_mano_atorada_b_cierre_forzado_bote_cero(self):
+        # Vivo 2026-12-03 07:20:13 UTC: la mano se abrió sin los
+        # posteos (bote 0) y su hand_end se rechazó
+        # GANADORES_INVALIDOS («No hay bote que otorgar»), dejando
+        # la mano abierta para siempre. Ahora el hand_end con bote
+        # 0 cierra igual (cierre forzado, anomalía registrada) y
+        # la mano siguiente se abre y aconseja.
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        gameid_1 = "261202202334-15084276-0000471-1"
+        gameid_2 = "261202202334-15084276-0000472-1"
+        profit = [{"seatid": i, "uid": 1001 + i,
+                   "current_profit": 0} for i in range(6)]
+        mano_1 = self._apertura_pista(
+            gameid_1, [560, 134, 5244, 3690, 536, 5154],
+            prefijo="b1", con_notify=False)
+        # Mano 1 sin posteos: se quitan SB/BB y se deja el bote en 0.
+        mano_1 = [r for r in mano_1
+                  if r["PacketId"] != "ActionBRC"]
+        mano_1.append(rec("b1-cierre", "WinnerRSP",
+                          {"winner": [{"seatid": 5, "uid": 1006,
+                                       "chips": 6}],
+                           "current_profit": profit}))
+        mano_2 = self._apertura_pista(
+            gameid_2, [556, 130, 5240, 3686, 532, 5150],
+            prefijo="b2")
+        for registro in mano_1 + mano_2:
+            feed_server._cc_ingest_packet(
+                "jugador1", paquete_cspacket(registro))
+        translator = feed_server._CC_TRANSLATORS["jugador1"]
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("hand_start"), 2,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hand_end"), 1,
+                         stats)
+        self._sin_rechazos_de_atoron(stats)
+        self.assertTrue(self.bridge.sent,
+                        "el consejo debió fluir en la mano 2")
+        for device_id, decision in self.bridge.sent:
+            self.assertEqual(device_id, "jugador1")
+            self.assertIn(decision["action"],
+                          ("CHECK", "CALL", "BET", "RAISE", "FOLD"))
+
+    def test_mano_atorada_c_sin_winner_nueva_mano_abre(self):
+        # La mano 1 se juega y NUNCA llega su WinnerRSP (todos
+        # foldean sin showdown, o el registro se pierde). Antes,
+        # cada hand_start nuevo se rechazaba MANO_ACTIVA para
+        # siempre. Ahora el DealerInfoRSP de la mano 2 cierra la
+        # anterior a la fuerza (en el ingest y en el receptor) y
+        # la mano 2 se abre y aconseja, sin emitir hand_end.
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        gameid_1 = "261202202334-15084276-0000471-1"
+        gameid_2 = "261202202334-15084276-0000472-1"
+        mano_1 = self._apertura_pista(
+            gameid_1, [560, 134, 5244, 3690, 536, 5154],
+            prefijo="c1")
+        mano_2 = self._apertura_pista(
+            gameid_2, [556, 130, 5240, 3686, 532, 5150],
+            prefijo="c2")
+        for registro in mano_1 + mano_2:
+            feed_server._cc_ingest_packet(
+                "jugador1", paquete_cspacket(registro))
+        translator = feed_server._CC_TRANSLATORS["jugador1"]
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("hand_start"), 2,
+                         stats)
+        self.assertIsNone(stats["sent_by_type"].get("hand_end"),
+                          stats)
+        self._sin_rechazos_de_atoron(stats)
+        self.assertGreaterEqual(len(self.bridge.sent), 2,
+                                "consejo en las dos manos")
+        for device_id, decision in self.bridge.sent:
+            self.assertEqual(device_id, "jugador1")
+            self.assertIn(decision["action"],
+                          ("CHECK", "CALL", "BET", "RAISE", "FOLD"))
+
+    def test_mano_atorada_d_resync_con_stacks_iguales(self):
+        # Vivo 2026-12-03: el resync de PR #17 solo reemitía «si
+        # algo cambió» y, con todo rechazado, los stacks del
+        # cerebro no cambiaban — nunca reemitía y el ciclo no se
+        # rompía. Ahora, con una mano atorada, el resync reemite
+        # el snapshot aunque los stacks sean IDÉNTICOS: la mano 2
+        # trae exactamente las mismas fichas que la 1 y aun así
+        # el snapshot se reemite (2 en total).
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        gameid_1 = "261202202334-15084276-0000471-1"
+        gameid_2 = "261202202334-15084276-0000472-1"
+        chips = [560, 134, 5244, 3690, 536, 5154]
+        mano_1 = self._apertura_pista(gameid_1, list(chips),
+                                      prefijo="d1")
+        mano_2 = self._apertura_pista(gameid_2, list(chips),
+                                      prefijo="d2")
+        for registro in mano_1 + mano_2:
+            feed_server._cc_ingest_packet(
+                "jugador1", paquete_cspacket(registro))
+        translator = feed_server._CC_TRANSLATORS["jugador1"]
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("snapshot"), 2,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hand_start"), 2,
+                         stats)
+        self._sin_rechazos_de_atoron(stats)
+        self.assertGreaterEqual(len(self.bridge.sent), 2, stats)
+
+    def test_mano_atorada_e_ganador_retirado(self):
+        # WinnerRSP con un ganador «raro»: el asiento 2 (contrato)
+        # se retiró y aun así viene como ganador. Antes, el
+        # hand_end se rechazaba y la mano quedaba abierta. Ahora
+        # se cierra a la fuerza y la mano siguiente se abre.
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        gameid_1 = "261202202334-15084276-0000471-1"
+        gameid_2 = "261202202334-15084276-0000472-1"
+        profit = [{"seatid": i, "uid": 1001 + i,
+                   "current_profit": 0} for i in range(6)]
+        mano_1 = self._apertura_pista(
+            gameid_1, [560, 134, 5244, 3690, 536, 5154],
+            prefijo="e1", con_notify=False)
+        mano_1 += [
+            rec("e1-c0", "ActionBRC",
+                {"seatid": 0, "actionType": "ACTION_CALL", "chips": 4,
+                 "handChips": 556}),
+            rec("e1-f1", "ActionBRC",
+                {"seatid": 1, "actionType": "ACTION_FOLD", "chips": 0}),
+            rec("e1-cierre", "WinnerRSP",
+                {"winner": [{"seatid": 1, "uid": 1002, "chips": 6}],
+                 "current_profit": profit}),
+        ]
+        mano_2 = self._apertura_pista(
+            gameid_2, [556, 130, 5240, 3686, 532, 5150],
+            prefijo="e2")
+        for registro in mano_1 + mano_2:
+            feed_server._cc_ingest_packet(
+                "jugador1", paquete_cspacket(registro))
+        translator = feed_server._CC_TRANSLATORS["jugador1"]
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("hand_start"), 2,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hand_end"), 1,
+                         stats)
+        self._sin_rechazos_de_atoron(stats)
+        self.assertTrue(self.bridge.sent,
+                        "el consejo debió fluir en la mano 2")
+
+    def test_mano_atorada_f_sentado_sin_confirmar_no_cuenta(self):
+        # Vivo 2026-12-03 ~01:28 CST (Hugo): un jugador se sienta
+        # pero no confirma y queda con 0 fichas, sin cartas. El
+        # asiento con 0 fichas ya se saltaba (PR #17), pero el
+        # conteo de rivales lo contaba como oponente. Ahora:
+        # el sentado sin confirmar (roster, fuera de start_info)
+        # ni entra en el snapshot, y el asiento con 0 fichas en
+        # start_info no cuenta como rival (num_opponents 4, no 5)
+        # ni recibe turno.
+        import plo6_engine.brain as brain_mod
+        from unittest import mock
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        gameid = "261202202334-15084276-0000471-1"
+        # Asiento 3 del contrato (seatid 2) con 0 fichas en
+        # start_info; asiento 7 (seatid 6) sentado sin confirmar.
+        secuencia = [
+            rec("f-sit", "SitDownBRC",
+                {"seatid": 6, "chips": 0,
+                 "brief": {"uid": 1007, "name": "Espera"},
+                 "status": {"seatid": 6,
+                            "player": {"uid": 1007, "name": "Espera"},
+                            "status": 1, "calltime_info": {}}}),
+        ]
+        secuencia += self._apertura_pista(
+            gameid, [560, 134, 0, 3690, 536, 5154],
+            prefijo="f", seat_num=7)
+        vistos = []
+        orig_decide = brain_mod.decide
+
+        def _espia(state, *args, **kwargs):
+            vistos.append(state.num_opponents)
+            return orig_decide(state, *args, **kwargs)
+
+        with mock.patch.object(brain_mod, "decide", _espia):
+            for registro in secuencia:
+                feed_server._cc_ingest_packet(
+                    "jugador1", paquete_cspacket(registro))
+        translator = feed_server._CC_TRANSLATORS["jugador1"]
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("hand_start"), 1,
+                         stats)
+        self._sin_rechazos_de_atoron(stats)
+        # El snapshot tiene 6 asientos (los de start_info): el
+        # sentado sin confirmar (contrato 7) no entra.
+        asientos = {s["seat"]: s for s in translator.snapshot_seats}
+        self.assertEqual(sorted(asientos), [1, 2, 3, 4, 5, 6], stats)
+        self.assertEqual(asientos[3]["stack"], 0, stats)
+        # Rivales con fichas: contratos 2, 4, 5, 6 (el 3, en 0,
+        # no cuenta).
+        self.assertTrue(vistos, "el consejo debió pedirse al menos "
+                        "una vez")
+        self.assertTrue(all(v == 4 for v in vistos), vistos)
+        self.assertTrue(self.bridge.sent,
+                        "el consejo debió llegar como SCAction")
+
+    def test_mano_atorada_g_espera_boton_no_cuenta(self):
+        # Vivo 2026-12-03 ~01:31 CST (Hugo, mano #361, mesa
+        # doble): un jugador nuevo se sienta DESPUÉS del botón,
+        # en la zona de las ciegas, y el juego lo hace ESPERAR
+        # hasta que pase el botón (sin fichas ni cartas). El
+        # botón/SB/BB se toman SIEMPRE de DealerInfoRSP (dealer,
+        # small_blind, big_blind explícitos), nunca se calculan
+        # contando asientos: aquí el botón es seatid 5 y la SB
+        # seatid 0, con el jugador en espera (seatid 6) entre
+        # ambos en el orden de asientos. El jugador en espera no
+        # entra en el snapshot, no cuenta y nunca recibe turno.
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        gameid_1 = "261202202334-15084276-0000471-1"
+        gameid_2 = "261202202334-15084276-0000472-1"
+        profit = [{"seatid": i, "uid": 1001 + i,
+                   "current_profit": 0} for i in range(6)]
+        mano_1 = self._apertura_pista(
+            gameid_1, [560, 134, 5244, 3690, 536, 5154],
+            prefijo="g1")
+        mano_1.append(rec("g1-cierre", "WinnerRSP",
+                          {"winner": [{"seatid": 5, "uid": 1006,
+                                       "chips": 6}],
+                           "current_profit": profit}))
+        # El nuevo se sienta entre manos (compró 500, pero debe
+        # esperar a que pase el botón).
+        espera = [rec("g-sit", "SitDownBRC",
+                      {"seatid": 6, "chips": 500,
+                       "brief": {"uid": 1007, "name": "Nuevo"},
+                       "status": {"seatid": 6,
+                                  "player": {"uid": 1007,
+                                             "name": "Nuevo"},
+                                  "status": 1, "calltime_info": {}}})]
+        # Mano 2: el botón (seatid 5) y las ciegas (SB seatid 0,
+        # BB seatid 1) vienen de DealerInfoRSP; el asiento 6 no
+        # está en start_info. El héroe es la SB.
+        mano_2 = self._apertura_pista(
+            gameid_2, [556, 130, 5240, 3686, 532, 5150],
+            dealer=5, sb=0, bb=1, prefijo="g2", seat_num=7,
+            con_notify=False)
+        mano_2 += [
+            rec("g2-c2", "ActionBRC",
+                {"seatid": 2, "actionType": "ACTION_CALL", "chips": 4,
+                 "handChips": 5236}),
+            rec("g2-c3", "ActionBRC",
+                {"seatid": 3, "actionType": "ACTION_CALL", "chips": 4,
+                 "handChips": 3682}),
+            rec("g2-c4", "ActionBRC",
+                {"seatid": 4, "actionType": "ACTION_CALL", "chips": 4,
+                 "handChips": 528}),
+            rec("g2-c5", "ActionBRC",
+                {"seatid": 5, "actionType": "ACTION_CALL", "chips": 4,
+                 "handChips": 5146}),
+            rec("g2-n0", "ActionNotifyBRC",
+                {"seatid": 0, "call_need_chips": 4,
+                 "min_chipin": 4, "max_chipin": 500}),
+        ]
+        for registro in mano_1 + espera + mano_2:
+            feed_server._cc_ingest_packet(
+                "jugador1", paquete_cspacket(registro))
+        translator = feed_server._CC_TRANSLATORS["jugador1"]
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("hand_start"), 2,
+                         stats)
+        self._sin_rechazos_de_atoron(stats)
+        asientos = {s["seat"]: s for s in translator.snapshot_seats}
+        self.assertEqual(sorted(asientos), [1, 2, 3, 4, 5, 6], stats)
+        # El botón es el de DealerInfoRSP (seatid 5 = contrato 6),
+        # no el siguiente asiento contando desde el anterior.
+        sesion = self._sessions[translator.table]
+        self.assertEqual(sesion.button, 6, stats)
+        self.assertGreaterEqual(len(self.bridge.sent), 2,
+                                "consejo en las dos manos")
         for device_id, decision in self.bridge.sent:
             self.assertEqual(device_id, "jugador1")
             self.assertIn(decision["action"],
@@ -2574,11 +2973,19 @@ class TestMapaConfirmadoEnVivo(unittest.TestCase):
         self.assertEqual(tr._bb_post, 20)
 
     def test_finish_round_hint_corbora_roomid(self):
-        # Sin RoundHint: la variante llega por un RoundHint de OTRA
-        # mesa (roomid distinto: no corrobora) y el roomid lo
-        # confirma el FinishRoundHintRSP (solo {"roomid": N}).
+        # Sin RoundHint de ESTA mesa: la variante llega por el
+        # RoomInfo (gameMode 10, sin roomid: no corrobora por sí
+        # solo) y el roomid lo confirma el FinishRoundHintRSP
+        # (solo {"roomid": N}). Un RoundHint de OTRA mesa (roomid
+        # distinto) ya no se guarda ni aporta variante (vivo
+        # 2026-12-03: la variante sale solo del RoundHint con
+        # roomid igual al del gameid).
         aplicados = []
         tr = self._traductor(aplicados)
+        with contextlib.redirect_stdout(io.StringIO()):
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "h0-room", "RoomInfo",
+                {"gameMode": 10, "seatNum": 6, "blind": 2})))
         hint_otra = dict(self.ROUND_HINT_VIVO, roomid=99999999)
         self._abre_mano_por_indicios(tr, self.GAMEID_471,
                                      hint=hint_otra)
@@ -2597,8 +3004,16 @@ class TestMapaConfirmadoEnVivo(unittest.TestCase):
 
     def test_historial_corbora_roomid(self):
         # HandsListV2RSP: game_ids con el roomid en el 2º segmento.
+        # La variante llega por el RoomInfo (gameMode 10, sin
+        # roomid: no corrobora por sí solo); el roomid lo confirma
+        # el historial (un RoundHint de otra mesa ya no aporta
+        # variante, ver test_finish_round_hint_corbora_roomid).
         aplicados = []
         tr = self._traductor(aplicados)
+        with contextlib.redirect_stdout(io.StringIO()):
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "h0-room", "RoomInfo",
+                {"gameMode": 10, "seatNum": 6, "blind": 2})))
         hint_otra = dict(self.ROUND_HINT_VIVO, roomid=99999999)
         self._abre_mano_por_indicios(tr, self.GAMEID_471,
                                      hint=hint_otra)
@@ -2700,6 +3115,400 @@ class TestMapaConfirmadoEnVivo(unittest.TestCase):
             "GAME_MODE_PLO_6_CARDS_CALLTIME"), "PLO6")
         self.assertEqual(_game_mode_variant(
             "GAME_MODE_ALGO_RARO"), "GAME_MODE_ALGO_RARO")
+
+
+class TestDobleBoard(unittest.TestCase):
+    """PLO6 doble board (mesa 15101584, jugador2, vivo 2026-12-03).
+
+    Datos reales del informe report_plo6_doble_datos.md (§2, §12):
+    la entrada trae el RoomInfo completo en EnterRoomRSP campo 6
+    (blind=1 -> SB=1, BB=2; additionalBoard=1 -> doble board); el
+    segundo board llega en RoundStartBRC.second_board; las cartas
+    del héroe, en BombPotStartBRC.hand_card (HandCardRSP = 0 en
+    esta mesa: todas sus manos son bomba)."""
+
+    ROOMID = 15101584
+    HERO = 14070811
+    GAMEID_321 = "261203063141-15101584-0000321-1"
+
+    ROOM_DOBLE = {
+        "roomid": 15101584, "roomName": "🔥💣PL6 50BB💣",
+        "blind": 1, "ante": 0, "minBuyin": 100, "seatNum": 5,
+        "roomType": 1, "gameMode": 18, "roomMode": 3,
+        "bombpotType": 1, "cycleBombpotHands": 1,
+        "cycleBombpotSeconds": 0, "handsToBombpot": 1,
+        "isInBombpot": True, "additionalBoard": 1,
+        "bombpotAdditionalBoard": 0, "minBombTimes": 3,
+        "maxBombTimes": 5, "clubid": 1612287,
+        "clubName": "ADMIN PPSR", "defaultBuyin": 100,
+        "maxBuyin": 400}
+
+    START_INFO_321 = [
+        {"seatid": 1, "chips": 293, "isInGame": True},
+        {"seatid": 2, "chips": 290, "isInGame": True},
+        {"seatid": 3, "chips": 154, "isInGame": True},
+        {"seatid": 4, "chips": 700, "isInGame": True},
+        {"seatid": 0, "chips": 993, "isInGame": True}]
+
+    # --- mini codificador protobuf (solo para el EnterRoomRSP) ---
+    _ROOM_FIELDS = [
+        ("roomid", 1, "varint"), ("roomName", 2, "string"),
+        ("blind", 4, "long"), ("ante", 5, "long"),
+        ("minBuyin", 6, "long"), ("seatNum", 9, "varint"),
+        ("roomType", 11, "varint"), ("clubid", 17, "varint"),
+        ("defaultBuyin", 19, "long"), ("maxBuyin", 22, "long"),
+        ("clubName", 26, "string"), ("roomMode", 35, "varint"),
+        ("gameMode", 38, "varint"), ("bombpotType", 72, "varint"),
+        ("cycleBombpotHands", 73, "varint"),
+        ("cycleBombpotSeconds", 74, "varint"),
+        ("handsToBombpot", 75, "varint"),
+        ("isInBombpot", 77, "bool"), ("minBombTimes", 78, "varint"),
+        ("maxBombTimes", 79, "varint"),
+        ("bombpotAdditionalBoard", 80, "varint"),
+        ("additionalBoard", 81, "varint"),
+    ]
+
+    @staticmethod
+    def _pb_varint(n):
+        n &= (1 << 64) - 1
+        out = bytearray()
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            if n:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                return bytes(out)
+
+    @classmethod
+    def _pb_field(cls, number, kind, value):
+        tag = cls._pb_varint((number << 3) | (2 if kind in
+                                              ("string", "msg")
+                                              else 0))
+        if kind in ("varint", "bool"):
+            return tag + cls._pb_varint(1 if value is True else
+                                        0 if value is False else value)
+        if kind == "long":
+            return tag + cls._pb_varint(value & ((1 << 64) - 1))
+        if kind == "string":
+            raw = str(value).encode("utf-8")
+            return tag + cls._pb_varint(len(raw)) + raw
+        return tag + cls._pb_varint(len(value)) + value  # msg
+
+    @classmethod
+    def _enter_room(cls, pid, room):
+        """EnterRoomRSP real: Json {"code": 0} + PacketData con el
+        RoomInfo en el campo 6 (protobuf)."""
+        raw = b"".join(cls._pb_field(number, kind, room[key])
+                       for key, number, kind in cls._ROOM_FIELDS
+                       if key in room)
+        payload = cls._pb_field(6, "msg", raw)
+        return {"Date": "2026-12-03T00:40:50", "Pid": pid,
+                "Uuid": cls.HERO, "PacketId": "pb.EnterRoomRSP",
+                "PacketDirection": "ServerToClient",
+                "PacketData": base64.b64encode(payload).decode("ascii"),
+                "location": "Table", "Json": {"code": 0}}
+
+    @classmethod
+    def _rec_doble(cls, pid, packet_id, js):
+        return {"Date": "2026-12-03T00:41:00", "Pid": pid,
+                "Uuid": cls.HERO, "PacketId": packet_id,
+                "PacketDirection": "ServerToClient",
+                "PacketData": "cHBw", "location": "Table", "Json": js}
+
+    @classmethod
+    def _dealer_321(cls, completo=True):
+        js = {"start_info": [dict(s) for s in cls.START_INFO_321],
+              "gameid": cls.GAMEID_321, "is_in_squid_round": False}
+        if completo:
+            js["dealer"] = 0
+            js["small_blind"] = 1
+            js["big_blind"] = 2
+        return js
+
+    @classmethod
+    def _round_hint_doble(cls):
+        # Vivo §5: game_mode PLO6 sin marca de doble board.
+        return {"roomid": cls.ROOMID, "room_name": "🔥💣PL6 50BB💣",
+                "blind": 3, "ante": 0, "seat_num": 5,
+                "room_type": "OMAHA_ROOM",
+                "game_mode": "GAME_MODE_PLO_6_CARDS",
+                "clubid": 1612287, "club_name": "ADMIN PPSR",
+                "room_mode": "ROOM_MODE_CLUB"}
+
+    @classmethod
+    def _bomb_321(cls):
+        # Vivo §4/§6: hand_card 6 cartas (K♥ 9♦ Q♦ 5♥ 7♠ 3♠),
+        # bombpot_times=5 -> ante 10 fichas; cur_blind=1 (SB).
+        return {"roomid": cls.ROOMID, "bombpot_times": 5,
+                "hand_card": {"card1": 781, "card2": 265,
+                              "card3": 268, "card4": 773,
+                              "card5": 1031, "card6": 1027},
+                "actions": [],
+                "start_brc": {"cur_blind": 1}}
+
+    @classmethod
+    def _sit_down_heroe(cls):
+        # Vivo 2026-12-03 00:40:55: el héroe se sienta (seatid 2,
+        # uid 14070811, buy-in 100 = 50 BB): siembra el roster.
+        return {"seatid": 2, "chips": 100,
+                "brief": {"uid": cls.HERO, "name": "pp14070811"},
+                "status": {"seatid": 2,
+                           "player": {"uid": cls.HERO,
+                                      "name": "pp14070811"}}}
+
+    @classmethod
+    def _flujo_321(cls, feed, hasta="flop"):
+        """La mano #321 real, alimentada por `feed` (un paquete
+        CSPacket ya codificado)."""
+        feed(paquete_cspacket(
+            cls._enter_room("doble-entra", dict(cls.ROOM_DOBLE))))
+        feed(paquete_cspacket(cls._rec_doble(
+            "doble-sit", "SitDownBRC", cls._sit_down_heroe())))
+        feed(paquete_cspacket(cls._rec_doble(
+            "doble-dealer-parcial", "DealerInfoRSP",
+            cls._dealer_321(completo=False))))
+        feed(paquete_cspacket(cls._rec_doble(
+            "doble-dealer", "DealerInfoRSP",
+            cls._dealer_321(completo=True))))
+        feed(paquete_cspacket(cls._rec_doble(
+            "doble-hint", "RoundHintMultipleTableRSP",
+            cls._round_hint_doble())))
+        feed(paquete_cspacket(cls._rec_doble(
+            "doble-bomba", "BombPotStartBRC", cls._bomb_321())))
+        feed(paquete_cspacket(cls._rec_doble(
+            "doble-flop", "RoundStartBRC",
+            {"stage": "ROUND_FLOP", "board": [515, 263, 514],
+             "second_board": [1036, 772, 266]})))
+        if hasta == "turn":
+            feed(paquete_cspacket(cls._rec_doble(
+                "doble-turn", "RoundStartBRC",
+                {"stage": "ROUND_TURN", "board": [519],
+                 "second_board": [774]})))
+
+    def _traductor(self, aplicados):
+        def falso_apply(device_id, event):
+            aplicados.append(event)
+            return {"ok": True, "applied": True, "table": 5,
+                    "letra": "A", "table_key": 15101584}
+
+        # Sin codec explícito: el mapa confirmado en vivo (52).
+        return CcTranslator(device_id="jugador2", apply=falso_apply)
+
+    def test_entrada_doble_snapshot_plo6_db(self):
+        aplicados = []
+        tr = self._traductor(aplicados)
+        tr.feed_packet(paquete_cspacket(
+            self._enter_room("doble-entra", dict(self.ROOM_DOBLE))))
+        self.assertEqual(tr._roomid_entrada, self.ROOMID)
+        self.assertEqual(tr.room_info["roomid"], self.ROOMID)
+        tr.feed_packet(paquete_cspacket(self._rec_doble(
+            "doble-sit", "SitDownBRC", self._sit_down_heroe())))
+        tr.feed_packet(paquete_cspacket(self._rec_doble(
+            "doble-dealer-parcial", "DealerInfoRSP",
+            self._dealer_321(completo=False))))
+        tr.feed_packet(paquete_cspacket(self._rec_doble(
+            "doble-dealer", "DealerInfoRSP",
+            self._dealer_321(completo=True))))
+        self.assertTrue(tr.snapshot_sent)
+        snapshot = [e for e in aplicados if e["type"] == "snapshot"]
+        self.assertEqual(len(snapshot), 1)
+        self.assertEqual(snapshot[0]["variant"], "PLO6_DB")
+        self.assertEqual(snapshot[0]["boards"], 2)
+        self.assertEqual(snapshot[0]["sb"], 1)
+        self.assertEqual(snapshot[0]["bb"], 2)
+        self.assertEqual(snapshot[0]["table_key"], self.ROOMID)
+        self.assertEqual(snapshot[0]["num_seats"], 5)
+        self.assertEqual(snapshot[0]["format"], "cash")
+        self.assertEqual(snapshot[0].get("special_hands"),
+                         {"bomba": {"every": "todas"}})
+        starts = [e for e in aplicados if e["type"] == "hand_start"]
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0]["button"], 1)
+        self.assertEqual(starts[0]["hand_id"], self.GAMEID_321)
+        # Bomba en todas las manos (special_hands every=todas):
+        # el kind sale del descriptor, así que la mano es bomba
+        # desde la primera (el desfase de ~11 ms del anuncio solo
+        # afecta a la bomba periódica).
+        self.assertEqual(starts[0]["hand_kind"], "bomba")
+
+    def test_mano_321_flujo_completo_dos_boards(self):
+        aplicados = []
+        tr = self._traductor(aplicados)
+        self._flujo_321(tr.feed_packet, hasta="turn")
+        boards = [e for e in aplicados if e["type"] == "board"]
+        self.assertEqual(
+            [(e["street"], e["boards"]) for e in boards],
+            [("flop", [["3c", "7d", "2c"], ["Qs", "4h", "Td"]]),
+             ("turn", [["7c"], ["6h"]])])
+        hero = [e for e in aplicados if e["type"] == "hero_cards"]
+        self.assertEqual(len(hero), 1)
+        self.assertEqual(hero[0]["cards"],
+                         ["Kh", "9d", "Qd", "5h", "7s", "3s"])
+        snapshot = [e for e in aplicados if e["type"] == "snapshot"][0]
+        self.assertEqual(snapshot["variant"], "PLO6_DB")
+        self.assertEqual(snapshot["boards"], 2)
+
+    def test_callgamebrc_no_envenena(self):
+        aplicados = []
+        tr = self._traductor(aplicados)
+        tr.feed_packet(paquete_cspacket(
+            self._enter_room("doble-entra", dict(self.ROOM_DOBLE))))
+        self.assertEqual(tr.room_info["roomid"], self.ROOMID)
+        # La invitación PLO4 a otra mesa (vivo 2026-12-03 00:41:16):
+        # roomid + seatNum + gameMode con forma de RoomInfo.
+        tr.feed_packet(paquete_cspacket(self._rec_doble(
+            "doble-invita", "CallGameBRC",
+            {"roomid": 15088227, "seat_num": 6,
+             "game_mode": "GAME_MODE_REGULAR"})))
+        self.assertEqual(tr.room_info["roomid"], self.ROOMID)
+        self.assertEqual(tr.stats()["descartados_por_motivo"].get(
+            "otro"), 1)
+        self.assertTrue(any("invitación a otra mesa" in u["reason"]
+                            for u in tr.stats()["untranslated"]))
+        # Y la mesa doble sigue armándose después.
+        tr.feed_packet(paquete_cspacket(self._rec_doble(
+            "doble-sit", "SitDownBRC", self._sit_down_heroe())))
+        tr.feed_packet(paquete_cspacket(self._rec_doble(
+            "doble-dealer", "DealerInfoRSP",
+            self._dealer_321(completo=True))))
+        self.assertTrue(tr.snapshot_sent)
+        snapshot = [e for e in aplicados if e["type"] == "snapshot"][0]
+        self.assertEqual(snapshot["variant"], "PLO6_DB")
+
+    def test_roundhint_otra_mesa_no_cambia_variante(self):
+        aplicados = []
+        tr = self._traductor(aplicados)
+        tr.feed_packet(paquete_cspacket(
+            self._enter_room("doble-entra", dict(self.ROOM_DOBLE))))
+        tr.feed_packet(paquete_cspacket(self._rec_doble(
+            "doble-sit", "SitDownBRC", self._sit_down_heroe())))
+        tr.feed_packet(paquete_cspacket(self._rec_doble(
+            "doble-dealer", "DealerInfoRSP",
+            self._dealer_321(completo=True))))
+        self.assertTrue(tr.snapshot_sent)
+        # RoundHint de OTRA mesa (15081102, PLO5): ni se guarda.
+        tr.feed_packet(paquete_cspacket(self._rec_doble(
+            "doble-hint-otra", "RoundHintMultipleTableRSP",
+            {"roomid": 15081102, "room_name": "PL5 50BB",
+             "blind": 7, "seat_num": 6,
+             "game_mode": "GAME_MODE_PLO_5_CARDS"})))
+        self.assertIsNone(tr._round_hint)
+        snapshot = [e for e in aplicados if e["type"] == "snapshot"][0]
+        self.assertEqual(snapshot["variant"], "PLO6_DB")
+
+    def test_entrada_perdida_curblind_respalda_y_second_board_se_salta(
+            self):
+        # Sin EnterRoomRSP: la mesa se arma por indicios (variante
+        # PLO6, ciega del cur_blind de la bomba) pero el segundo
+        # board NO se emite: el snapshot declaró sencilla y el
+        # receptor rechazaría el evento de 2 boards (NUMERO_CARTAS).
+        aplicados = []
+        tr = self._traductor(aplicados)
+        tr.feed_packet(paquete_cspacket(self._rec_doble(
+            "doble-sit", "SitDownBRC", self._sit_down_heroe())))
+        tr.feed_packet(paquete_cspacket(self._rec_doble(
+            "doble-dealer-parcial", "DealerInfoRSP",
+            self._dealer_321(completo=False))))
+        tr.feed_packet(paquete_cspacket(self._rec_doble(
+            "doble-dealer", "DealerInfoRSP",
+            self._dealer_321(completo=True))))
+        tr.feed_packet(paquete_cspacket(self._rec_doble(
+            "doble-hint", "RoundHintMultipleTableRSP",
+            self._round_hint_doble())))
+        # Sin entrada y sin bomba todavía: sin ciega, sin snapshot.
+        self.assertFalse(tr.snapshot_sent)
+        tr.feed_packet(paquete_cspacket(self._rec_doble(
+            "doble-bomba", "BombPotStartBRC", self._bomb_321())))
+        self.assertTrue(tr.snapshot_sent)
+        snapshot = [e for e in aplicados if e["type"] == "snapshot"][0]
+        self.assertEqual(snapshot["variant"], "PLO6")
+        self.assertEqual(snapshot["boards"], 1)
+        self.assertEqual(snapshot["sb"], 1)
+        self.assertEqual(snapshot["bb"], 2)
+        self.assertTrue(tr.hand_active)
+        tr.feed_packet(paquete_cspacket(self._rec_doble(
+            "doble-flop", "RoundStartBRC",
+            {"stage": "ROUND_FLOP", "board": [515, 263, 514],
+             "second_board": [1036, 772, 266]})))
+        self.assertEqual(
+            [e for e in aplicados if e["type"] == "board"], [])
+        self.assertTrue(any(
+            "segundo board" in u["reason"]
+            for u in tr.stats()["untranslated"]))
+
+    def test_plo6_sencilla_sigue_plo6(self):
+        # Regresión: sin additionalBoard, la mesa es PLO6 de un
+        # solo board y el board sencillo se emite normal.
+        room = dict(self.ROOM_DOBLE, roomid=15089999,
+                    roomName="PL6 100BB", blind=2,
+                    additionalBoard=0, bombpotType=0,
+                    cycleBombpotHands=10, handsToBombpot=10,
+                    isInBombpot=False, minBombTimes=2,
+                    maxBombTimes=5)
+        aplicados = []
+        tr = self._traductor(aplicados)
+        tr.feed_packet(paquete_cspacket(
+            self._enter_room("sencilla-entra", room)))
+        tr.feed_packet(paquete_cspacket(self._rec_doble(
+            "sencilla-sit", "SitDownBRC", self._sit_down_heroe())))
+        dealer = {"start_info": [dict(s) for s in self.START_INFO_321],
+                  "gameid": "261203063141-15089999-0000001-1",
+                  "is_in_squid_round": False,
+                  "dealer": 0, "small_blind": 1, "big_blind": 2}
+        tr.feed_packet(paquete_cspacket(self._rec_doble(
+            "sencilla-dealer", "DealerInfoRSP", dealer)))
+        self.assertTrue(tr.snapshot_sent)
+        snapshot = [e for e in aplicados if e["type"] == "snapshot"][0]
+        self.assertEqual(snapshot["variant"], "PLO6")
+        self.assertEqual(snapshot["boards"], 1)
+        self.assertEqual(snapshot["sb"], 2)
+        self.assertEqual(snapshot["bb"], 4)
+        self.assertEqual(snapshot["table_key"], 15089999)
+        tr.feed_packet(paquete_cspacket(self._rec_doble(
+            "sencilla-flop", "RoundStartBRC",
+            {"stage": "ROUND_FLOP", "board": [515, 263, 514],
+             "second_board": []})))
+        boards = [e for e in aplicados if e["type"] == "board"]
+        self.assertEqual(len(boards), 1)
+        self.assertEqual(boards[0]["cards"], ["3c", "7d", "2c"])
+        self.assertNotIn("boards", boards[0])
+
+
+class TestDobleBoardServidor(TestIngestaServidor):
+    """La mano #321 por el receptor real: el snapshot PLO6_DB y
+    el evento de 2 boards se aplican (feed_core los acepta)."""
+
+    def test_mano_321_aceptada_por_receptor(self):
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        feed = lambda p: feed_server._cc_ingest_packet("jugador2", p)
+        TestDobleBoard._flujo_321(feed, hasta="flop")
+        translator = feed_server._CC_TRANSLATORS["jugador2"]
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"],
+                         {"snapshot": 1, "hand_start": 1,
+                          "hero_cards": 1, "board": 1}, stats)
+        # Dos descartes benignos del flujo vivo: el SitDownBRC
+        # llega antes del snapshot (el roster queda retenido) y el
+        # DealerInfoRSP parcial aún no trae button (llega el
+        # completo después). Nada más se descarta.
+        self.assertEqual(
+            [(u["packet_id"], u["reason"]) for u in
+             stats["untranslated"]],
+            [("SitDownBRC", "roster sin snapshot (SitDownBRC): cambio "
+             "de asientos sin snapshot previo; el dato queda retenido "
+             "para el próximo snapshot"),
+             ("DealerInfoRSP", "hand_start sin button todavía: "
+             "DealerInfoRSP parcial sin campo dealer (el completo "
+             "llega después)")], stats)
+        mesa = self._tabla_por_huella("15101584")
+        self.assertIsNotNone(mesa)
+        self.assertEqual(mesa["variant"], "PLO6_DB")
+        self.assertEqual(mesa["big_blind"], 2.0)
+        self.assertEqual(mesa["num_seats"], 5)
+        self.assertEqual(translator.table, int(mesa["id"]))
 
 
 if __name__ == "__main__":

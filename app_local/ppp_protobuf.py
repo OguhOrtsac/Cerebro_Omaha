@@ -194,12 +194,22 @@ FIELD_TABLES = {
     "WinnerRSP": [
         (1, "winner", "msg:WinningInfo", True),
     ],
+    "EnterRoomRSP": [
+        # Solo el campo 6 está tabulado: el RoomInfo completo de
+        # la mesa a la que se entra (verificado en vivo 2026-12-03,
+        # mesa 15101584: campo 6 = RoomInfo con roomid/blind/
+        # additionalBoard). El resto del mensaje (perfiles de
+        # jugador, avatares, table_status del Json...) se salta
+        # por tipo de cable: no se pierde nada, no se inventa nada.
+        (6, "roomInfo", "msg:RoomInfo", False),
+    ],
 }
 
 # Tablas de tipos anidados (las de FIELD_TABLES se reutilizan como
 # anidadas; PlayerHands solo existe como anidado).
 NESTED_TABLES = {
     "PlayerHands": _PLAYER_HANDS,
+    "RoomInfo": FIELD_TABLES["RoomInfo"],
     "RoundStartBRC": FIELD_TABLES["RoundStartBRC"],
     "HandCardRSP": FIELD_TABLES["HandCardRSP"],
     "ActionBRC": FIELD_TABLES["ActionBRC"],

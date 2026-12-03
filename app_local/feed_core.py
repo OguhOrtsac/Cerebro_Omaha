@@ -2163,6 +2163,40 @@ class FeedHub:
                 "este receptor no puede ajustarlos.")
         self._set_stacks_cb(table_id, changed)
 
+    def _force_close_hand(self, table_id: int, table: dict,
+                          feed: _TableFeed, *, reason: str,
+                          hand_id=None) -> dict:
+        """Cierra a la fuerza una mano que quedó abierta sin un
+        cierre válido.
+
+        Vivo 2026-12-03, mesa 4: el hand_end fue rechazado
+        GANADORES_INVALIDOS (bote en 0 porque todas las acciones
+        se rechazaron FUERA_DE_TURNO) y cada mano nueva se rechazó
+        MANO_ACTIVA para siempre — la mano anterior nunca cerró.
+        La mano terminó en la realidad; dejarla abierta envenena
+        la mesa. No se otorga bote (no hay reparto válido que
+        hacer): los stacks se corrigen con el próximo
+        snapshot/resync desde start_info. La anomalía queda
+        registrada en el log de la mesa y en la bitácora.
+        """
+        old = feed.hand_id or hand_id
+        feed.note("mano_cerrada_a_la_fuerza", {
+            "mano": old, "motivo": reason})
+        self._log_rejection(table_id, {"type": "hand_end"},
+                            "CIERRE_FORZADO",
+                            f"Mano {old} cerrada a la fuerza: {reason}")
+        self._reset_session(table_id)
+        _v, _hs, num_boards = self._table_variant(table)
+        feed.phase = "idle"
+        feed.hand_id = None
+        feed.hand_kind = None
+        feed.hand_kind_raw = None
+        feed.hero_cards = []
+        feed.reset_boards(num_boards)
+        feed.known_cards = {}
+        return {"hand_end": "forced_close", "mano": old,
+                "motivo": reason}
+
     # ------------------------------------------------------------------
     # hand_start / hero_cards / board / action / hand_end
     # ------------------------------------------------------------------
@@ -2170,16 +2204,33 @@ class FeedHub:
                        event: dict) -> dict:
         _variant, _hand_size, num_boards = self._table_variant(table)
         self._hero_seat(table)
-        if feed.phase == "hand":
-            raise FeedError(
-                "MANO_ACTIVA",
-                "Ya hay una mano en curso: ciérrala con «hand_end» o "
-                "resincroniza con un «snapshot» antes de abrir otra.",
-                status=409)
         hand_id = event.get("hand_id")
         if hand_id is None:
             raise FeedError("JSON_INVALIDO",
                             "«hand_start» necesita «hand_id».")
+        session = self._get_session(table)
+        # Mano atorada (vivo 2026-12-03, mesa 4): si hay una mano
+        # en curso y llega el hand_start de OTRA mano, la anterior
+        # terminó en la realidad sin cierre válido — se cierra a la
+        # fuerza ANTES de abrir la nueva, nunca se rechaza la nueva
+        # por la anterior. Una mano atorada no para la mesa.
+        stuck = feed.phase == "hand" or (
+            session.hand_active
+            and (session.pot_total > 0 or session.action_log))
+        if stuck:
+            if feed.phase == "hand" and hand_id == feed.hand_id:
+                # La misma mano ya está abierta: reintento
+                # idempotente (segunda pantalla de la unión, o
+                # reemisión del mismo hand_start).
+                return {"hand_started": hand_id, "button": session.button,
+                        "boards": [list(b) for b in feed.boards],
+                        "hand_kind": feed.hand_kind,
+                        "already_open": True}
+            self._force_close_hand(
+                table_id, table, feed,
+                reason="nueva mano sin cierre previo",
+                hand_id=feed.hand_id)
+            session = self._get_session(table)
         button = event.get("button")
         occupied = [s["seat"] for s in table["seats"] if s["kind"] != "empty"]
         if isinstance(button, bool) or not isinstance(button, int) \
@@ -2187,17 +2238,6 @@ class FeedHub:
             raise FeedError(
                 "ASIENTO_INVALIDO",
                 f"Botón inválido: {button!r} (asientos ocupados: {occupied}).")
-        session = self._get_session(table)
-        # Mano sin cerrar = mano ACTIVA con bote o acciones dentro.
-        # Tras un hand_end correcto la mano queda inactiva (su
-        # registro histórico sobrevive hasta la mano siguiente y NO
-        # bloquea: begin_hand lo limpia al repartir).
-        if session.hand_active and (session.pot_total > 0 or session.action_log):
-            raise FeedError(
-                "MANO_ACTIVA",
-                "La sesión aún guarda una mano sin cerrar (bote o "
-                "acciones pendientes): resincroniza con un «snapshot».",
-                status=409)
         # Asientos en 0 (Hugo, vivo 2026-12-03 — sustituye el
         # blindaje v2.2): un asiento ocupado con el stack vivo en 0
         # NO juega la mano (no recibe cartas; la sesión nunca le da
@@ -2509,30 +2549,43 @@ class FeedHub:
         self._require_hand(feed, event)
         session = self._get_session(table)
         winners = event.get("winners")
+        # Cierre inválido (vivo 2026-12-03, mesa 4): un hand_end con
+        # ganadores raros o bote en 0 se rechazaba y la mano quedaba
+        # abierta PARA SIEMPRE (cada mano nueva, MANO_ACTIVA). La
+        # mano terminó en la realidad: se cierra a la fuerza y se
+        # registra la anomalía; no se otorga bote. Los stacks se
+        # corrigen con el próximo snapshot/resync desde start_info.
+        problema = None
         if not isinstance(winners, list) or not winners \
                 or any(isinstance(w, bool) or not isinstance(w, int)
                        for w in winners):
-            raise FeedError(
-                "GANADORES_INVALIDOS",
-                "«hand_end» necesita «winners»: lista de asientos "
-                "ganadores (uno o varios; el bote se reparte).")
-        occupied = [s["seat"] for s in table["seats"] if s["kind"] != "empty"]
-        for w in winners:
-            if w not in occupied:
-                raise FeedError(
-                    "GANADORES_INVALIDOS",
-                    f"El ganador {w} no está sentado en la mesa.")
-        snap = {s["seat"]: s for s in session.snapshot()["seats"]}
-        for w in winners:
-            if snap[w]["folded"]:
-                raise FeedError(
-                    "GANADORES_INVALIDOS",
-                    f"El asiento {w} está foldeado: no puede ganar el bote.")
-        if session.pot_total <= 0:
-            raise FeedError(
-                "GANADORES_INVALIDOS",
-                "No hay bote que otorgar (el bote es 0): revisa los "
-                "posteos de la mano o resincroniza con un snapshot.")
+            problema = ("«hand_end» necesita «winners»: lista de "
+                        "asientos ganadores (uno o varios; el bote "
+                        "se reparte).")
+        else:
+            occupied = [s["seat"] for s in table["seats"]
+                        if s["kind"] != "empty"]
+            snap = {s["seat"]: s for s in session.snapshot()["seats"]}
+            for w in winners:
+                if w not in occupied:
+                    problema = (f"El ganador {w} no está sentado "
+                                "en la mesa.")
+                    break
+                if snap[w]["folded"]:
+                    problema = (f"El asiento {w} está foldeado: no "
+                                "puede ganar el bote.")
+                    break
+            if problema is None and session.pot_total <= 0:
+                problema = ("No hay bote que otorgar (el bote es 0): "
+                            "revisa los posteos de la mano o "
+                            "resincroniza con un snapshot.")
+        if problema is not None:
+            result = self._force_close_hand(
+                table_id, table, feed,
+                reason=f"hand_end inválido: {problema}",
+                hand_id=feed.hand_id)
+            result["winners_rechazados"] = winners
+            return result
         # Verificación por patrón (v2.5): la etiqueta contra el
         # patrón observado de la mano que cierra — alarma
         # visible en la foto y en la bitácora, nunca bloqueo.
@@ -2552,7 +2605,14 @@ class FeedHub:
         try:
             result = session.award_pot(winners)
         except TableSessionError as exc:
-            raise FeedError("GANADORES_INVALIDOS", str(exc)) from exc
+            # Igual que arriba: el reparto falló pero la mano
+            # terminó — se cierra a la fuerza, no se deja abierta.
+            forced = self._force_close_hand(
+                table_id, table, feed,
+                reason=f"reparto fallido: {exc}",
+                hand_id=feed.hand_id)
+            forced["winners_rechazados"] = winners
+            return forced
         _v, _hs, num_boards_end = self._table_variant(table)
         feed.phase = "idle"
         feed.hand_id = None
@@ -2608,9 +2668,14 @@ class FeedHub:
         hero_row = next(s for s in snap["seats"] if s["seat"] == target)
         limits = hero_row["limits"] or session.legal_limits(target)
         occupied = [s["seat"] for s in snap["seats"] if s["kind"] != "empty"]
+        # Rivales en la mano: solo asientos con fichas. Un asiento
+        # con 0 fichas (sentado sin confirmar, sin cartas — Hugo,
+        # vivo 2026-12-03 ~01:28 CST) está en el snapshot pero NO
+        # juega la mano: no cuenta como rival ni recibe turno.
         num_opponents = sum(
             1 for s in snap["seats"]
-            if s["kind"] != "empty" and s["seat"] != target and not s["folded"])
+            if s["kind"] != "empty" and s["seat"] != target
+            and not s["folded"] and (s.get("stack") or 0) > 0)
         ctx = session.decision_context(target)
         # Boards al cerebro (§12, punto 4): en doble board viajan
         # AMBOS boards por separado — (board1, board2) — y el
@@ -2890,9 +2955,12 @@ class FeedHub:
 
         occupied = [s["seat"] for s in snap["seats"]
                     if s["kind"] != "empty"]
+        # Rivales en la mano: solo asientos con fichas (igual que
+        # en PLO: el sentado sin confirmar, con 0 fichas, no cuenta).
         num_opponents = sum(
             1 for s in snap["seats"]
-            if s["kind"] == "rival" and not s["folded"])
+            if s["kind"] == "rival" and not s["folded"]
+            and (s.get("stack") or 0) > 0)
         dead_cards = tuple(
             c for h in partner_hands_list for c in h)
         gear_id = None
