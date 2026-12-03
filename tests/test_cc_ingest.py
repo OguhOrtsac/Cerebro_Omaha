@@ -17,6 +17,7 @@ flop lo abre el botón — así que el mock solo se usa en la prueba
 pura del traductor, con un apply falso que no valida turnos.
 """
 
+import contextlib
 import io
 import json
 import socket
@@ -314,6 +315,144 @@ class TestTraductorPuro(unittest.TestCase):
         self.assertEqual(len(translator.untranslated), 2)
 
 
+class TestHeroUidCero(unittest.TestCase):
+    """El veneno del primer Uuid 0 (cuadrilla H): Uuid es
+    gameData.uuid, que vale 0 hasta que el juego procesa su
+    UserLoginREQ, y el registro de ese mismo UserLoginREQ se manda
+    ANTES de extraer el uid. El traductor fijaba hero_uid con el
+    primer registro y nunca lo volvía a resolver: con Uuid 0 el
+    snapshot quedaba retenido para siempre con el tráfico
+    fluyendo (la app mandaba ~2,5 MB por el CC y cero mesas)."""
+
+    def _traductor(self):
+        aplicados = []
+
+        def falso_apply(device_id, event):
+            aplicados.append(event)
+            return {"ok": True, "applied": True, "table": 5,
+                    "letra": "A", "table_key": 101}
+
+        codec = load_card_map_text(json.dumps(
+            {"int_to_card": MAPA_PRUEBA}))
+        translator = CcTranslator(device_id="jugador1",
+                                  apply=falso_apply, card_codec=codec)
+        return translator, aplicados
+
+    def _mano_con_uuid_cero_al_principio(self):
+        """La secuencia real: el registro del propio UserLoginREQ
+        (saliente, ClientToServer) llega con Uuid 0, y los dos
+        registros siguientes también, antes de que el uid real
+        aparezca en el DealerInfoRSP."""
+        registros = mano_plo5_legal()
+        login = rec("login-0", "UserLoginREQ", {"uid": 1001},
+                    direction="ClientToServer")
+        login["Uuid"] = 0
+        secuencia = [login]
+        for i, registro in enumerate(registros):
+            copia = dict(registro)
+            if i < 2:
+                copia["Uuid"] = 0
+            secuencia.append(copia)
+        return secuencia
+
+    def test_primer_uuid_cero_no_envenena_el_snapshot(self):
+        translator, aplicados = self._traductor()
+        secuencia = self._mano_con_uuid_cero_al_principio()
+        translator.feed_packet(paquete_cspacket(secuencia[0]))
+        # El Uuid 0 no fija nada: hero_uid sigue sin resolver.
+        self.assertIsNone(translator.hero_uid)
+        translator.feed_packet(paquete_cspacket(secuencia[1]))
+        self.assertIsNone(translator.hero_uid)
+        translator.feed_packet(paquete_cspacket(secuencia[2]))
+        self.assertIsNone(translator.hero_uid)
+        self.assertFalse(translator.snapshot_sent)
+        # Con el Uuid real en el DealerInfoRSP, el héroe se fija y
+        # el snapshot sale: la mano completa fluye (21 eventos).
+        for registro in secuencia[3:]:
+            translator.feed_packet(paquete_cspacket(registro))
+        stats = translator.stats()
+        self.assertEqual(stats["hero_uid"], 1001, stats)
+        self.assertEqual(stats["sent"], 21, stats)
+        self.assertEqual(stats["sent_by_type"],
+                         {"snapshot": 1, "hand_start": 1, "hero_cards": 1,
+                          "action": 14, "board": 3, "hand_end": 1})
+        self.assertEqual(stats["letra"], "A")
+        self.assertEqual(translator.hero_seat, 1)
+        self.assertEqual(aplicados[0]["type"], "snapshot")
+
+    def test_snapshot_retenido_se_resuelve_por_isSeeCard(self):
+        translator, _ = self._traductor()
+        registros = mano_plo5_legal()
+        for registro in registros:
+            registro["Uuid"] = 0
+        # El héroe sentado ve sus cartas; los rivales no.
+        registros[1]["Json"]["seat"][0]["isSeeCard"] = True
+        for registro in registros:
+            translator.feed_packet(paquete_cspacket(registro))
+        stats = translator.stats()
+        self.assertEqual(stats["hero_uid"], 1001, stats)
+        self.assertEqual(stats["sent"], 21, stats)
+        self.assertEqual(stats["sent_by_type"].get("snapshot"), 1)
+        self.assertTrue(any("isSeeCard" in w
+                            for w in stats["warnings"]), stats)
+
+    def test_primer_uuid_erroneo_se_corrige_con_el_uuid_real(self):
+        # Un primer Uuid distinto de 0 pero que no es el uid de
+        # ningún asiento (p. ej. un id de sesión) tampoco debe
+        # envenenar: el siguiente Uuid real que coincida con un
+        # asiento sentado re-resuelve el héroe.
+        translator, _ = self._traductor()
+        registros = mano_plo5_legal()
+        registros[0]["Uuid"] = 99999
+        registros[1]["Uuid"] = 99999
+        for registro in registros:
+            translator.feed_packet(paquete_cspacket(registro))
+        stats = translator.stats()
+        self.assertEqual(stats["hero_uid"], 1001, stats)
+        self.assertEqual(stats["sent"], 21, stats)
+        self.assertTrue(any("re-resuelto por Uuid" in w
+                            for w in stats["warnings"]), stats)
+
+    def test_retencion_sin_heroe_deja_el_motivo_en_el_log(self):
+        translator, _ = self._traductor()
+        registros = mano_plo5_legal()
+        for registro in registros[:3]:
+            registro["Uuid"] = 0
+        salida = io.StringIO()
+        with contextlib.redirect_stdout(salida):
+            for registro in registros[:3]:
+                translator.feed_packet(paquete_cspacket(registro))
+            # Más TableStatus retenidos: el motivo se imprime una
+            # sola vez, no por paquete.
+            for _ in range(2):
+                translator.feed_packet(
+                    paquete_cspacket(registros[1]))
+        texto = salida.getvalue()
+        self.assertIsNone(translator.hero_uid)
+        self.assertFalse(translator.snapshot_sent)
+        self.assertIn("snapshot retenido", texto)
+        self.assertIn("hero_uid no resuelto", texto)
+        self.assertEqual(texto.count("snapshot retenido"), 1, texto)
+
+    def test_rechazo_del_receptor_deja_su_codigo_en_el_log(self):
+        def rechaza_todo(device_id, event):
+            return {"ok": False, "error": {
+                "code": "DESCRIPTOR_INVALIDO",
+                "message": "variante no soportada"}}
+
+        translator = CcTranslator(device_id="jugador1",
+                                  apply=rechaza_todo)
+        salida = io.StringIO()
+        with contextlib.redirect_stdout(salida):
+            for registro in mano_plo5_legal()[:3]:
+                translator.feed_packet(paquete_cspacket(registro))
+        texto = salida.getvalue()
+        self.assertEqual(translator.sent, 0)
+        self.assertIn("receptor rechazó", texto)
+        self.assertIn("DESCRIPTOR_INVALIDO", texto)
+        self.assertTrue(translator.untranslated)
+
+
 class TestIngestaServidor(unittest.TestCase):
     """El flujo completo por el camino interno del feed: CSPacket ->
     traductor -> resolutor de mesas dinámicas -> unión -> consejo ->
@@ -497,6 +636,32 @@ class TestIngestaServidor(unittest.TestCase):
         stats = feed_server._CC_TRANSLATORS["jugador1"].stats()
         self.assertEqual(stats["sent"], 21, stats)
         self.assertTrue(len(stats["untranslated"]) >= 3)
+
+    def test_primer_uuid_cero_no_tumba_la_mesa(self):
+        # Misma secuencia del envenenamiento del primer Uuid 0,
+        # pero de extremo a extremo: la mesa se crea (huella
+        # "101"), la letra es A y la mano completa fluye (21
+        # eventos, con consejo enviado al puente).
+        registros = mano_plo5_legal()
+        login = rec("login-0", "UserLoginREQ", {"uid": 1001},
+                    direction="ClientToServer")
+        login["Uuid"] = 0
+        secuencia = [login]
+        for i, registro in enumerate(registros):
+            copia = dict(registro)
+            if i < 2:
+                copia["Uuid"] = 0
+            secuencia.append(copia)
+        for registro in secuencia:
+            feed_server._cc_ingest_packet(
+                "jugador1", paquete_cspacket(registro))
+        translator = feed_server._CC_TRANSLATORS["jugador1"]
+        stats = translator.stats()
+        self.assertEqual(stats["hero_uid"], 1001, stats)
+        self.assertEqual(stats["sent"], 21, stats)
+        self.assertEqual(stats["letra"], "A")
+        self.assertIsNotNone(self._tabla_por_huella("101"))
+        self.assertTrue(self.bridge.sent)
 
 
 class TestPuenteRobusto(unittest.TestCase):

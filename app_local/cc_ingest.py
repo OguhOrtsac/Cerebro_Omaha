@@ -792,6 +792,14 @@ class CcTranslator:
         self.seq = 0
         # --- estado de mesa/mano (fuente PPP, no del contrato) ---
         self.hero_uid = None
+        # Último Uuid distinto de 0 visto (para re-resolver el héroe
+        # si el primer Uuid era 0 o no era el uid de ningún asiento).
+        self._last_uuid = None
+        # Claves de diagnóstico ya impresas en el journal (una vez
+        # por clave: el journal debe decir cuál es la causa sin
+        # ensuciarse por paquete; el detalle completo queda en
+        # self.untranslated / self.warnings, visibles en stats()).
+        self._logged_once = set()
         self.hero_seat = None
         self.hero_cards_sent = False
         self.room_info = None
@@ -852,18 +860,31 @@ class CcTranslator:
         registra y se descarta, sin romper nada."""
         self.counts["paquetes"] += 1
         if not isinstance(packet, dict):
+            self._log_once(
+                "cspacket_no_dict",
+                "CC ingest: CSPacket de %s sin JSON de tráfico "
+                "(no es un dict)" % self.device_id)
             self._register_untranslated({
                 "packet_id": None,
                 "reason": "CSPacket no es un dict"})
             return 0
         data = packet.get("data")
         if not isinstance(data, (bytes, bytearray)):
+            self._log_once(
+                "cspacket_sin_data",
+                "CC ingest: CSPacket de %s sin data (bytes) (tipo %s)"
+                % (self.device_id, packet.get("type")))
             self._register_untranslated({
                 "packet_id": packet.get("type"),
                 "reason": "CSPacket sin data (bytes)"})
             return 0
         raw = parse_traffic_json(bytes(data))
         if raw is None:
+            self._log_once(
+                "cspacket_sin_json_%s" % packet.get("type"),
+                "CC ingest: CSPacket de %s con data que no es JSON "
+                "de tráfico PPP (tipo %s)" % (self.device_id,
+                                              packet.get("type")))
             self._register_untranslated({
                 "packet_id": packet.get("type"),
                 "reason": "data del CSPacket no es JSON de tráfico "
@@ -881,9 +902,18 @@ class CcTranslator:
                 "reason": "registro no es un objeto JSON"})
             return 0
         self.counts["registros"] += 1
-        if self.hero_uid is None:
-            uid = raw.get("Uuid", raw.get("uuid"))
-            if isinstance(uid, int) and not isinstance(uid, bool):
+        # Uuid es gameData.uuid: vale 0 hasta que el juego procesa
+        # su UserLoginREQ, y el registro de ese mismo UserLoginREQ
+        # se manda ANTES de extraer el uid. Un Uuid 0 nunca es un
+        # héroe válido: se ignora como «aún no resuelto» (igual que
+        # ausente) para no envenenar el snapshot (ningún asiento
+        # tiene uid 0; con el 0 fijado, el snapshot quedaba retenido
+        # para siempre con el tráfico fluyendo).
+        uid = raw.get("Uuid", raw.get("uuid"))
+        if isinstance(uid, int) and not isinstance(uid, bool) \
+                and uid != 0:
+            self._last_uuid = uid
+            if self.hero_uid is None or self.hero_uid == 0:
                 self.hero_uid = uid
         record = _Record(raw, self._record_no)
         before = self.sent
@@ -911,6 +941,7 @@ class CcTranslator:
                 "warnings": list(self.warnings),
                 "codec_missing": sorted(self.codec.missing),
                 "hero_uid": self.hero_uid,
+                "last_uuid": self._last_uuid,
                 "hand_id": self.hand_id,
                 "snapshot_sent": self.snapshot_sent,
                 # Primer avistamiento (cerebro v2.13): lo que el
@@ -1000,7 +1031,23 @@ class CcTranslator:
             "reason": "receptor rechazó seq=%s (%s): %s"
                       % (ev.get("seq"), err.get("code"),
                          err.get("message"))})
+        self._log_once(
+            "receptor_rechaza_%s_%s" % (ev.get("type"),
+                                        err.get("code")),
+            "CC ingest: receptor rechazó %s seq=%s de %s (%s): %s"
+            % (ev.get("type"), ev.get("seq"), self.device_id,
+               err.get("code"), err.get("message")))
         return False
+
+    def _log_once(self, key, msg):
+        """Imprime msg en el journal una sola vez por clave: el
+        diagnóstico debe decir cuál es la causa sin ensuciar el
+        journal por paquete (el detalle completo de cada rechazo
+        queda en self.untranslated, visible en stats())."""
+        if key in self._logged_once:
+            return
+        self._logged_once.add(key)
+        print(msg, flush=True)
 
     def _register_untranslated(self, entry):
         """Un descarte: a la lista (capada a los últimos 50) y al
@@ -1171,6 +1218,60 @@ class CcTranslator:
                           "stack": stack})
         return seats
 
+    def _hero_seated(self):
+        """¿El hero_uid actual es el uid de algún asiento sentado?"""
+        if self.hero_uid is None or self.hero_uid == 0:
+            return False
+        ts = self.table_status or {}
+        for s in ts.get("seat") or []:
+            if not isinstance(s, dict):
+                continue
+            if (s.get("player") or {}).get("uid") == self.hero_uid:
+                return True
+        return False
+
+    def _resolve_hero(self):
+        """Re-resuelve hero_uid a partir de los asientos del
+        TableStatus actual. Solo antes del primer snapshot (nada
+        aguas abajo depende aún de hero_uid). Dos vías, en orden:
+        1. El último Uuid distinto de 0 visto, si es el uid de
+           exactamente un asiento sentado (cura el primer Uuid
+           que no era el uid del héroe).
+        2. El único asiento con isSeeCard true (solo el propio
+           jugador ve sus cartas). Esta vía solo se usa cuando
+           aún no hay ningún héroe candidato: en showdown las
+           cartas de otro jugador también pueden verse, así que
+           no debe reemplazar un hero_uid ya fijado.
+        Devuelve True si fijó hero_uid."""
+        ts = self.table_status or {}
+        uids = []
+        for s in ts.get("seat") or []:
+            if not isinstance(s, dict) or s.get("isEmpty"):
+                continue
+            uid = (s.get("player") or {}).get("uid")
+            if isinstance(uid, int) and not isinstance(uid, bool) \
+                    and uid != 0:
+                uids.append((uid, bool(s.get("isSeeCard"))))
+        if not uids:
+            return False
+        if self._last_uuid:
+            coinc = [uid for uid, _ in uids
+                     if uid == self._last_uuid]
+            if len(coinc) == 1:
+                self.hero_uid = coinc[0]
+                self._warn("hero_uid re-resuelto por Uuid (%s): el "
+                           "primer Uuid no coincidía con ningún "
+                           "asiento" % self.hero_uid)
+                return True
+        if self.hero_uid is None or self.hero_uid == 0:
+            visibles = [uid for uid, ve in uids if ve]
+            if len(visibles) == 1:
+                self.hero_uid = visibles[0]
+                self._warn("hero_uid re-resuelto por isSeeCard "
+                           "(uid=%s)" % self.hero_uid)
+                return True
+        return False
+
     def _ensure_snapshot(self, force=False):
         """Emite el snapshot (una sola vez) si ya hay RoomInfo +
         TableStatus.
@@ -1188,7 +1289,20 @@ class CcTranslator:
             return False
         if not force and self.dealer_info is None:
             return False
-        if self.hero_uid is None:
+        # El héroe se fija con el Uuid del primer registro; si ese
+        # Uuid era 0 (gameData.uuid aún no asignado) o no es el uid
+        # de ningún asiento, el snapshot quedaría retenido para
+        # siempre. Antes de retenerlo, re-resolverlo de los
+        # asientos (último Uuid visto que coincida con un asiento,
+        # o el único asiento con isSeeCard).
+        if not self._hero_seated():
+            self._resolve_hero()
+        if self.hero_uid is None or self.hero_uid == 0:
+            self._log_once(
+                "snapshot_retenido_sin_heroe",
+                "CC ingest: snapshot retenido de %s: hero_uid no "
+                "resuelto (ninguna línea trae 'Uuid' válido)"
+                % self.device_id)
             self._warn("snapshot retenido: hero_uid no resuelto "
                        "(ninguna línea trae 'Uuid')")
             return False
@@ -1196,6 +1310,13 @@ class CcTranslator:
         seats = self._build_seats()
         heroes = [s for s in seats if s["kind"] == "yo"]
         if len(heroes) != 1:
+            self._log_once(
+                "snapshot_retenido_sin_heroe_uid_%s" % self.hero_uid,
+                "CC ingest: snapshot retenido de %s: se esperaba "
+                "exactamente un héroe (uid=%s) en %s asientos, "
+                "llegaron %s"
+                % (self.device_id, self.hero_uid, len(seats),
+                   len(heroes)))
             self._warn("snapshot retenido: se esperaba exactamente un "
                        "héroe (uid=%s) en %s asientos, llegaron %s"
                        % (self.hero_uid, len(seats), len(heroes)))
