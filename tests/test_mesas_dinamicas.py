@@ -29,6 +29,8 @@ from feed_core import FeedHub  # noqa: E402
 from feed_union import (  # noqa: E402
     public_fingerprint,
     snapshot_is_roster_growth,
+    snapshot_is_roster_shrink,
+    snapshot_is_variant_promotion,
 )
 from gear_core import GearStore  # noqa: E402
 from mesas_dinamicas import (  # noqa: E402
@@ -323,6 +325,143 @@ class TestCrecimientoElenco(unittest.TestCase):
             "no-json", snapshot(seats=asientos(7))))
         self.assertFalse(snapshot_is_roster_growth(
             "", snapshot(seats=asientos(7))))
+
+
+class TestEncogimientoElenco(unittest.TestCase):
+    """La regla de encogimiento de la unión, pura: un snapshot
+    que SOLO QUITA asientos es un cambio de elenco, no una mala
+    lectura (simétrica al crecimiento, 2026-12-03, rama
+    standup-media-mano: el que se levantó en media mano ya no sale
+    en la mano siguiente)."""
+
+    def test_solo_quitar_asientos_es_encogimiento(self):
+        old = public_fingerprint(
+            snapshot(seats=asientos(5)))
+        self.assertTrue(snapshot_is_roster_shrink(
+            old, snapshot(seats=asientos(4))))
+
+    def test_quitar_con_stacks_movidos_sigue_siendo_encogimiento(self):
+        # Los stacks cambian durante el juego y NO se comparan.
+        old = public_fingerprint(snapshot(seats=asientos(5)))
+        seats = asientos(4)
+        seats[0]["stack"] = 1800.0
+        seats[3]["stack"] = 2600.0
+        self.assertTrue(snapshot_is_roster_shrink(
+            old, snapshot(seats=seats)))
+
+    def test_anadir_un_asiento_no_es_encogimiento(self):
+        old = public_fingerprint(snapshot(seats=asientos(5)))
+        self.assertFalse(snapshot_is_roster_shrink(
+            old, snapshot(seats=asientos(7))))
+
+    def test_cambiar_un_nombre_no_es_encogimiento(self):
+        old = public_fingerprint(snapshot(seats=asientos(5)))
+        seats = asientos(4)
+        seats[2]["name"] = "Otro"
+        self.assertFalse(snapshot_is_roster_shrink(
+            old, snapshot(seats=seats)))
+
+    def test_cambiar_el_descriptor_no_es_encogimiento(self):
+        old = public_fingerprint(snapshot(seats=asientos(5)))
+        self.assertFalse(snapshot_is_roster_shrink(
+            old, snapshot(seats=asientos(4), bb=40.0)))
+
+    def test_mismo_elenco_solo_stacks_no_es_encogimiento(self):
+        old = public_fingerprint(snapshot(seats=asientos(5)))
+        seats = asientos(5)
+        seats[0]["stack"] = 1500.0
+        self.assertFalse(snapshot_is_roster_shrink(
+            old, snapshot(seats=seats)))
+
+    def test_huella_rota_no_es_encogimiento(self):
+        self.assertFalse(snapshot_is_roster_shrink(
+            "no-json", snapshot(seats=asientos(4))))
+        self.assertFalse(snapshot_is_roster_shrink(
+            "", snapshot(seats=asientos(4))))
+
+
+class TestPromocionDobleBoard(unittest.TestCase):
+    """La promoción a doble board en la unión, pura: un snapshot
+    que declara la misma mesa en _DB (detección por second_board
+    en juego) se aplica, no es discrepancia pública."""
+
+    def _promo(self, **kw):
+        kw.setdefault("seats", asientos(5))
+        ev = snapshot(variant="PLO6", **kw)
+        ev["variant"] = "PLO6_DB"
+        ev["boards"] = 2
+        return ev
+
+    def test_plo6_a_db_es_promocion(self):
+        old = public_fingerprint(
+            snapshot(variant="PLO6", seats=asientos(5)))
+        self.assertTrue(snapshot_is_variant_promotion(
+            old, self._promo()))
+
+    def test_plo5_a_db_es_promocion(self):
+        old = public_fingerprint(
+            snapshot(variant="PLO5", seats=asientos(5)))
+        ev = snapshot(variant="PLO5", seats=asientos(5))
+        ev["variant"] = "PLO5_DB"
+        ev["boards"] = 2
+        self.assertTrue(snapshot_is_variant_promotion(old, ev))
+
+    def test_stacks_movidos_y_mano_distinta_siguen_siendo_promocion(self):
+        # Los stacks cambian durante el juego y la mano la trae el
+        # bloque hand de la promoción: no se comparan.
+        old = public_fingerprint(
+            snapshot(variant="PLO6", seats=asientos(5)))
+        ev = self._promo()
+        ev["seats"][0]["stack"] = 1800.0
+        ev["hand"] = {"hand_id": "x", "street": "preflop",
+                      "boards": [[], []]}
+        self.assertTrue(snapshot_is_variant_promotion(old, ev))
+
+    def test_bajada_db_a_sencilla_no_es_promocion(self):
+        old = public_fingerprint(
+            snapshot(variant="PLO6_DB", seats=asientos(5)))
+        ev = snapshot(variant="PLO6_DB", seats=asientos(5))
+        ev["variant"] = "PLO6"
+        ev["boards"] = 1
+        self.assertFalse(snapshot_is_variant_promotion(old, ev))
+
+    def test_cambio_de_variante_no_es_promocion(self):
+        old = public_fingerprint(
+            snapshot(variant="PLO5", seats=asientos(5)))
+        self.assertFalse(snapshot_is_variant_promotion(
+            old, self._promo()))
+
+    def test_mismo_boards_no_es_promocion(self):
+        old = public_fingerprint(
+            snapshot(variant="PLO6", seats=asientos(5)))
+        ev = self._promo()
+        ev["boards"] = 1
+        self.assertFalse(snapshot_is_variant_promotion(old, ev))
+
+    def test_cambiar_un_nombre_no_es_promocion(self):
+        old = public_fingerprint(
+            snapshot(variant="PLO6", seats=asientos(5)))
+        ev = self._promo()
+        ev["seats"][2]["name"] = "Otro"
+        self.assertFalse(snapshot_is_variant_promotion(old, ev))
+
+    def test_anadir_un_asiento_no_es_promocion(self):
+        old = public_fingerprint(
+            snapshot(variant="PLO6", seats=asientos(5)))
+        self.assertFalse(snapshot_is_variant_promotion(
+            old, self._promo(seats=asientos(6))))
+
+    def test_cambiar_la_ciega_no_es_promocion(self):
+        old = public_fingerprint(
+            snapshot(variant="PLO6", seats=asientos(5)))
+        self.assertFalse(snapshot_is_variant_promotion(
+            old, self._promo(bb=40.0)))
+
+    def test_huella_rota_no_es_promocion(self):
+        self.assertFalse(snapshot_is_variant_promotion(
+            "no-json", self._promo()))
+        self.assertFalse(snapshot_is_variant_promotion(
+            "", self._promo()))
 
 
 class TestMesasDinamicasServidor(unittest.TestCase):
@@ -793,9 +932,15 @@ class TestMesasDinamicasServidor(unittest.TestCase):
         self.assertTrue(payload.get("applied"), payload)
         self.assertEqual(self._tabla(table_id)["num_seats"], 7)
 
-    def test_quitar_un_asiento_sigue_siendo_alarma(self):
-        # Quitar un asiento NO es crecimiento: la parte pública
-        # ya aplicada manda y el snapshot no se aplica.
+    def test_quitar_un_asiento_entre_manos_si_se_aplica_y_encoge(self):
+        # Regla simétrica al crecimiento (2026-12-03, rama
+        # standup-media-mano, vivo mano #554): un snapshot
+        # posterior que SOLO QUITA asientos es un cambio de elenco,
+        # no una mala lectura: SE APLICA y la mesa ENCOGE (antes
+        # era alarma snapshot_publico_discrepa y la mesa se quedaba
+        # con el que se fue). Los stacks cambian durante el juego y
+        # no se comparan. El nº de asientos FÍSICOS no encoge: la
+        # mesa sigue en 5, solo quedan 4 ocupados.
         status, p1 = self._post(
             snapshot(table_key=556, num_seats=5, seats=asientos(5),
                      session="ses-c", seq=1), "jugador1")
@@ -805,9 +950,14 @@ class TestMesasDinamicasServidor(unittest.TestCase):
             snapshot(table_key=556, seats=asientos(4),
                      session="ses-c", seq=2), "jugador1")
         self.assertEqual(status, 200, p2)
-        self.assertFalse(p2.get("applied"), p2)
-        self.assertTrue(p2.get("union_discrepancy"), p2)
+        self.assertTrue(p2.get("applied"), p2)
+        self.assertFalse(p2.get("union_discrepancy"), p2)
+        self.assertTrue(
+            (p2.get("detail") or {}).get("roster_shrink"), p2)
         self.assertEqual(self._tabla(table_id)["num_seats"], 5)
+        ocupados = [s for s in self._tabla(table_id)["seats"]
+                    if s["kind"] != "empty"]
+        self.assertEqual(len(ocupados), 4)
 
     def test_cambiar_un_jugador_presente_sigue_siendo_alarma(self):
         # Cambiar el nombre de un asiento presente NO es
@@ -910,6 +1060,60 @@ class TestMesasDinamicasServidor(unittest.TestCase):
         self.assertTrue(
             (p3.get("detail") or {}).get("roster_growth"), p3)
         self.assertEqual(self._tabla(table_id)["num_seats"], 7)
+
+    def test_encogimiento_en_medio_de_mano_espera(self):
+        # El encogimiento tampoco rebobina la mano: si llega en
+        # medio de una mano, NO se aplica (alarma con
+        # roster_shrink_pending) y se aplica con el próximo
+        # snapshot entre manos.
+        status, p1 = self._post(
+            snapshot(table_key=561, num_seats=5, seats=asientos(5),
+                     session="ses-f", seq=1), "jugador1")
+        self.assertEqual(status, 200, p1)
+        table_id = p1["table"]
+
+        def ev(seq, **extra):
+            event = {"session": "ses-f", "seq": seq,
+                     "source_screen": "jugador1", "table": table_id}
+            event.update(extra)
+            return event
+
+        for event in (
+                ev(2, type="hand_start", hand_id="h-f", button=1,
+                   hand_kind="normal"),
+                ev(3, type="action", seat=2, action="post",
+                   amount=10.0),
+                ev(4, type="action", seat=3, action="post",
+                   amount=20.0)):
+            status, payload = self._post(event, "jugador1")
+            self.assertEqual(status, 200, payload)
+            self.assertTrue(payload.get("applied"), payload)
+        status, p2 = self._post(
+            snapshot(table_key=561, seats=asientos(4),
+                     session="ses-f", seq=5), "jugador1")
+        self.assertEqual(status, 200, p2)
+        self.assertFalse(p2.get("applied"), p2)
+        self.assertTrue(p2.get("union_discrepancy"), p2)
+        self.assertTrue(p2.get("roster_shrink_pending"), p2)
+        ocupados = [s for s in self._tabla(table_id)["seats"]
+                    if s["kind"] != "empty"]
+        self.assertEqual(len(ocupados), 5)
+        status, payload = self._post(
+            ev(6, type="hand_end", hand_id="h-f", winners=[1]),
+            "jugador1")
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("applied"), payload)
+        status, p3 = self._post(
+            snapshot(table_key=561, seats=asientos(4),
+                     session="ses-f", seq=7), "jugador1")
+        self.assertEqual(status, 200, p3)
+        self.assertTrue(p3.get("applied"), p3)
+        self.assertTrue(
+            (p3.get("detail") or {}).get("roster_shrink"), p3)
+        self.assertEqual(self._tabla(table_id)["num_seats"], 5)
+        ocupados = [s for s in self._tabla(table_id)["seats"]
+                    if s["kind"] != "empty"]
+        self.assertEqual(len(ocupados), 4)
 
     def test_asiento_8_se_rechaza(self):
         seats = asientos(7) + [{"seat": 8, "kind": "rival",

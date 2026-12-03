@@ -70,7 +70,10 @@ from collections import deque
 #: Tipos de evento PÚBLICOS de la mano: los reporta toda pantalla
 #: y se verifican en cruz. ``snapshot`` se contrasta aparte (por
 #: huella) y ``hero_cards`` es PRIVADO (solo lo ve su pantalla).
-PUBLIC_EVENT_TYPES = ("hand_start", "board", "action", "hand_end")
+#: ``seat_left`` también es público: toda pantalla ve al mismo
+#: jugador levantarse de la mesa.
+PUBLIC_EVENT_TYPES = ("hand_start", "board", "action", "hand_end",
+                      "seat_left")
 
 #: Votos que hacen mayoría cuando hay 3+ flujos (2 de 3).
 MAJORITY_VOTES = 2
@@ -173,10 +176,47 @@ def public_fingerprint(event: dict) -> str:
     elif etype == "hand_end":
         body = {"type": etype, "hand_id": event.get("hand_id"),
                 "winners": event.get("winners")}
+    elif etype == "seat_left":
+        # Sin esta rama, dos seat_left de asientos distintos darían
+        # la MISMA huella (solo el tipo) y la unión los tomaría por
+        # el mismo dato: el segundo se perdería como duplicado.
+        body = {"type": etype, "hand_id": event.get("hand_id"),
+                "seat": event.get("seat")}
     else:
         body = {"type": etype}
     return json.dumps(body, sort_keys=True, ensure_ascii=False,
                       default=str)
+
+
+def _snapshot_rosters(old_fingerprint, event):
+    """(old_seats, new_seats) de dos snapshots para las reglas de
+    cambio de elenco (crecer y encoger), o None si no se pueden
+    comparar: el descriptor (variant, boards, format, sb, bb y
+    special_hands) debe ser EL MISMO en ambos. Los asientos son
+    nº -> nombre (la identidad de un asiento es su nº + su
+    nombre); los stacks, la mano y el ``kind`` NO se comparan:
+    los stacks y la mano cambian durante el juego, y el ``kind``
+    es privado por pantalla (cada una llama «yo» a SU asiento)."""
+    try:
+        old = json.loads(old_fingerprint)
+        new = json.loads(public_fingerprint(event))
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return None
+    if old.get("type") != "snapshot" or new.get("type") != "snapshot":
+        return None
+    for field in ("variant", "boards", "format", "sb", "bb",
+                  "special_hands"):
+        if old.get(field) != new.get(field):
+            return None
+    old_seats = {row.get("seat"): row.get("name")
+                 for row in old.get("seats") or []
+                 if isinstance(row, dict)}
+    new_seats = {row.get("seat"): row.get("name")
+                 for row in new.get("seats") or []
+                 if isinstance(row, dict)}
+    return old_seats, new_seats
 
 
 def snapshot_is_roster_growth(old_fingerprint: str, event: dict) -> bool:
@@ -191,26 +231,78 @@ def snapshot_is_roster_growth(old_fingerprint: str, event: dict) -> bool:
     mesa crece en vez de alarmar.
 
     «Solo añadir» significa, con precisión:
-      * mismo descriptor: variant, boards, format, sb, bb y
-        special_hands idénticos;
+      * mismo descriptor (ver ``_snapshot_rosters``);
       * mismo elenco: cada asiento de la huella aplicada sigue
-        presente con el MISMO nombre (la identidad de un asiento
-        es su nº + su nombre);
+        presente con el MISMO nombre;
       * solo asientos NUEVOS añadidos: al menos uno más que
         antes, ninguno quitado, ningún nombre cambiado.
 
-    Lo que NO se compara (a propósito): los stacks y la mano.
-    La huella pública SÍ los incluye — los stacks van
-    normalizados y la mano trae su estado — pero cambian durante
-    el juego: un snapshot posterior a una mano tiene stacks
-    distintos aunque el elenco sea el mismo, y eso no es
-    crecimiento ni discrepancia. El ``kind`` tampoco se compara:
-    la huella lo excluye por diseño (cada pantalla llama «yo» a
-    SU asiento: es privado, no público).
-
     Cualquier otra diferencia — asiento quitado, nombre cambiado,
-    descriptor distinto — NO es crecimiento: sigue siendo alarma
-    (``snapshot_publico_discrepa``) como antes.
+    descriptor distinto — NO es crecimiento: un asiento quitado
+    es encogimiento (``snapshot_is_roster_shrink``); el resto
+    sigue siendo alarma (``snapshot_publico_discrepa``) como antes.
+    """
+    rosters = _snapshot_rosters(old_fingerprint, event)
+    if rosters is None:
+        return False
+    old_seats, new_seats = rosters
+    if len(new_seats) <= len(old_seats):
+        return False
+    for seat, name in old_seats.items():
+        if new_seats.get(seat) != name:
+            return False
+    return True
+
+
+def snapshot_is_roster_shrink(old_fingerprint: str, event: dict) -> bool:
+    """True si el snapshot SOLO QUITA asientos respecto a la huella
+    pública ya aplicada: un cambio de elenco, no una mala lectura
+    (regla simétrica al crecimiento, 2026-12-03, rama
+    standup-media-mano).
+
+    Vivo 2026-12-03, mano #554: un jugador se levanta en media
+    mano; entre manos el resync reemite el snapshot sin él. Sin
+    esta regla, la unión lo tomaba por discrepancia pública
+    (alarma ``snapshot_publico_discrepa``) y NO lo aplicaba: la
+    mesa seguía trayendo al que se fue en la mano siguiente. «Solo
+    quitar» significa, con precisión:
+      * mismo descriptor (ver ``_snapshot_rosters``);
+      * mismo elenco menos los que se fueron: cada asiento del
+        snapshot nuevo estaba en el aplicado con el MISMO nombre;
+      * al menos uno menos que antes, ninguno añadido, ningún
+        nombre cambiado.
+
+    Cualquier otra diferencia sigue siendo alarma, como antes.
+    """
+    rosters = _snapshot_rosters(old_fingerprint, event)
+    if rosters is None:
+        return False
+    old_seats, new_seats = rosters
+    if len(new_seats) >= len(old_seats):
+        return False
+    for seat, name in new_seats.items():
+        if old_seats.get(seat) != name:
+            return False
+    return True
+
+
+def snapshot_is_variant_promotion(old_fingerprint: str, event: dict) -> bool:
+    """True si el snapshot es una PROMOCIÓN a doble board respecto
+    a la huella pública ya aplicada: la mesa se declaró sencilla
+    (PLO5/PLO6, 1 board) y el snapshot declara la misma base en
+    _DB con 2 boards, con el mismo elenco y las mismas ciegas.
+
+    Es la detección en juego (second_board): el tráfico demostró
+    que la mesa es doble board y el alimentador re-emite el
+    snapshot como _DB. No es discrepancia: el descriptor cambia
+    SOLO en variant/boards (sencilla -> _DB), el elenco es el
+    mismo (mismos asientos y nombres; los stacks no se comparan:
+    cambian durante el juego) y la mano no se compara (el snapshot
+    de promoción trae el bloque hand que reconstruye la mano en
+    curso en la variante nueva).
+
+    Cualquier otro cambio — otra variante, asiento añadido o
+    quitado, nombre cambiado, ciegas distintas — NO es promoción.
     """
     try:
         old = json.loads(old_fingerprint)
@@ -221,8 +313,12 @@ def snapshot_is_roster_growth(old_fingerprint: str, event: dict) -> bool:
         return False
     if old.get("type") != "snapshot" or new.get("type") != "snapshot":
         return False
-    for field in ("variant", "boards", "format", "sb", "bb",
-                  "special_hands"):
+    if (old.get("variant"), new.get("variant")) not in (
+            ("PLO5", "PLO5_DB"), ("PLO6", "PLO6_DB")):
+        return False
+    if old.get("boards") != 1 or new.get("boards") != 2:
+        return False
+    for field in ("format", "sb", "bb", "special_hands"):
         if old.get(field) != new.get(field):
             return False
     old_seats = {row.get("seat"): row.get("name")
@@ -231,12 +327,7 @@ def snapshot_is_roster_growth(old_fingerprint: str, event: dict) -> bool:
     new_seats = {row.get("seat"): row.get("name")
                  for row in new.get("seats") or []
                  if isinstance(row, dict)}
-    if len(new_seats) <= len(old_seats):
-        return False
-    for seat, name in old_seats.items():
-        if new_seats.get(seat) != name:
-            return False
-    return True
+    return old_seats == new_seats
 
 
 class StreamState:

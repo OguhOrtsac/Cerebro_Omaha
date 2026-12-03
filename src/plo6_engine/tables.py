@@ -606,6 +606,30 @@ class TableStore:
         self._conn.commit()
         return self.get_table(table_id)
 
+    def set_variant(self, table_id: int, variant: str) -> dict:
+        """Fija la variante de la mesa (promoción a doble board):
+        la mesa se declaró sencilla y el tráfico demostró en juego
+        que es doble board (llegó un second_board); el snapshot
+        re-emitido la declara _DB y la mesa queda enrutada al
+        cerebro de doble board. Solo vale sencilla -> _DB (PLO5 ->
+        PLO5_DB, PLO6 -> PLO6_DB); cualquier otro cambio es un
+        error del llamador y no se aplica."""
+        table = self.get_table(table_id)
+        actual = table["variant"]
+        clean = _clean_variant(variant)
+        if (actual, clean) not in (("PLO5", "PLO5_DB"),
+                                    ("PLO6", "PLO6_DB")):
+            raise TableDataError(
+                f"Cambio de variante no permitido: {actual!r} -> "
+                f"{clean!r} (solo sencilla -> _DB en juego).")
+        self._conn.execute(
+            "UPDATE tables SET variant = ? WHERE id = ?",
+            (clean, table_id),
+        )
+        self._touch(table_id)
+        self._conn.commit()
+        return self.get_table(table_id)
+
     # -- lectura combinada --------------------------------------------------
     def counts(self, table_id: int) -> dict:
         """Conteos de la mesa: cuántos hay y quién es quién."""

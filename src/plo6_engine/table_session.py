@@ -578,6 +578,39 @@ class TableSession:
         self._advance_turn(seat)
         return {"action": "fold", "seat": seat, "amount": 0.0}
 
+    def stand_up(self, seat: int) -> dict:
+        """Un asiento se levanta en media mano: su mano muere y sale
+        de la rotación DE INMEDIATO, sin esperar su turno.
+
+        Vivo 2026-12-03, mano #554: un jugador se levantó durante
+        la mano y el cerebro siguió esperando su turno — el turno
+        del héroe no llegó nunca y el consejo murió. La diferencia
+        con :meth:`fold` es el turno: foldear avanza el turno
+        desde el asiento que foldea (porque ES su turno); aquí el
+        asiento puede NO ser el que está en turno, y mover el
+        turno entonces sería regalarle la acción a otro. Por eso
+        el turno solo avanza si el que se levanta ERA el asiento
+        en turno (entonces pasa al siguiente vivo, como un fold);
+        si no, el turno queda donde estaba. Las fichas que ya
+        puso en el bote se quedan (su ``street_bet`` sigue
+        contando en ``pot_total``); su stack restante se va con
+        él y no se toca. El botón no se mueve: en la calle
+        siguiente el primer actor se calcula tras el botón
+        saltando foldeados, como siempre.
+        """
+        self._require_active()
+        st = self._seat(seat)
+        if st.folded:
+            raise TableSessionError(
+                f"El asiento {seat} ya se había retirado en esta mano.")
+        st.folded = True
+        st.last_action = "Se levantó"
+        self._record(seat, "fold", "stand_up", 0.0)
+        if self.turn_seat == seat:
+            self.turn_seat = self._next_actor(seat)
+        return {"action": "stand_up", "seat": seat,
+                "turn_seat": self.turn_seat}
+
     def call(self, seat: int) -> dict:
         """Iguala: cobra el monto exacto por igualar (o all-in)."""
         self._require_active()

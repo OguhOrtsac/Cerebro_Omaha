@@ -216,6 +216,17 @@ def _set_big_blind(table_id, big_blind):
         store.close()
 
 
+def _set_variant(table_id, variant):
+    """Promoción a doble board en juego (detección por second_board):
+    la mesa se declaró sencilla y el snapshot re-emitido la declara
+    _DB; la mesa queda enrutada al cerebro de doble board."""
+    store = _open_store()
+    try:
+        store.set_variant(int(table_id), str(variant))
+    finally:
+        store.close()
+
+
 def _grow_table(table_id, num_seats):
     """Añade asientos vacíos a una mesa (mesas dinámicas, v2.13):
     la mesa crece cuando un snapshot trae un asiento más alto
@@ -269,11 +280,16 @@ _FEED = FeedHub(
     or (DATA_DIR / "feed_config.json"),
     log_path=os.environ.get("PLO6_FEED_LOG")
     or (DATA_DIR / "feed_bitacora.jsonl"),
+    # Historial de bugs y parones (docs/historial_bugs.md): una
+    # línea por incidente; sobrevive a reinicios y despliegues.
+    historial_path=os.environ.get("PLO6_FEED_HISTORIAL")
+    or (DATA_DIR / "historial_bugs.jsonl"),
     advice_sims=_clamp_int(os.environ.get("PLO6_FEED_ADVICE_SIMS"),
                            300, 50, 5000),
     hand_recorder=_RECORDER,
     gear_store=_GEARS,
     grow_table=_grow_table,
+    set_variant=_set_variant,
 )
 
 
@@ -780,7 +796,10 @@ def _start_cc(host):
         return None
     try:
         port = int(os.environ.get("CC_PORT", "19001"))
-        delay = int(os.environ.get("CC_ACTION_DELAY_MS", "800"))
+        delay_raw = os.environ.get("CC_ACTION_DELAY_MS", "").strip()
+        # Sin la variable: pausa aleatoria por decisión
+        # (decision_delay_ms); con ella, retardo fijo en ms.
+        delay = int(delay_raw) if delay_raw else None
         fuel = int(os.environ.get("CC_FUEL_COINS", "1000000"))
         _CC = CCBridge(host, port, fuel_coins=fuel,
                        action_delay_ms=delay)
@@ -820,6 +839,23 @@ def _cc_send_advice(table_id, screen, advice):
         return
     if _PANEL is None or not screen:
         return
+    # Números en pantalla: el consejo ya trae su
+    # ``display_factor`` cuando el snapshot lo declaró (lo pone
+    # feed_core al armar la decisión); si aún no lo trae, se
+    # completa aquí con el factor guardado de la mesa. El puente
+    # CC muestra la cantidad en unidad de pantalla y ejecuta en
+    # fichas del tráfico; sin factor en ningún lado, el mensaje
+    # cae a las fichas. Nunca se rompe el envío por esto.
+    if decision.get("display_factor") is None \
+            and decision.get("display_amount") is None:
+        try:
+            factor = _FEED.display_factor(int(table_id)) \
+                if _FEED is not None else None
+        except Exception:
+            factor = None
+        if factor is not None:
+            decision = dict(decision)
+            decision["display_factor"] = factor
     try:
         screen_seat = _screen_seats(table_id)
         hero_seat = advice.get("seat")
@@ -952,9 +988,20 @@ def _cc_ingest_packet(device_id, packet):
             _CC_INGEST_STATS["paquetes"] += 1
             translator = _CC_TRANSLATORS.get(device_id)
             if translator is None:
+                # Persistencia de mesas (app_local/estado_mesas.py):
+                # el estado de la mesa se guarda en
+                # data/estado_mesas.json y se restaura al arrancar,
+                # para que un reinicio del servicio no borre las
+                # mesas aprendidas ni pare el consejo. El archivo
+                # es compartido por todas las pantallas (una
+                # entrada por device_id); la ingesta corre bajo
+                # _LOCK, así que las escrituras no se pisan.
                 translator = CcTranslator(
                     device_id=device_id, apply=_cc_apply_event,
-                    card_codec=_cc_card_codec())
+                    card_codec=_cc_card_codec(),
+                    estado_path=DATA_DIR / "estado_mesas.json",
+                    historial_path=os.environ.get("PLO6_FEED_HISTORIAL")
+                    or (DATA_DIR / "historial_bugs.jsonl"))
                 _CC_TRANSLATORS[device_id] = translator
             translator.feed_packet(packet)
     except Exception as exc:

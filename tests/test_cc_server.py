@@ -6,6 +6,7 @@ servidor en vivo, sin red externa (todo en 127.0.0.1).
 """
 
 import json
+import random
 import socket
 import sys
 import time
@@ -17,6 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent
 
 from cc_server import (  # noqa: E402
     ACTION,
+    ACTION_DELAY_MAX_MS,
+    ACTION_DELAY_MIN_MS,
     CCBridge,
     CS_LOGIN,
     CS_PACKET,
@@ -27,12 +30,14 @@ from cc_server import (  # noqa: E402
     SC_LOGIN,
     SC_SETTINGS,
     _parse_protobuf,
+    decision_delay_ms,
     encode_cslogin,
     encode_scsettings,
     frame_package,
     parse_scaction,
     parse_settings_json,
     read_package,
+    screen_amount,
 )
 
 
@@ -319,6 +324,244 @@ class TestCCBridge(unittest.TestCase):
         self.assertEqual(seq, 7)
         self.assertEqual(zlib, 0)
         self.assertEqual(raw[22:], b"ABC")
+
+
+class TestDemoraPorDecision(unittest.TestCase):
+    """La pausa antes de ejecutar es aleatoria POR DECISIÓN
+    (ya no 800 ms fijos): un solo rango, 2000-6000 ms, para
+    TODAS las decisiones (sin distinción por acción). El
+    override explícito se respeta exacto."""
+
+    def setUp(self):
+        # Sin action_delay_ms: el puente usa la pausa
+        # aleatoria por decisión.
+        self.bridge = CCBridge("127.0.0.1", 0,
+                               fuel_coins=1_000_000)
+        self.bridge.start()
+        self.port = self.bridge._server.server_address[1]
+
+    def tearDown(self):
+        self.bridge.stop()
+
+    def _delay_enviado(self, action, amount=0.0, **kwargs):
+        """Manda una decisión a la APK simulada y devuelve
+        el ``delay`` del SCAction recibido."""
+        apk = MockApk(self.port)
+        try:
+            apk.login("jugador1")
+            sent = self.bridge.send_decision(
+                "jugador1", {"action": action, "amount": amount},
+                **kwargs)
+            self.assertTrue(sent)
+            pkg_type, data = apk.recv()
+            self.assertEqual(pkg_type, SC_ACTION)
+            return parse_scaction(data)["delay"]
+        finally:
+            apk.close()
+
+    def test_todas_en_rango_2_a_6_s_y_no_800(self):
+        for action in ("CALL", "CHECK", "RAISE", "BET", "FOLD"):
+            for _ in range(5):
+                delay = self._delay_enviado(action, 20.0)
+                self.assertGreaterEqual(
+                    delay, ACTION_DELAY_MIN_MS)
+                self.assertLessEqual(
+                    delay, ACTION_DELAY_MAX_MS)
+                self.assertNotEqual(delay, 800)
+
+    def test_fold_en_el_mismo_rango_que_las_demas(self):
+        # Sin distinción por acción: FOLD cae en el mismo
+        # rango 2000-6000 ms que CALL, CHECK, RAISE y BET.
+        for _ in range(10):
+            delay = self._delay_enviado("FOLD", 0.0)
+            self.assertGreaterEqual(
+                delay, ACTION_DELAY_MIN_MS)
+            self.assertLessEqual(
+                delay, ACTION_DELAY_MAX_MS)
+
+    def test_tope_nunca_por_encima(self):
+        rng = random.Random(20261203)
+        for action in ("CALL", "FOLD", "CHECK", "RAISE"):
+            for _ in range(500):
+                self.assertLessEqual(
+                    decision_delay_ms(action, rng),
+                    ACTION_DELAY_MAX_MS)
+        # Y por el puente de verdad, varias decisiones:
+        for _ in range(20):
+            delay = self._delay_enviado("FOLD", 0.0)
+            self.assertLessEqual(delay, ACTION_DELAY_MAX_MS)
+
+    def test_delay_por_defecto_no_es_fijo(self):
+        delays = [self._delay_enviado("CALL", 20.0)
+                  for _ in range(10)]
+        self.assertTrue(all(
+            ACTION_DELAY_MIN_MS <= d
+            <= ACTION_DELAY_MAX_MS for d in delays))
+        # Aleatorio de verdad: no sale siempre el mismo.
+        self.assertGreater(len(set(delays)), 1)
+
+    def test_override_explicito_se_respeta_exacto(self):
+        self.assertEqual(
+            self._delay_enviado("CALL", 20.0, delay_ms=123), 123)
+        self.assertEqual(
+            self._delay_enviado("FOLD", 0.0, delay_ms=0), 0)
+        self.assertEqual(
+            self._delay_enviado("RAISE", 40.0, delay_ms=8000),
+            8000)
+        # send_action también: su delay explícito no se toca.
+        apk = MockApk(self.port)
+        try:
+            apk.login("jugador1")
+            sent = self.bridge.send_action(
+                "jugador1", "CALL", 20.0, delay_ms=456)
+            self.assertTrue(sent)
+            pkg_type, data = apk.recv()
+            self.assertEqual(pkg_type, SC_ACTION)
+            self.assertEqual(parse_scaction(data)["delay"], 456)
+        finally:
+            apk.close()
+
+    def test_retardo_fijo_del_constructor_sigue(self):
+        bridge = CCBridge("127.0.0.1", 0, fuel_coins=1_000_000,
+                          action_delay_ms=800)
+        bridge.start()
+        try:
+            port = bridge._server.server_address[1]
+            apk = MockApk(port)
+            try:
+                apk.login("jugador1")
+                sent = bridge.send_decision(
+                    "jugador1", {"action": "CALL", "amount": 20.0})
+                self.assertTrue(sent)
+                pkg_type, data = apk.recv()
+                self.assertEqual(pkg_type, SC_ACTION)
+                self.assertEqual(parse_scaction(data)["delay"], 800)
+            finally:
+                apk.close()
+        finally:
+            bridge.stop()
+
+    def test_decision_delay_ms_sembrado_en_rangos(self):
+        rng = random.Random(7)
+        for _ in range(200):
+            delay = decision_delay_ms("CALL", rng)
+            self.assertGreaterEqual(
+                delay, ACTION_DELAY_MIN_MS)
+            self.assertLessEqual(
+                delay, ACTION_DELAY_MAX_MS)
+        for _ in range(200):
+            delay = decision_delay_ms("FOLD", rng)
+            self.assertGreaterEqual(
+                delay, ACTION_DELAY_MIN_MS)
+            self.assertLessEqual(
+                delay, ACTION_DELAY_MAX_MS)
+        # Minúsculas y acción desconocida caen en el mismo rango.
+        self.assertGreaterEqual(
+            decision_delay_ms("call", random.Random(1)),
+            ACTION_DELAY_MIN_MS)
+
+
+class TestNumerosEnPantalla(unittest.TestCase):
+    """El ``message`` del SCAction va en la unidad de la pantalla
+    y el ``amount`` sigue en fichas del tráfico.
+
+    Hugo ve en la pantalla otra escala que las fichas del tráfico
+    (CALL 8 fichas -> 0.28 en pantalla, factor 0.035): el overlay
+    debe mostrar los números de la pantalla, pero la APK sigue
+    poniendo la cantidad correcta en fichas. Sin factor, el
+    mensaje cae a las fichas del tráfico y el envío no se rompe.
+    La demora no se toca: el override explícito sigue exacto."""
+
+    def setUp(self):
+        self.bridge = CCBridge("127.0.0.1", 0,
+                               fuel_coins=1_000_000,
+                               action_delay_ms=800)
+        self.bridge.start()
+        self.port = self.bridge._server.server_address[1]
+
+    def tearDown(self):
+        self.bridge.stop()
+
+    def _accion_enviada(self, decision, **kwargs):
+        """Manda una decisión a la APK simulada y devuelve el
+        SCAction recibido, ya decodificado."""
+        apk = MockApk(self.port)
+        try:
+            apk.login("jugador1")
+            sent = self.bridge.send_decision(
+                "jugador1", decision, **kwargs)
+            self.assertTrue(sent)
+            pkg_type, data = apk.recv()
+            self.assertEqual(pkg_type, SC_ACTION)
+            return parse_scaction(data)
+        finally:
+            apk.close()
+
+    def test_call_8_con_factor_0035_muestra_028_y_ejecuta_8(self):
+        action = self._accion_enviada(
+            {"action": "CALL", "amount": 8.0, "display_factor": 0.035})
+        self.assertEqual(action["message"], "CALL 0.28")
+        self.assertAlmostEqual(action["amount"], 8.0, places=5)
+
+    def test_call_6_con_factor_0035_muestra_021(self):
+        action = self._accion_enviada(
+            {"action": "CALL", "amount": 6.0, "display_factor": 0.035})
+        self.assertEqual(action["message"], "CALL 0.21")
+        self.assertAlmostEqual(action["amount"], 6.0, places=5)
+
+    def test_factor_doble_003(self):
+        action = self._accion_enviada(
+            {"action": "CALL", "amount": 10.0, "display_factor": 0.03})
+        self.assertEqual(action["message"], "CALL 0.3")
+        self.assertAlmostEqual(action["amount"], 10.0, places=5)
+
+    def test_sin_factor_el_mensaje_cae_a_las_fichas(self):
+        action = self._accion_enviada(
+            {"action": "CALL", "amount": 8.0})
+        self.assertEqual(action["message"], "CALL 8")
+        self.assertAlmostEqual(action["amount"], 8.0, places=5)
+
+    def test_factor_invalido_cae_a_las_fichas(self):
+        for factor in (0, -0.035, "texto", None):
+            decision = {"action": "CALL", "amount": 8.0}
+            if factor is not None:
+                decision["display_factor"] = factor
+            action = self._accion_enviada(decision)
+            self.assertEqual(action["message"], "CALL 8")
+            self.assertAlmostEqual(action["amount"], 8.0, places=5)
+
+    def test_redondeo_a_2_decimales(self):
+        # 8 * 0.035 es 0.28000000000000002 en float: el mensaje
+        # no debe llevar esa cola.
+        self.assertEqual(
+            screen_amount(8.0, {"display_factor": 0.035}), 0.28)
+        # 3 * 0.035 es 0.10500000000000001: redondeado a 2
+        # decimales es 0.11, no 0.10500000000000001.
+        self.assertEqual(
+            screen_amount(3.0, {"display_factor": 0.035}), 0.11)
+        action = self._accion_enviada(
+            {"action": "CALL", "amount": 3.0, "display_factor": 0.035})
+        self.assertEqual(action["message"], "CALL 0.11")
+
+    def test_display_amount_explicito(self):
+        action = self._accion_enviada(
+            {"action": "CALL", "amount": 8.0, "display_amount": 0.5})
+        self.assertEqual(action["message"], "CALL 0.5")
+        self.assertAlmostEqual(action["amount"], 8.0, places=5)
+
+    def test_sin_monto_solo_la_accion(self):
+        action = self._accion_enviada(
+            {"action": "CHECK", "amount": 0.0, "display_factor": 0.035})
+        self.assertEqual(action["message"], "CHECK")
+        self.assertAlmostEqual(action["amount"], 0.0, places=5)
+
+    def test_override_de_demora_sigue_con_factor(self):
+        action = self._accion_enviada(
+            {"action": "CALL", "amount": 8.0, "display_factor": 0.035},
+            delay_ms=123)
+        self.assertEqual(action["delay"], 123)
+        self.assertEqual(action["message"], "CALL 0.28")
+        self.assertAlmostEqual(action["amount"], 8.0, places=5)
 
 
 if __name__ == "__main__":

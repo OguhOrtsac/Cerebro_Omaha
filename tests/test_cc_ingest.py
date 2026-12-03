@@ -42,6 +42,7 @@ from cc_ingest import (  # noqa: E402
     _game_mode_variant,
     carta_ppp_desde_codigo,
     descomponer_codigo_carta,
+    display_factor,
     load_card_map_text,
     parse_traffic_json,
 )
@@ -63,7 +64,7 @@ from feed_core import clip_raise_to_legal  # noqa: E402
 from feed_core import FeedHub  # noqa: E402
 from gear_core import GearStore  # noqa: E402
 from panel_core import PanelStore  # noqa: E402
-from plo6_engine.table_session import TableSession  # noqa: E402
+from plo6_engine.table_session import TableSession, TableSessionError  # noqa: E402
 from plo6_engine.tables import (  # noqa: E402
     TableStore,
     build_table_state,
@@ -357,6 +358,66 @@ class TestTraductorPuro(unittest.TestCase):
         self.assertEqual(aplicados, [])
         self.assertEqual(translator.sent, 0)
         self.assertEqual(len(translator.untranslated), 2)
+
+
+class TestFactorPantalla(unittest.TestCase):
+    """El factor de presentación por mesa (números en pantalla).
+
+    Factor = (RoundHint.blind / 100) / ciega chica en fichas:
+    PLO5 -> 0.035 (SB 2 fichas, RoundHint 7), doble -> 0.03
+    (SB 1, RoundHint 3). La ciega chica en fichas es la resuelta
+    de _ciegas — RoomInfo.blind cuando es la fuente, posteos o
+    cur_blind cuando el RoomInfo no llegó (vía por indicios); en
+    vivo coinciden. Sin RoundHint no hay factor: el mensaje del
+    consejo cae a las fichas del tráfico."""
+
+    def test_factor_plo5_0035(self):
+        self.assertAlmostEqual(display_factor(2, {"blind": 7}), 0.035)
+
+    def test_factor_doble_003(self):
+        self.assertAlmostEqual(display_factor(1, {"blind": 3}), 0.03)
+
+    def test_sin_hint_no_hay_factor(self):
+        self.assertIsNone(display_factor(2, None))
+        self.assertIsNone(display_factor(2, {}))
+        self.assertIsNone(display_factor(2, {"blind": None}))
+
+    def test_sin_ciega_en_fichas_no_hay_factor(self):
+        self.assertIsNone(display_factor(None, {"blind": 7}))
+        self.assertIsNone(display_factor(0, {"blind": 7}))
+        self.assertIsNone(display_factor(-2, {"blind": 7}))
+
+    def test_hint_sin_blind_o_cero_no_hay_factor(self):
+        self.assertIsNone(display_factor(2, {"blind": 0}))
+        self.assertIsNone(display_factor(2, {"blind": "siete"}))
+
+    def test_build_descriptor_lleva_el_factor(self):
+        translator = CcTranslator(
+            device_id="jugador1",
+            apply=lambda *a: {"ok": True})
+        translator.room_info = {
+            "roomid": 101, "gameMode": 10, "blind": 2,
+            "roomType": 1, "additionalBoard": 0,
+            "bombpotAdditionalBoard": 0, "bombpotType": 0}
+        translator._round_hint = {
+            "roomid": 101, "blind": 7,
+            "gameMode": "GAME_MODE_PLO_5_CARDS"}
+        desc = translator._build_descriptor()
+        self.assertEqual(desc["sb"], 2)
+        self.assertEqual(desc["bb"], 4)
+        self.assertAlmostEqual(desc["display_factor"], 0.035)
+
+    def test_build_descriptor_sin_hint_no_lleva_factor(self):
+        translator = CcTranslator(
+            device_id="jugador1",
+            apply=lambda *a: {"ok": True})
+        translator.room_info = {
+            "roomid": 101, "gameMode": 10, "blind": 2,
+            "roomType": 1, "additionalBoard": 0,
+            "bombpotAdditionalBoard": 0, "bombpotType": 0}
+        desc = translator._build_descriptor()
+        self.assertEqual(desc["sb"], 2)
+        self.assertNotIn("display_factor", desc)
 
 
 class TestMapeoPorContenido(unittest.TestCase):
@@ -838,11 +899,19 @@ class TestIngestaServidor(unittest.TestCase):
             finally:
                 s.close()
 
+        def set_variant(tid, variant):
+            s = TableStore(self.tables_path)
+            try:
+                s.set_variant(int(tid), str(variant))
+            finally:
+                s.close()
+
         self._feed = FeedHub(
             get_table=get_table, get_session=get_session,
             reset_session=reset_session, get_photo=get_photo,
             bump=bump, reseat=reseat, set_stacks=set_stacks,
             set_big_blind=set_big_blind, grow_table=grow_table,
+            set_variant=set_variant,
             advice_sims=50, config_path=None, log_path=None,
             hand_recorder=None, gear_store=GearStore(config_path=None))
         self.bridge = FakeBridge()
@@ -853,6 +922,11 @@ class TestIngestaServidor(unittest.TestCase):
                 "_GEARS": GearStore(config_path=None),
                 "_KEYS": {},
                 "_CC": self.bridge,
+                # Persistencia de mesas: el estado se guarda en
+                # data/estado_mesas.json; en pruebas va al tmp de
+                # cada test (si no, un test contaminaría al
+                # siguiente con la mesa guardada).
+                "DATA_DIR": tmp / "data",
         }.items():
             self._old[name] = getattr(feed_server, name)
             setattr(feed_server, name, value)
@@ -912,6 +986,35 @@ class TestIngestaServidor(unittest.TestCase):
             self.assertEqual(device_id, "jugador1")
             self.assertIn(decision["action"],
                           ("CHECK", "CALL", "BET", "RAISE", "FOLD"))
+
+    def test_factor_pantalla_viaja_del_snapshot_al_consejo(self):
+        # Mano PLO5 completa con RoundHint antes del DealerInfo:
+        # RoomInfo.blind=10 fichas y RoundHint.blind=35 -> factor
+        # (35/100)/10 = 0.035. El snapshot lo declara, el feed lo
+        # guarda en la mesa y cada consejo enviado por el CC lo
+        # lleva en su decisión (el puente lo usa solo para el
+        # message; el amount sigue en fichas del tráfico).
+        registros = mano_plo5_legal()
+        registros.insert(2, rec(
+            "cc-002b", "RoundHintMultipleTableRSP",
+            {"roomid": 101, "room_name": "Mesa CC 101", "blind": 35,
+             "seat_num": 6, "room_type": "OMAHA_ROOM",
+             "game_mode": "GAME_MODE_PLO_5_CARDS_CALLTIME"}))
+        for registro in registros:
+            feed_server._cc_ingest_packet(
+                "jugador1", paquete_cspacket(registro))
+        mesa = self._tabla_por_huella("101")
+        self.assertIsNotNone(mesa)
+        tid = int(mesa["id"])
+        self.assertAlmostEqual(self._feed.display_factor(tid), 0.035)
+        self.assertAlmostEqual(
+            self._feed.status(tid)["descriptor"]["display_factor"],
+            0.035)
+        self.assertTrue(self.bridge.sent,
+                        "el consejo debió llegar como SCAction")
+        for device_id, decision in self.bridge.sent:
+            self.assertEqual(device_id, "jugador1")
+            self.assertAlmostEqual(decision["display_factor"], 0.035)
 
     def test_snapshot_por_indicios_vivo_aceptado_por_receptor(self):
         # Vivo 2026-12-02/03, mesa 15084276, SIN RoomInfo ni
@@ -3398,12 +3501,15 @@ class TestDobleBoard(unittest.TestCase):
         snapshot = [e for e in aplicados if e["type"] == "snapshot"][0]
         self.assertEqual(snapshot["variant"], "PLO6_DB")
 
-    def test_entrada_perdida_curblind_respalda_y_second_board_se_salta(
-            self):
-        # Sin EnterRoomRSP: la mesa se arma por indicios (variante
-        # PLO6, ciega del cur_blind de la bomba) pero el segundo
-        # board NO se emite: el snapshot declaró sencilla y el
-        # receptor rechazaría el evento de 2 boards (NUMERO_CARTAS).
+    def test_entrada_perdida_second_board_reenruta_a_doble(self):
+        # Sin EnterRoomRSP: la mesa se arma por indicios como PLO6
+        # de un board (variante PLO6, ciega del cur_blind de la
+        # bomba) — sin señal de doble board no se supone _DB. Pero
+        # al llegar el segundo board en el flop, la mesa se DETECTA
+        # doble en juego: el snapshot se RE-EMITE como PLO6_DB (con
+        # el bloque hand que conserva la mano: preflop, boards
+        # vacíos, cartas del héroe) y el board de 2 se emite (no se
+        # descarta como antes).
         aplicados = []
         tr = self._traductor(aplicados)
         tr.feed_packet(paquete_cspacket(self._rec_doble(
@@ -3422,21 +3528,37 @@ class TestDobleBoard(unittest.TestCase):
         tr.feed_packet(paquete_cspacket(self._rec_doble(
             "doble-bomba", "BombPotStartBRC", self._bomb_321())))
         self.assertTrue(tr.snapshot_sent)
-        snapshot = [e for e in aplicados if e["type"] == "snapshot"][0]
-        self.assertEqual(snapshot["variant"], "PLO6")
-        self.assertEqual(snapshot["boards"], 1)
-        self.assertEqual(snapshot["sb"], 1)
-        self.assertEqual(snapshot["bb"], 2)
+        snapshots = [e for e in aplicados if e["type"] == "snapshot"]
+        self.assertEqual(len(snapshots), 1)
+        self.assertEqual(snapshots[0]["variant"], "PLO6")
+        self.assertEqual(snapshots[0]["boards"], 1)
+        self.assertEqual(snapshots[0]["sb"], 1)
+        self.assertEqual(snapshots[0]["bb"], 2)
         self.assertTrue(tr.hand_active)
         tr.feed_packet(paquete_cspacket(self._rec_doble(
             "doble-flop", "RoundStartBRC",
             {"stage": "ROUND_FLOP", "board": [515, 263, 514],
              "second_board": [1036, 772, 266]})))
+        snapshots = [e for e in aplicados if e["type"] == "snapshot"]
+        self.assertEqual(len(snapshots), 2, aplicados)
+        self.assertEqual(snapshots[1]["variant"], "PLO6_DB")
+        self.assertEqual(snapshots[1]["boards"], 2)
+        # La mano se conserva en el snapshot re-emitido.
+        mano = snapshots[1]["hand"]
+        self.assertEqual(mano["hand_id"], self.GAMEID_321)
+        self.assertEqual(mano["street"], "preflop")
+        self.assertEqual(mano["boards"], [[], []])
+        self.assertEqual(mano["known_cards"], {"3": [
+            "Kh", "9d", "Qd", "5h", "7s", "3s"]})
+        boards = [e for e in aplicados if e["type"] == "board"]
         self.assertEqual(
-            [e for e in aplicados if e["type"] == "board"], [])
-        self.assertTrue(any(
+            [(e["street"], e["boards"]) for e in boards],
+            [("flop", [["3c", "7d", "2c"], ["Qs", "4h", "Td"]])])
+        self.assertFalse(any(
             "segundo board" in u["reason"]
             for u in tr.stats()["untranslated"]))
+        # Los snapshots siguientes ya declaran _DB (marca en juego).
+        self.assertTrue(tr._doble_board_confirmado())
 
     def test_plo6_sencilla_sigue_plo6(self):
         # Regresión: sin additionalBoard, la mesa es PLO6 de un
@@ -3509,6 +3631,667 @@ class TestDobleBoardServidor(TestIngestaServidor):
         self.assertEqual(mesa["big_blind"], 2.0)
         self.assertEqual(mesa["num_seats"], 5)
         self.assertEqual(translator.table, int(mesa["id"]))
+
+    def test_entrada_perdida_reenruta_a_doble_y_aconseja(self):
+        # Sin EnterRoomRSP (tras un reinicio): la mesa se arma PLO6
+        # sencilla por indicios; el flop trae el segundo board ->
+        # el snapshot se re-emite como PLO6_DB (la mano se conserva
+        # con su bloque hand) y el board de 2 se aplica; con el
+        # héroe primero en el turn, el consejo fluye con 2 boards
+        # como SCAction al jugador2.
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        feed = lambda p: feed_server._cc_ingest_packet("jugador2", p)
+        rec = TestDobleBoard._rec_doble
+        feed(paquete_cspacket(rec(
+            "doble-sit", "SitDownBRC",
+            TestDobleBoard._sit_down_heroe())))
+        feed(paquete_cspacket(rec(
+            "doble-dealer-parcial", "DealerInfoRSP",
+            TestDobleBoard._dealer_321(completo=False))))
+        dealer = dict(TestDobleBoard._dealer_321(completo=True))
+        dealer["dealer"] = 1  # botón 2: el héroe (asiento 3) actúa
+        # primero postflop.
+        feed(paquete_cspacket(rec(
+            "doble-dealer", "DealerInfoRSP", dealer)))
+        feed(paquete_cspacket(rec(
+            "doble-hint", "RoundHintMultipleTableRSP",
+            TestDobleBoard._round_hint_doble())))
+        feed(paquete_cspacket(rec(
+            "doble-bomba", "BombPotStartBRC",
+            TestDobleBoard._bomb_321())))
+        mesa = self._tabla_por_huella("15101584")
+        self.assertIsNotNone(mesa)
+        self.assertEqual(mesa["variant"], "PLO6")
+        # Ante de la bomba (10 por asiento, en orden de turno desde
+        # el héroe): sin bote el cerebro no decide.
+        stacks = {0: 993, 1: 293, 2: 290, 3: 154, 4: 700}
+        for seatid in (2, 3, 4, 0, 1):
+            feed(paquete_cspacket(rec(
+                "doble-ante-%s" % seatid, "ActionBRC",
+                {"seatid": seatid, "actionType": 8, "chips": 10,
+                 "handChips": stacks[seatid] - 10})))
+        feed(paquete_cspacket(rec(
+            "doble-flop", "RoundStartBRC",
+            {"stage": "ROUND_FLOP", "board": [515, 263, 514],
+             "second_board": [1036, 772, 266]})))
+        mesa = self._tabla_por_huella("15101584")
+        self.assertEqual(mesa["variant"], "PLO6_DB")
+        translator = feed_server._CC_TRANSLATORS["jugador2"]
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"]["snapshot"], 2, stats)
+        self.assertEqual(stats["sent_by_type"]["board"], 1, stats)
+        self.assertEqual(
+            [u["reason"] for u in stats["untranslated"]
+             if "segundo board" in u["reason"]], [])
+        # El consejo fluye con 2 boards: SCAction al jugador2.
+        self.assertTrue(self.bridge.sent,
+                        "el consejo debió llegar como SCAction")
+        for device_id, decision in self.bridge.sent:
+            self.assertEqual(device_id, "jugador2")
+            self.assertIn(decision["action"],
+                          ("CHECK", "CALL", "BET", "RAISE", "FOLD"))
+        feed(paquete_cspacket(rec(
+            "doble-turn", "RoundStartBRC",
+            {"stage": "ROUND_TURN", "board": [519],
+             "second_board": [774]})))
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"]["board"], 2, stats)
+
+
+class TestDobleFlopTurn(unittest.TestCase):
+    """Detección/enrutado a doble board + aceptación robusta del
+    board y avance de calle (arreglos (d) y (e)).
+
+    (d) Detección: additionalBoard=1 -> PLO6_DB desde el primer
+    snapshot; sin señal, PLO6 queda sencilla; si llega un
+    second_board en juego, el snapshot se re-emite como _DB y el
+    board de 2 se acepta. (e) El flop no se rechaza aunque la línea
+    base ya lo trajera, el flop partido se completa y el turn tras
+    un flop perdido reconstruye el flop desde el acumulado."""
+
+    ROOM_PLO5 = {
+        "roomid": 15090001, "roomName": "PL5 100BB",
+        "blind": 2, "ante": 0, "minBuyin": 200, "seatNum": 5,
+        "roomType": 1, "gameMode": 10, "roomMode": 3,
+        "bombpotType": 0, "cycleBombpotHands": 10,
+        "cycleBombpotSeconds": 0, "handsToBombpot": 10,
+        "isInBombpot": False, "additionalBoard": 0,
+        "bombpotAdditionalBoard": 0, "minBombTimes": 2,
+        "maxBombTimes": 5, "clubid": 1612287,
+        "clubName": "ADMIN PPSR", "defaultBuyin": 200,
+        "maxBuyin": 800}
+
+    GAMEID_PLO5 = "261203063141-15090001-0000001-1"
+    GAMEID_PLO5_2 = "261203063141-15090001-0000002-1"
+
+    @classmethod
+    def _dealer_plo5(cls, gameid=None):
+        return {"start_info": [dict(s) for s in
+                               TestDobleBoard.START_INFO_321],
+                "gameid": gameid or cls.GAMEID_PLO5,
+                "is_in_squid_round": False,
+                "dealer": 0, "small_blind": 1, "big_blind": 2}
+
+    @classmethod
+    def _hint_plo5(cls):
+        return {"roomid": 15090001, "room_name": "PL5 100BB",
+                "blind": 2, "ante": 0, "seat_num": 5,
+                "room_type": "OMAHA_ROOM",
+                "game_mode": "GAME_MODE_PLO_5_CARDS",
+                "clubid": 1612287, "club_name": "ADMIN PPSR",
+                "room_mode": "ROOM_MODE_CLUB"}
+
+    @classmethod
+    def _cartas_heroe_plo5(cls):
+        # Kh 9d Qd 5h 7s (códigos del mapa en vivo).
+        return {"card1": 781, "card2": 265, "card3": 268,
+                "card4": 773, "card5": 1031, "canViewHand": True}
+
+    @classmethod
+    def _flujo_plo5(cls, feed, *, room=None, dealer=None):
+        """Mesa PLO5 sencilla hasta mano abierta y cartas del héroe
+        (sin acciones: el board se puede emitir sin ellas)."""
+        feed(paquete_cspacket(TestDobleBoard._enter_room(
+            "plo5-entra", dict(room or cls.ROOM_PLO5))))
+        feed(paquete_cspacket(TestDobleBoard._rec_doble(
+            "plo5-sit", "SitDownBRC",
+            TestDobleBoard._sit_down_heroe())))
+        feed(paquete_cspacket(TestDobleBoard._rec_doble(
+            "plo5-dealer", "DealerInfoRSP",
+            dealer or cls._dealer_plo5())))
+        feed(paquete_cspacket(TestDobleBoard._rec_doble(
+            "plo5-hint", "RoundHintMultipleTableRSP",
+            cls._hint_plo5())))
+        feed(paquete_cspacket(TestDobleBoard._rec_doble(
+            "plo5-cartas", "HandCardRSP", cls._cartas_heroe_plo5())))
+
+    def _traductor(self, aplicados):
+        def falso_apply(device_id, event):
+            aplicados.append(event)
+            return {"ok": True, "applied": True, "table": 5,
+                    "letra": "A", "table_key": 15090001}
+
+        return CcTranslator(device_id="jugador2", apply=falso_apply)
+
+    def _ronda(self, tr, pid, stage, board, second=None):
+        js = {"stage": stage, "board": list(board)}
+        if second is not None:
+            js["second_board"] = list(second)
+        tr.feed_packet(paquete_cspacket(TestDobleBoard._rec_doble(
+            pid, "RoundStartBRC", js)))
+
+    def test_plo5_second_board_promociona_en_juego(self):
+        aplicados = []
+        tr = self._traductor(aplicados)
+        self._flujo_plo5(tr.feed_packet)
+        self.assertTrue(tr.snapshot_sent)
+        snapshot = [e for e in aplicados if e["type"] == "snapshot"][0]
+        self.assertEqual(snapshot["variant"], "PLO5")
+        self.assertEqual(snapshot["boards"], 1)
+        self._ronda(tr, "plo5-flop", "ROUND_FLOP",
+                    [515, 263, 514], second=[1036, 772, 266])
+        snapshots = [e for e in aplicados if e["type"] == "snapshot"]
+        self.assertEqual(len(snapshots), 2, aplicados)
+        self.assertEqual(snapshots[1]["variant"], "PLO5_DB")
+        self.assertEqual(snapshots[1]["boards"], 2)
+        mano = snapshots[1]["hand"]
+        self.assertEqual(mano["hand_id"], self.GAMEID_PLO5)
+        self.assertEqual(mano["street"], "preflop")
+        self.assertEqual(mano["boards"], [[], []])
+        boards = [e for e in aplicados if e["type"] == "board"]
+        self.assertEqual(
+            [(e["street"], e["boards"]) for e in boards],
+            [("flop", [["3c", "7d", "2c"], ["Qs", "4h", "Td"]])])
+
+    def test_flop_envenenado_por_preflop_se_acepta(self):
+        # Vivo 2026-12-03: un RoundStartBRC de preflop que ya trae
+        # el flop sembraba la línea base con sus 3 cartas y el flop
+        # se rechazaba como inconsistente (0 cartas nuevas). Ahora
+        # el flop se acepta por posición (la lista acumulada trae
+        # las 3 de la calle).
+        aplicados = []
+        tr = self._traductor(aplicados)
+        self._flujo_plo5(tr.feed_packet)
+        self._ronda(tr, "plo5-pre", "ROUND_PRE_FLOP", [515, 263, 514])
+        self._ronda(tr, "plo5-flop", "ROUND_FLOP", [515, 263, 514])
+        boards = [e for e in aplicados if e["type"] == "board"]
+        self.assertEqual(
+            [(e["street"], e["cards"]) for e in boards],
+            [("flop", ["3c", "7d", "2c"])])
+
+    def test_flop_partido_en_dos_mensajes(self):
+        # El flop llega partido: [F1, F2] y luego solo [F3]. El
+        # parcial se guarda y el segundo mensaje completa la calle:
+        # UN solo evento de flop con las 3 cartas.
+        aplicados = []
+        tr = self._traductor(aplicados)
+        self._flujo_plo5(tr.feed_packet)
+        self._ronda(tr, "plo5-flop-a", "ROUND_FLOP", [515, 263])
+        self.assertEqual(
+            [e for e in aplicados if e["type"] == "board"], [])
+        self._ronda(tr, "plo5-flop-b", "ROUND_FLOP", [514])
+        boards = [e for e in aplicados if e["type"] == "board"]
+        self.assertEqual(
+            [(e["street"], e["cards"]) for e in boards],
+            [("flop", ["3c", "7d", "2c"])])
+        # Y con el segundo mensaje acumulado entero, igual: uno solo.
+        aplicados2 = []
+        tr2 = self._traductor(aplicados2)
+        self._flujo_plo5(tr2.feed_packet)
+        self._ronda(tr2, "plo5-flop-a", "ROUND_FLOP", [515, 263])
+        self._ronda(tr2, "plo5-flop-b", "ROUND_FLOP", [515, 263, 514])
+        boards2 = [e for e in aplicados2 if e["type"] == "board"]
+        self.assertEqual(len(boards2), 1)
+        self.assertEqual(boards2[0]["cards"], ["3c", "7d", "2c"])
+
+    def test_turn_tras_flop_perdido_acumulado(self):
+        # El flop no llega, pero el turn trae el board ACUMULADO
+        # (las 3 del flop + la del turn): el flop se reconstruye
+        # del prefijo y luego se emite el turn. La calle avanza.
+        aplicados = []
+        tr = self._traductor(aplicados)
+        self._flujo_plo5(tr.feed_packet)
+        self._ronda(tr, "plo5-turn", "ROUND_TURN", [515, 263, 514, 519])
+        boards = [e for e in aplicados if e["type"] == "board"]
+        self.assertEqual(
+            [(e["street"], e["cards"]) for e in boards],
+            [("flop", ["3c", "7d", "2c"]), ("turn", ["7c"])])
+
+    def test_turn_tras_flop_perdido_solo_nuevo_se_salta(self):
+        # El turn trae SOLO su carta nueva: no hay de dónde sacar
+        # el flop (no se inventa) y el mensaje se salta con
+        # diagnóstico, sin tumbar la mano.
+        aplicados = []
+        tr = self._traductor(aplicados)
+        self._flujo_plo5(tr.feed_packet)
+        self._ronda(tr, "plo5-turn", "ROUND_TURN", [519])
+        self.assertEqual(
+            [e for e in aplicados if e["type"] == "board"], [])
+        self.assertTrue(any(
+            "perdida" in u["reason"]
+            for u in tr.stats()["untranslated"]))
+
+    def test_flop_comparte_carta_con_mano_anterior(self):
+        # La línea base del board se limpia al cerrar la mano: un
+        # flop que comparte una carta con el river de la mano
+        # anterior se emite (antes, el diff daba 2 cartas nuevas
+        # y se rechazaba como inconsistente).
+        aplicados = []
+        tr = self._traductor(aplicados)
+        self._flujo_plo5(tr.feed_packet)
+        self._ronda(tr, "h1-flop", "ROUND_FLOP", [515, 263, 514])
+        self._ronda(tr, "h1-turn", "ROUND_TURN",
+                    [515, 263, 514, 519])
+        self._ronda(tr, "h1-river", "ROUND_RIVER",
+                    [515, 263, 514, 519, 520])
+        tr.feed_packet(paquete_cspacket(TestDobleBoard._rec_doble(
+            "h1-winner", "WinnerRSP",
+            {"winner": [{"seatid": 2, "uid": 14070811}]})))
+        self.assertFalse(tr.hand_active)
+        tr.feed_packet(paquete_cspacket(TestDobleBoard._rec_doble(
+            "h2-dealer", "DealerInfoRSP",
+            self._dealer_plo5(gameid=self.GAMEID_PLO5_2))))
+        self.assertTrue(tr.hand_active)
+        # Flop de la mano 2 con el 8c (520), carta del river anterior.
+        self._ronda(tr, "h2-flop", "ROUND_FLOP", [520, 521, 522])
+        boards = [e for e in aplicados if e["type"] == "board"]
+        self.assertEqual(boards[-1]["street"], "flop")
+        self.assertEqual(boards[-1]["cards"], ["8c", "9c", "Tc"])
+
+    def test_bomba_flop_partido_y_turn_sigue(self):
+        # Mano bomba (PLO6_DB): el flop llega partido en los dos
+        # boards ([F1, F2]/[G1, G2] y luego [F3]/[G3]) y el turn
+        # sigue. El flop de la bomba se acepta (un solo evento con
+        # las 3 + 3) y la calle avanza al turn.
+        aplicados = []
+        tr = TestDobleBoard()._traductor(aplicados)
+        feed = tr.feed_packet
+        feed(paquete_cspacket(TestDobleBoard._enter_room(
+            "doble-entra", dict(TestDobleBoard.ROOM_DOBLE))))
+        feed(paquete_cspacket(TestDobleBoard._rec_doble(
+            "doble-sit", "SitDownBRC",
+            TestDobleBoard._sit_down_heroe())))
+        feed(paquete_cspacket(TestDobleBoard._rec_doble(
+            "doble-dealer-parcial", "DealerInfoRSP",
+            TestDobleBoard._dealer_321(completo=False))))
+        feed(paquete_cspacket(TestDobleBoard._rec_doble(
+            "doble-dealer", "DealerInfoRSP",
+            TestDobleBoard._dealer_321(completo=True))))
+        feed(paquete_cspacket(TestDobleBoard._rec_doble(
+            "doble-hint", "RoundHintMultipleTableRSP",
+            TestDobleBoard._round_hint_doble())))
+        feed(paquete_cspacket(TestDobleBoard._rec_doble(
+            "doble-bomba", "BombPotStartBRC",
+            TestDobleBoard._bomb_321())))
+        self.assertTrue(tr.hand_active)
+        feed(paquete_cspacket(TestDobleBoard._rec_doble(
+            "doble-flop-a", "RoundStartBRC",
+            {"stage": "ROUND_FLOP", "board": [515, 263],
+             "second_board": [1036, 772]})))
+        self.assertEqual(
+            [e for e in aplicados if e["type"] == "board"], [])
+        feed(paquete_cspacket(TestDobleBoard._rec_doble(
+            "doble-flop-b", "RoundStartBRC",
+            {"stage": "ROUND_FLOP", "board": [514],
+             "second_board": [266]})))
+        boards = [e for e in aplicados if e["type"] == "board"]
+        self.assertEqual(
+            [(e["street"], e["boards"]) for e in boards],
+            [("flop", [["3c", "7d", "2c"], ["Qs", "4h", "Td"]])])
+        feed(paquete_cspacket(TestDobleBoard._rec_doble(
+            "doble-turn", "RoundStartBRC",
+            {"stage": "ROUND_TURN", "board": [519],
+             "second_board": [774]})))
+        boards = [e for e in aplicados if e["type"] == "board"]
+        self.assertEqual(
+            [(e["street"], e["boards"]) for e in boards],
+            [("flop", [["3c", "7d", "2c"], ["Qs", "4h", "Td"]]),
+             ("turn", [["7c"], ["6h"]])])
+
+    def test_diff_board_posicional(self):
+        # Unidad: la lista acumulada reconoce la calle por posición
+        # aunque sus cartas ya estuvieran vistas en la línea base.
+        tr = self._traductor([])
+        self.assertEqual(
+            tr._diff_board([515, 263, 514], [515, 263, 514], "flop"),
+            [515, 263, 514])
+        self.assertEqual(
+            tr._diff_board([515, 263, 514, 519], [515, 263, 514],
+                           "turn"),
+            [519])
+        self.assertEqual(
+            tr._diff_board([519], [515, 263, 514], "turn"), [519])
+        self.assertIsNone(
+            tr._diff_board([515, 263], [515, 263, 514], "flop"))
+
+
+class TestStandUpSesion(unittest.TestCase):
+    """TableSession.stand_up: un asiento se levanta en media mano
+    (vivo 2026-12-03, mano #554). Sale de la rotación DE INMEDIATO
+    sin tocar bote, calle ni apuestas; el turno solo avanza si era
+    él quien estaba en turno."""
+
+    def _mesa(self):
+        """Mesa PLO5 de 6 asientos, mano abierta con botón en 4 y
+        ciegas posteadas (SB 5, BB 6): turno en el héroe (1)."""
+        table = {"id": 1, "variant": "PLO5", "big_blind": 1.0,
+                 "num_seats": 6,
+                 "seats": [{"seat": i,
+                            "kind": "yo" if i == 1 else "rival",
+                            "name": "Hero" if i == 1 else "Rival%d" % i,
+                            "stack_bb": 100.0} for i in range(1, 7)]}
+        session = TableSession(table)
+        session.begin_hand(button=4)
+        session.post(5, 0.5)
+        session.post(6, 1.0)
+        return session
+
+    def test_stand_up_del_asiento_en_turno_avanza_el_turno(self):
+        session = self._mesa()
+        self.assertEqual(session.turn_seat, 1)
+        resultado = session.stand_up(1)
+        self.assertEqual(resultado["turn_seat"], 2)
+        self.assertEqual(session.turn_seat, 2)
+        self.assertTrue(session.snapshot()["seats"][0]["folded"])
+        # Bote, apuesta y calle intactos: las ciegas siguen en el bote.
+        self.assertEqual(session.pot_total, 1.5)
+        self.assertEqual(session.current_bet, 1.0)
+        self.assertEqual(session.street_index, 0)
+        # La mano sigue: el siguiente actúa normal.
+        session.call(2)
+        self.assertEqual(session.turn_seat, 3)
+
+    def test_stand_up_fuera_de_turno_no_mueve_el_turno(self):
+        session = self._mesa()
+        # El botón (4) se levanta cuando el turno es del héroe (1):
+        # un fold crudo movería el turno al 5; aquí se queda en 1.
+        resultado = session.stand_up(4)
+        self.assertEqual(resultado["turn_seat"], 1)
+        self.assertEqual(session.turn_seat, 1)
+        self.assertTrue(session.snapshot()["seats"][3]["folded"])
+        session.call(1)
+        self.assertEqual(session.turn_seat, 2)
+        session.call(2)
+        self.assertEqual(session.turn_seat, 3)
+        session.call(3)
+        # El turno salta el 4 foldeado y cae en la SB (5).
+        self.assertEqual(session.turn_seat, 5)
+
+    def test_stand_up_no_toca_calle_ni_bote_en_calle_postflop(self):
+        session = self._mesa()
+        session.call(1)
+        session.call(2)
+        session.call(3)
+        session.call(4)
+        session.call(5)
+        session.call(6)
+        session.next_street()
+        self.assertEqual(session.street_index, 1)
+        self.assertEqual(session.pot_total, 6.0)
+        self.assertEqual(session.turn_seat, 5)
+        session.stand_up(5)
+        self.assertEqual(session.turn_seat, 6)
+        self.assertEqual(session.street_index, 1)
+        self.assertEqual(session.pot_total, 6.0)
+        self.assertEqual(session.current_bet, 0.0)
+
+    def test_stand_up_doble_y_en_asiento_vacio_falla(self):
+        session = self._mesa()
+        session.stand_up(4)
+        with self.assertRaises(TableSessionError):
+            session.stand_up(4)
+        with self.assertRaises(TableSessionError):
+            session.stand_up(9)
+
+
+class TestStandUpMediaMano(TestIngestaServidor):
+    """Jugador que se levanta en media mano (vivo 2026-12-03, mano
+    #554: Breveraise se levantó y el cerebro dejó de aconsejar
+    porque siguió esperando su turno).
+
+    StandUpBRC / OtherLeaveRoomBRC sacan el asiento de la rotación
+    DE INMEDIATO (evento ``seat_left`` del contrato), sin esperar
+    su turno y sin tocar bote, calle ni apuestas; la mano siguiente
+    se arma sin él (el resync entre manos ya no lo repone en 0).
+    La apertura es la de la vía por indicios (mesa 15084276):
+    botón 4, SB 5, BB 6, héroe en el 1; el asiento que se levanta
+    es el 3 (seatid 2, uid 1003)."""
+
+    CHIPS = [560, 134, 5244, 3690, 536, 5154]
+    GAMEID_1 = "261202202334-15084276-0000471-1"
+    GAMEID_2 = "261202202334-15084276-0000472-1"
+
+    def _accion(self, prefijo, seatid, tipo, chips, hand_chips=None):
+        js = {"seatid": seatid, "actionType": tipo, "chips": chips}
+        if hand_chips is not None:
+            js["handChips"] = hand_chips
+        return rec(prefijo, "ActionBRC", js)
+
+    def _alimentar(self, registros):
+        for registro in registros:
+            feed_server._cc_ingest_packet(
+                "jugador1", paquete_cspacket(registro))
+
+    def _traductor_y_mesa(self):
+        translator = feed_server._CC_TRANSLATORS["jugador1"]
+        return translator, translator.table
+
+    def _turno(self):
+        _translator, table_id = self._traductor_y_mesa()
+        return self._sessions[int(table_id)].turn_seat
+
+    def _sin_rechazos_de_turno(self, stats):
+        self.assertFalse(any(
+            "FUERA_DE_TURNO" in u["reason"]
+            or "ASIENTO_FOLDEADO" in u["reason"]
+            for u in stats["untranslated"]), stats)
+
+    def _cierre_mano_1(self, prefijo):
+        # Bote preflop 20 (SB 2 + BB 4 + 4 calls de 4 + SB 2): se lo
+        # lleva la BB (seatid 5). El current_profit vuelve a sembrar
+        # el roster con TODOS los asientos, incluido el que se fue:
+        # el resync de la mano siguiente no puede fiarse del roster.
+        profit = [{"seatid": i, "uid": 1001 + i, "current_profit": 0}
+                  for i in range(6)]
+        return [rec(prefijo, "WinnerRSP",
+                    {"winner": [{"seatid": 5, "uid": 1006,
+                                 "chips": 20}],
+                     "current_profit": profit})]
+
+    def test_standup_le_salta_el_turno_y_el_heroe_sigue_aconsejado(self):
+        # El asiento 3 se levanta preflop cuando ES su turno: el
+        # turno salta al botón (4) y la mano sigue hasta el flop;
+        # el héroe vuelve a recibir consejo después del levantón.
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        self._alimentar(self._apertura_pista(
+            self.GAMEID_1, list(self.CHIPS), prefijo="a"))
+        self.assertEqual(self._turno(), 1)
+        self._alimentar([
+            self._accion("a-c0", 0, "ACTION_CALL", 4, 556),
+            self._accion("a-c1", 1, "ACTION_CALL", 4, 130),
+        ])
+        self.assertEqual(self._turno(), 3)
+        consejos_antes = len(self.bridge.sent)
+        self._alimentar([rec("a-up", "StandUpBRC", {"seatid": 2})])
+        translator, _table_id = self._traductor_y_mesa()
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("seat_left"), 1,
+                         stats)
+        self.assertEqual(self._turno(), 4, stats)
+        self._alimentar([
+            self._accion("a-c3", 3, "ACTION_CALL", 4, 3686),
+            self._accion("a-c4", 4, "ACTION_CALL", 2, 532),
+            self._accion("a-c5", 5, "ACTION_CHECK", 0),
+            rec("a-flop", "RoundStartBRC",
+                {"stage": 2, "board": [770, 1029, 1034],
+                 "cur_blind": 4, "secondBoard": []}),
+            self._accion("a-f4", 4, "ACTION_CHECK", 0),
+            self._accion("a-f5", 5, "ACTION_CHECK", 0),
+            self._accion("a-f0", 0, "ACTION_CHECK", 0),
+        ] + self._cierre_mano_1("a-win"))
+        stats = translator.stats()
+        self._sin_rechazos_de_turno(stats)
+        self.assertEqual(stats["sent_by_type"].get("hand_end"), 1, stats)
+        self.assertEqual(
+            self._feed.status(translator.table)["phase"], "idle")
+        self.assertGreater(len(self.bridge.sent), consejos_antes, stats)
+
+    def test_leave_por_uid_no_mueve_el_turno_de_otro(self):
+        # El mismo levantamiento por OtherLeaveRoomBRC (por uid),
+        # pero cuando NO es su turno: el turno se queda en la BB
+        # (6) y la mano sigue. Un fold crudo aquí movería el turno
+        # al asiento tras el que se fue.
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        apertura = self._apertura_pista(
+            self.GAMEID_1, list(self.CHIPS), prefijo="b")
+        # La apertura trae [win, dealer parcial, dealer, hint, rs,
+        # hc, post SB, post BB, notify]: se alimenta hasta el posteo
+        # de la SB (turno en la BB) y ahí se va el asiento 3.
+        self._alimentar(apertura[:7])
+        self.assertEqual(self._turno(), 6)
+        self._alimentar([rec("b-leave", "OtherLeaveRoomBRC",
+                             {"uid": 1003})])
+        translator, _table_id = self._traductor_y_mesa()
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("seat_left"), 1,
+                         stats)
+        self.assertEqual(self._turno(), 6, stats)
+        consejos_antes = len(self.bridge.sent)
+        self._alimentar(apertura[7:] + [
+            self._accion("b-c0", 0, "ACTION_CALL", 4, 556),
+            self._accion("b-c1", 1, "ACTION_CALL", 4, 130),
+            self._accion("b-c3", 3, "ACTION_CALL", 4, 3686),
+            self._accion("b-c4", 4, "ACTION_CALL", 2, 532),
+            self._accion("b-c5", 5, "ACTION_CHECK", 0),
+        ] + self._cierre_mano_1("b-win"))
+        stats = translator.stats()
+        self._sin_rechazos_de_turno(stats)
+        self.assertEqual(stats["sent_by_type"].get("hand_end"), 1, stats)
+        self.assertGreater(len(self.bridge.sent), consejos_antes, stats)
+
+    def test_standup_tras_fold_no_repite_la_salida(self):
+        # El asiento 3 foldea y LUEGO se levanta: el seat_left llega
+        # igual, pero el receptor lo aplica como no-op (ya estaba
+        # retirado) y el turno no se mueve del botón (4).
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        self._alimentar(self._apertura_pista(
+            self.GAMEID_1, list(self.CHIPS), prefijo="f"))
+        self._alimentar([
+            self._accion("f-c0", 0, "ACTION_CALL", 4, 556),
+            self._accion("f-c1", 1, "ACTION_CALL", 4, 130),
+            self._accion("f-f2", 2, "ACTION_FOLD", 0),
+        ])
+        self.assertEqual(self._turno(), 4)
+        self._alimentar([rec("f-up", "StandUpBRC", {"seatid": 2})])
+        translator, _table_id = self._traductor_y_mesa()
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("seat_left"), 1,
+                         stats)
+        self.assertEqual(self._turno(), 4, stats)
+        self._alimentar([
+            self._accion("f-c3", 3, "ACTION_CALL", 4, 3686),
+            self._accion("f-c4", 4, "ACTION_CALL", 2, 532),
+            self._accion("f-c5", 5, "ACTION_CHECK", 0),
+        ] + self._cierre_mano_1("f-win"))
+        stats = translator.stats()
+        self._sin_rechazos_de_turno(stats)
+        self.assertEqual(stats["sent_by_type"].get("hand_end"), 1, stats)
+
+    def test_la_mano_siguiente_no_trae_al_que_se_fue(self):
+        # La mano 1 se juega con el levantón del asiento 3 y se
+        # cierra; la mano 2 trae start_info SIN el seatid 2. El
+        # resync entre manos reemite el snapshot con 5 asientos
+        # (sin el 3) y la mano 2 se abre y el héroe vuelve a actuar.
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        self._alimentar(self._apertura_pista(
+            self.GAMEID_1, list(self.CHIPS), prefijo="c"))
+        self._alimentar([
+            self._accion("c-c0", 0, "ACTION_CALL", 4, 556),
+            self._accion("c-c1", 1, "ACTION_CALL", 4, 130),
+            rec("c-up", "StandUpBRC", {"seatid": 2}),
+            self._accion("c-c3", 3, "ACTION_CALL", 4, 3686),
+            self._accion("c-c4", 4, "ACTION_CALL", 2, 532),
+            self._accion("c-c5", 5, "ACTION_CHECK", 0),
+        ] + self._cierre_mano_1("c-win"))
+        translator, table_id = self._traductor_y_mesa()
+        stats = translator.stats()
+        self._sin_rechazos_de_turno(stats)
+        start_info_2 = [{"seatid": i, "chips": c, "isInGame": True}
+                        for i, c in [(0, 556), (1, 130), (3, 3686),
+                                     (4, 532), (5, 5166)]]
+        hint = {"roomtype": 24, "blind": 7, "ante": 0,
+                "roomid": 15084276, "room_name": "PLO5 100BB",
+                "seat_num": 6, "room_mode": "ROOM_MODE_CLUB",
+                "room_type": "OMAHA_ROOM",
+                "game_mode": "GAME_MODE_PLO_5_CARDS"}
+        self._alimentar([
+            rec("m2-dp", "DealerInfoRSP",
+                {"start_info": [dict(s) for s in start_info_2],
+                 "gameid": self.GAMEID_2, "is_in_squid_round": False}),
+            rec("m2-d", "DealerInfoRSP",
+                {"start_info": [dict(s) for s in start_info_2],
+                 "gameid": self.GAMEID_2, "is_in_squid_round": False,
+                 "dealer": 3, "small_blind": 4, "big_blind": 5}),
+            rec("m2-hint", "RoundHintMultipleTableRSP", dict(hint)),
+            rec("m2-rs", "RoundStartBRC",
+                {"stage": "ROUND_PRE_FLOP", "cur_blind": 2}),
+            rec("m2-hc", "HandCardRSP",
+                {"card1": 262, "card2": 774, "card3": 515,
+                 "card4": 516, "card5": 523, "canViewHand": True}),
+            self._accion("m2-sb", 4, "ACTION_SB", 2, 530),
+            self._accion("m2-bb", 5, "ACTION_BB", 4, 5162),
+            rec("m2-n", "ActionNotifyBRC",
+                {"seatid": 0, "call_need_chips": 4,
+                 "min_chipin": 4, "max_chipin": 500}),
+            self._accion("m2-c0", 0, "ACTION_CALL", 4, 552),
+        ])
+        stats = translator.stats()
+        self._sin_rechazos_de_turno(stats)
+        # El resync reemitió el snapshot entre manos (2 en total).
+        self.assertEqual(stats["sent_by_type"].get("snapshot"), 2,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hand_start"), 2,
+                         stats)
+        asientos = {s["seat"] for s in translator.snapshot_seats}
+        self.assertEqual(asientos, {1, 2, 4, 5, 6}, stats)
+        # El elenco de la mesa en el programa tampoco lo trae.
+        mesa = self._tabla_por_huella("15084276")
+        ocupados = {s["seat"] for s in mesa["seats"]
+                    if s["kind"] != "empty"}
+        self.assertEqual(ocupados, {1, 2, 4, 5, 6}, stats)
+        # Tras el call del héroe en la mano 2, el turno es el 2.
+        self.assertEqual(self._turno(), 2, stats)
+
+    def test_seat_left_sin_mano_es_noop_en_vez_de_rechazo(self):
+        # El seat_left llega tarde (la mano ya cerró): se aplica
+        # como no-op, no se rechaza SIN_MANO. Y un asiento que no
+        # está ocupado sí se rechaza ASIENTO_INVALIDO.
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        self._alimentar(self._apertura_pista(
+            self.GAMEID_1, list(self.CHIPS), prefijo="d"))
+        self._alimentar(self._cierre_mano_1("d-win"))
+        translator, table_id = self._traductor_y_mesa()
+        feed = self._feed._feed(int(table_id))
+        status, payload = self._feed.apply_event({
+            "table": int(table_id), "session": feed.session_id,
+            "seq": feed.last_seq + 1, "type": "seat_left",
+            "hand_id": self.GAMEID_1, "seat": 3})
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"], payload)
+        self.assertTrue(payload["detail"].get("ya_cerrada"), payload)
+        status, payload = self._feed.apply_event({
+            "table": int(table_id), "session": feed.session_id,
+            "seq": feed.last_seq + 1, "type": "seat_left",
+            "hand_id": self.GAMEID_1, "seat": 9})
+        self.assertEqual(status, 400, payload)
+        self.assertEqual(payload["error"]["code"], "ASIENTO_INVALIDO",
+                         payload)
 
 
 if __name__ == "__main__":

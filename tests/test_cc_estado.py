@@ -451,6 +451,11 @@ class TestContadoresIngesta(unittest.TestCase):
                 "_GEARS": GearStore(config_path=None),
                 "_KEYS": {},
                 "_CC": None,
+                # Persistencia de mesas: el estado se guarda en
+                # data/estado_mesas.json; en pruebas va al tmp de
+                # cada test (si no, un test contaminaría al
+                # siguiente con la mesa guardada).
+                "DATA_DIR": tmp / "data",
         }.items():
             self._old[name] = getattr(feed_server, name)
             setattr(feed_server, name, value)
@@ -745,6 +750,11 @@ class TestEndpointCcEstado(unittest.TestCase):
                     "admin_password_hash": hash_password(
                         "secreto-admin"),
                 },
+                # Persistencia de mesas: el estado se guarda en
+                # data/estado_mesas.json; en pruebas va al tmp de
+                # cada test (si no, un test contaminaría al
+                # siguiente con la mesa guardada).
+                "DATA_DIR": tmp / "data",
         }.items():
             self._old[name] = getattr(feed_server, name)
             setattr(feed_server, name, value)

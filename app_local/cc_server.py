@@ -72,6 +72,7 @@ from __future__ import annotations
 from collections import deque
 import copy
 import json
+import random
 import socket
 import socketserver
 import struct
@@ -111,7 +112,76 @@ _HEADER_SIZE = _HEADER.size
 
 DEFAULT_PORT = 19001
 DEFAULT_FUEL_COINS = 1_000_000  # Alto a propósito: sin etiqueta «LB».
-DEFAULT_ACTION_DELAY_MS = 800  # El overlay se ve antes de ejecutar.
+
+# Pausa de meditación antes de ejecutar el SCAction (ms):
+# aleatoria POR DECISIÓN, para que el overlay se vea antes
+# de ejecutar y la jugada no salga instantánea. Un solo
+# rango, 2000-6000 ms, para TODAS las decisiones (sin
+# distinción por acción): el retraso VARIABLE enmascara el
+# motivo ante los rivales (no saben si se tarda por duda o
+# por buena mano); la decisión en sí no cambia, solo el
+# momento de la acción. El SCAction se manda DE INMEDIATO
+# cuando la decisión está tomada — el texto llega rápido —
+# y el campo delay retrasa solo el CLIC en semi/automático;
+# en MANUAL el consejo llega sin retraso y Hugo decide si
+# lo sigue. Tope 6000 ms: no se pudo confirmar el
+# temporizador de turno del juego en el código — CALLTIME es
+# solo el tipo 28 del protocolo CC y ``calltimeMinutes`` la
+# duración configurada de la mesa, no una cuenta atrás en
+# vivo del turno en curso — así que el tope queda en 6000 ms
+# y no en 8000. El viejo ``DEFAULT_ACTION_DELAY_MS = 800``
+# fijo se eliminó: ya no hay un retardo único por defecto.
+ACTION_DELAY_MIN_MS = 2000
+ACTION_DELAY_MAX_MS = 6000
+
+
+def screen_amount(amount: float, decision: dict) -> float | None:
+    """Cantidad en UNIDAD DE PANTALLA para el ``message`` del
+    SCAction, o None si no hay con qué convertirla.
+
+    El consejo trae el ``amount`` en fichas del tráfico y, si la
+    mesa lo declaró, ``display_factor`` (unidad de pantalla por
+    ficha: PLO5 0.035, doble 0.03) o la cantidad ya convertida
+    en ``display_amount``. La mostrada se redondea a 2
+    decimales (sin redondeo, el float deja «0.28000000000000002»).
+    SOLO presentación: el ``amount`` de ejecución no se toca.
+    Sin factor ni cantidad de pantalla, o con amount 0, None:
+    el mensaje cae a las fichas del tráfico (o a la acción sola)."""
+    if not isinstance(decision, dict):
+        return None
+    shown = decision.get("display_amount")
+    if shown is not None:
+        try:
+            shown = float(shown)
+        except (TypeError, ValueError):
+            return None
+        if shown <= 0:
+            return None
+        return round(shown, 2)
+    factor = decision.get("display_factor")
+    try:
+        factor = float(factor)
+    except (TypeError, ValueError):
+        return None
+    if factor <= 0 or not amount:
+        return None
+    return round(float(amount) * factor, 2)
+
+
+def decision_delay_ms(action: str,
+                      rng: random.Random | None = None) -> int:
+    """Pausa aleatoria (ms) antes de ejecutar una decisión.
+
+    Un solo rango, 2000-6000 ms, para TODAS las acciones;
+    nunca por encima del tope de 6000 ms. ``rng`` solo
+    existe para semillar la prueba; sin él se usa el
+    generador global de ``random``. Un retardo explícito del
+    llamador (parámetro ``delay_ms`` de
+    ``send_decision``/``send_action``) no pasa por aquí: se
+    usa tal cual, sin aleatoriedad ni tope.
+    """
+    rand = rng if rng is not None else random
+    return rand.randint(ACTION_DELAY_MIN_MS, ACTION_DELAY_MAX_MS)
 
 
 # ---------------------------------------------------------------------
@@ -465,12 +535,17 @@ class CCBridge:
     def __init__(self, host: str = "0.0.0.0",
                  port: int = DEFAULT_PORT, *,
                  fuel_coins: int = DEFAULT_FUEL_COINS,
-                 action_delay_ms: int = DEFAULT_ACTION_DELAY_MS,
+                 action_delay_ms: int | None = None,
                  settings: dict | None = None):
         self.host = host
         self.port = int(port)
         self.fuel_coins = int(fuel_coins)
-        self.action_delay_ms = int(action_delay_ms)
+        # None = pausa aleatoria por decisión
+        # (decision_delay_ms); un entero fija ese retardo
+        # para todas (override explícito, p. ej. la variable
+        # CC_ACTION_DELAY_MS o las pruebas).
+        self.action_delay_ms = (None if action_delay_ms is None
+                                else int(action_delay_ms))
         # Ajustes SCSettings que se mandan tras cada CSLogin.
         # Copia profunda: cada puente tiene la suya.
         self.settings = (copy.deepcopy(settings)
@@ -645,7 +720,16 @@ class CCBridge:
         ``device_id``. ``decision`` es el dict del consejo
         (``action`` en mayúsculas, ``amount`` fichas a añadir).
         Una sola orden por llamada: el APK descarta la anterior
-        si llega otra antes de ejecutar."""
+        si llega otra antes de ejecutar.
+
+        Números en pantalla: el ``amount`` del SCAction sigue en
+        fichas del tráfico (la ejecución no cambia), pero el
+        ``message`` lleva la cantidad en la unidad de la pantalla
+        cuando la decisión trae ``display_factor`` (o la cantidad
+        ya convertida en ``display_amount``): «CALL 0.28» para un
+        CALL de 8 fichas con factor 0.035. Sin factor, el mensaje
+        cae a las fichas del tráfico («CALL 8»), nunca se rompe
+        el envío."""
         if not isinstance(decision, dict):
             return False
         action = str(decision.get("action") or "").upper()
@@ -653,11 +737,22 @@ class CCBridge:
             raise ValueError(
                 f"El consejo no trae una acción jugable: {action!r}")
         amount = float(decision.get("amount") or 0.0)
-        message = f"{action} {amount:g}" if amount else action
+        shown = screen_amount(amount, decision)
+        if shown is not None:
+            message = f"{action} {shown:g}"
+        elif amount:
+            message = f"{action} {amount:g}"
+        else:
+            message = action
+        if delay_ms is None:
+            # Sin override explícito: pausa aleatoria por
+            # decisión, salvo retardo fijo del constructor.
+            delay_ms = (self.action_delay_ms
+                        if self.action_delay_ms is not None
+                        else decision_delay_ms(action))
         return self.send_action(
             device_id, action, amount,
-            delay_ms=self.action_delay_ms if delay_ms is None
-            else delay_ms, subtype=subtype, message=message)
+            delay_ms=delay_ms, subtype=subtype, message=message)
 
     def send_action(self, device_id: str, action: str,
                     amount: float, *, delay_ms: int = 0,
