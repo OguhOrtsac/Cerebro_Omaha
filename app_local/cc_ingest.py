@@ -292,7 +292,7 @@ def build_snapshot_event(*, table, session, seq, source_screen, seats,
                        source_screen)
     ev["seats"] = seats
     for key in ("variant", "boards", "format", "sb", "bb",
-                "display_factor", "special_hands"):
+                "display_factor", "special_hands", "tournament"):
         if descriptor.get(key) is not None:
             ev[key] = descriptor[key]
     ev["hand"] = hand
@@ -632,8 +632,9 @@ GAME_MODE_VARIANT = {
 # RoomType (shell/ppp) de torneo: mtt, sng, omaha_sng, omaha_mtt.
 # El cerebro solo conoce dos formatos («cash» y «torneo»): el
 # roomMode (lobby/ladder/club/hall/official) NO decide cash contra
-# torneo, es solo el agrupamiento de la sala.
-_TOURNAMENT_ROOM_TYPES = (2, 3, 10, 11)
+# torneo, es solo el agrupamiento de la sala. El 27 es OMAHA_MTT_ROOM
+# (vivo 2026-12-03, torneo MTT PLO5 PKO, mesa 15104247).
+_TOURNAMENT_ROOM_TYPES = (2, 3, 10, 11, 27)
 
 # RoundStage (shell/ppp) -> calle del contrato (None = sin board).
 STAGE_STREET = {1: None, 2: "flop", 3: "turn", 4: "river", 5: None}
@@ -963,6 +964,17 @@ def _game_mode_variant(game_mode):
                         "NLH": "HOLDEM", "HOLD": "HOLDEM"}[key]
         if "ALLIN_FOLD" in name or "AOF" in name:
             return "allin_fold"
+        # Variantes de torneo/caza con N cartas sin «PLO_N» en el
+        # nombre (vivo 2026-12-03, torneo MTT PLO5 PKO, mesa
+        # 15104247): «GAME_MODE_SNOWBALL_HUNTER_5_CARDS» -> PLO5.
+        # «HILO»/«MIXED» con N cartas NO son PLO: se devuelven tal
+        # cual para que el resolutor las rechace (no son variantes
+        # del cerebro), igual que los demás modos no seguidos.
+        if "HILO" not in name and "MIXED" not in name:
+            if "6_CARDS" in name:
+                return "PLO6"
+            if "5_CARDS" in name:
+                return "PLO5"
         return game_mode
     num = _as_int(game_mode)
     if num is None:
@@ -971,13 +983,24 @@ def _game_mode_variant(game_mode):
 
 
 def _format_for_room(room):
-    """«cash» o «torneo» desde RoomInfo.roomType.
+    """«cash» o «torneo» desde RoomInfo.roomType (int o string).
 
-    Solo los roomType de torneo (mtt/sng/omaha_sng/omaha_mtt) son
-    torneo; el resto (custom, club, ladder...) es cash. El roomMode
-    no interviene: «club» es un agrupamiento de sala, no un formato.
+    Solo los roomType de torneo (mtt/sng/omaha_sng/omaha_mtt:
+    numéricos 2/3/10/11/27, o el nombre «OMAHA_MTT_ROOM» /
+    «MTT_ROOM» / «..._SNG...») son torneo; el resto (custom,
+    club, ladder...) es cash. El roomMode no interviene: «club»
+    es un agrupamiento de sala, no un formato. El nombre llega
+    como string en el RoundHint (room_type) y en el sng_info del
+    MttInfoRSP; el número, en RoomInfo.roomType y en el
+    RoundHint (roomtype).
     """
-    rtype = _as_int((room or {}).get("roomType"))
+    value = (room or {}).get("roomType")
+    if isinstance(value, str):
+        nombre = value.upper()
+        if "MTT" in nombre or "SNG" in nombre:
+            return "torneo"
+        return "cash"
+    rtype = _as_int(value)
     if rtype in _TOURNAMENT_ROOM_TYPES:
         return "torneo"
     return "cash"
@@ -1262,6 +1285,12 @@ class CcTranslator:
         self.mesa_creada = False
         self.avisos = []
         self.seq = 0
+        # Visitas a mesas: cada cambio de mesa abre una sesión de
+        # feed nueva por visita (ver _reset_mesa), para que el
+        # snapshot nuevo salga con seq=1 y la unión lo acepte como
+        # flujo nuevo. La sesión inicial es «cc:<device>» (sin
+        # sufijo); la 1ª visita es «cc:<device>:1», la 2ª «:2», etc.
+        self._sesiones_mesa = 0
         # --- estado de mesa/mano (fuente PPP, no del contrato) ---
         self.hero_uid = None
         # Último Uuid distinto de 0 visto (para re-resolver el héroe
@@ -1339,6 +1368,30 @@ class CcTranslator:
         # 1 es lo que permite el snapshot de la mano 2).
         self._sb_post = None
         self._bb_post = None
+        # --- estado de torneo (MTT) ---
+        # Nivel vigente del torneo (BlindStatusBRC: ciega chica
+        # vigente, siguiente nivel, tiempo restante, nº de nivel):
+        # es la señal del cambio de nivel — las ciegas SUBEN y el
+        # cerebro debe seguirlas (vivo 2026-12-03, mesa 15104247:
+        # nivel 12 con 100000/200000 -> nivel 13 con 120000/240000).
+        # No se persiste: BlindStatusBRC llega al entrar y en cada
+        # cambio de nivel, así que el estado se reconstruye solo.
+        self._nivel_torneo = None
+        # Campo del torneo (MttMyRankInfoBRC: vivos, pagados,
+        # posición del héroe): alimenta el bloque «tournament» del
+        # snapshot (la capa ICM necesita el campo real, no solo la
+        # mesa). Tampoco se persiste: llega varias veces por mano.
+        self._campo_torneo = None
+        # Descriptor del torneo (MttInfoRSP sng_info: game_mode,
+        # room_type, blind, seat_num): respaldo para variante y
+        # formato cuando el RoundHint aún no llegó.
+        self._mtt_info = None
+        # Cambio de nivel pendiente de reemitir: BlindStatusBRC
+        # avisó de un nivel nuevo (ciegas más altas) y el snapshot
+        # debe reemitirse con ellas; lo consume _resync_snapshot
+        # (solo entre manos). Sin esto, la mesa se quedaba con las
+        # ciegas del nivel viejo aunque el torneo ya hubiera subido.
+        self._nivel_cambiado = False
         # Último pozo visto (RoundOverBRC pool[]) y cartas mostradas
         # en showdown por asiento (ShowHandRSP, pendientes de codec).
         self._last_pool = None
@@ -1728,6 +1781,36 @@ class CcTranslator:
             # los stacks no hayan cambiado — el snapshot sin mano
             # resetea la sesión del receptor y destraba la mesa.
             self._mano_atorada = True
+        if ev.get("type") == "snapshot" \
+                and err.get("code") == "SNAPSHOT_INVALIDO":
+            # El receptor conoce la variante real de la mesa (la
+            # declaró el RoomInfo cuando la creó) y el snapshot por
+            # indicios declaró otra: el mensaje la trae («la mesa
+            # es PLO6_DB»). Sin RoomInfo tras un reinicio, el
+            # traductor no puede saber que la mesa es doble board
+            # por el RoundHint (su gameMode no distingue): aprende
+            # la variante del rechazo y el próximo snapshot la
+            # declara así (vivo 2026-12-03 19:01:37 UTC: el
+            # snapshot por indicios declaró PLO6 para la mesa
+            # 15131721, que ya era PLO6_DB en el feed). Solo se
+            # aprende _DB: la sencilla no necesita marca (sin
+            # señal, la mesa queda sencilla).
+            m = re.search(r"la mesa es (PLO5_DB|PLO6_DB)",
+                          str(err.get("message") or ""))
+            if m is not None:
+                roomid_ev = _code_int(ev.get("table_key"))
+                if roomid_ev is None:
+                    roomid_ev = self._roomid_confirmado()
+                if roomid_ev is not None:
+                    self._doble_board_visto = True
+                    self._doble_board_roomid = roomid_ev
+                    self._estado_sucio = True
+                    self._log_once(
+                        "variante_aprendida_%s" % m.group(1),
+                        "CC ingest: variante aprendida del rechazo "
+                        "de %s: la mesa %s es %s (el próximo "
+                        "snapshot la declarará así)"
+                        % (self.device_id, roomid_ev, m.group(1)))
         self._register_untranslated({
             "packet_id": ev.get("type"),
             "line_no": self._record_no,
@@ -1889,6 +1972,8 @@ class CcTranslator:
             "AnteBRC": self._on_ante,
             "AddonBRC": self._on_addon,
             "BlindStatusBRC": self._on_blind_status,
+            "MttMyRankInfoBRC": self._on_mtt_rank,
+            "MttInfoRSP": self._on_mtt_info,
             "SitDownBRC": self._on_roster,
             "StandUpBRC": self._on_roster,
             "OtherLeaveRoomBRC": self._on_roster,
@@ -2067,6 +2152,74 @@ class CcTranslator:
             return None, None
         return sb, bb
 
+    def _ciegas_nivel(self):
+        """(sb, bb) del nivel vigente del torneo, o (None, None).
+
+        Fuentes, en orden: la ciega chica de BlindStatusBRC
+        (cur_blind, la de ESTE nivel — next_blind es la del
+        siguiente y NO vale), la ciega chica de PRE_FLOP de la
+        mano en curso (_sb_hint, que RoundStartBRC actualiza
+        antes que los posteos), y la de la mesa (_ciegas:
+        posteos de la mano en curso, que ya son del nivel
+        nuevo desde la primera mano del nivel). La BB es el
+        doble de la SB. Solo vale si es estrictamente mayor que
+        la del descriptor (un nivel sube las ciegas, nunca las
+        baja): si no es mayor, se devuelve (None, None) para no
+        reemitir con ciegas viejas o equivocadas.
+        """
+        sb = _as_int((self._nivel_torneo or {}).get("cur_blind"))
+        if sb is None:
+            sb = self._sb_hint
+        if sb is None:
+            sb, _ = self._ciegas(self.room_info or {})
+        if sb is None or sb <= 0:
+            return None, None
+        viejo = _as_int((self.snapshot_descriptor or {}).get("sb"))
+        if viejo is not None and sb <= viejo:
+            return None, None
+        return sb, 2 * sb
+
+    def _bloque_torneo(self, descriptor, num_seats=None):
+        """Bloque «tournament» del snapshot (torneo), o None si no
+        es torneo.
+
+        Fuentes: el campo real de MttMyRankInfoBRC (vivos/pagados)
+        cuando llegó, si no el tamaño de la mesa como respaldo; el
+        nivel de BlindStatusBRC cuando se conoce; las ciegas del
+        descriptor. ``prizes_buyins: [1.0]`` es el respaldo
+        documentado (ganador-se-lleva-todo): los premios NO vienen
+        en el tráfico (MttInfoRSP trae reward_mode MTT_TOP_HEAVY
+        sin montos) y NO se inventan. La capa ICM (feed_icm) usa
+        este bloque; sin él usa su propio respaldo (campo = mesa),
+        así que el bloque solo afina (burbuja, ICM) sin ser
+        necesario para que el consejo fluya.
+        """
+        if not isinstance(descriptor, dict) \
+                or descriptor.get("format") != "torneo":
+            return None
+        num_seats = _as_int(num_seats) \
+            or _as_int(descriptor.get("num_seats")) \
+            or len(self.roster) or 6
+        campo = self._campo_torneo or {}
+        vivos = _as_int(campo.get("alive")) or num_seats
+        pagados = _as_int(campo.get("paid")) or 1
+        if vivos < 2:
+            vivos = num_seats
+        if pagados < 1:
+            pagados = 1
+        sb = _as_int(descriptor.get("sb"))
+        bb = _as_int(descriptor.get("bb"))
+        bloque = {"players_remaining": vivos, "places_paid": pagados,
+                  "prizes_buyins": [1.0]}
+        nivel = _as_int((self._nivel_torneo or {}).get("level"))
+        if nivel is not None:
+            bloque["level"] = nivel
+        if sb is not None:
+            bloque["small_blind"] = sb
+        if bb is not None:
+            bloque["big_blind"] = bb
+        return bloque
+
     def _roomid_actual(self):
         """roomid de la mesa en curso (snapshot, entrada o RoomInfo)."""
         if self.snapshot_roomid is not None:
@@ -2083,11 +2236,18 @@ class CcTranslator:
 
     def _doble_board_confirmado(self):
         """True si ESTA mesa (mismo roomid) ya confirmó en juego
-        que es doble board (un second_board aceptado, o un
-        descriptor _DB restaurado de disco)."""
+        que es doble board (un second_board aceptado, un
+        descriptor _DB restaurado de disco, o la variante
+        aprendida de un rechazo del receptor). Tras un reinicio
+        aún no hay snapshot/entrada/RoomInfo, así que el roomid
+        en curso es el confirmado por gameid + indicios.
+        """
+        actual = self._roomid_actual()
+        if actual is None:
+            actual = self._roomid_confirmado()
         return self._doble_board_visto \
             and self._doble_board_roomid is not None \
-            and self._doble_board_roomid == self._roomid_actual()
+            and self._doble_board_roomid == actual
 
     def _variante_snapshot(self, base, room):
         """Variante del snapshot: doble board por RoomInfo /
@@ -2619,6 +2779,10 @@ class CcTranslator:
         if not ok:
             return False
         self.snapshot_sent = True
+        # El primer snapshot ya trae las ciegas vigentes (de los
+        # posteos): un cambio de nivel anterior a él queda
+        # consumido y no debe forzar una reemisión.
+        self._nivel_cambiado = False
         self.snapshot_descriptor = descriptor
         self.snapshot_seats = seats
         self.snapshot_roomid = roomid
@@ -2863,6 +3027,13 @@ class CcTranslator:
             variant = _game_mode_variant(room.get("gameMode"))
         elif hint is not None and hint.get("gameMode") is not None:
             variant = _game_mode_variant(hint.get("gameMode"))
+        elif self._mtt_info is not None \
+                and self._mtt_info.get("gameMode") is not None:
+            # Torneo sin RoundHint aún: el sng_info del MttInfoRSP
+            # trae el game_mode (vivo 2026-12-03, mesa 15104247:
+            # GAME_MODE_SNOWBALL_HUNTER_5_CARDS -> PLO5).
+            variant = _game_mode_variant(
+                self._mtt_info.get("gameMode"))
         else:
             variant = None
         # Doble board: la variante del snapshot ya es la doble
@@ -2924,9 +3095,19 @@ class CcTranslator:
                       "boards": 2 if str(variant).endswith("_DB") else 1}
         if room.get("roomType") is not None:
             descriptor["format"] = _format_for_room(room)
-        elif hint is not None:
+        elif hint is not None and hint.get("roomType") is not None:
+            # El RoundHint trae el nombre («OMAHA_MTT_ROOM»);
+            # _format_for_room acepta el string.
+            descriptor["format"] = _format_for_room(hint)
+        elif hint is not None and hint.get("roomtype") is not None:
             descriptor["format"] = _format_for_room(
                 {"roomType": _as_int(hint.get("roomtype"))})
+        elif self._mtt_info is not None \
+                and self._mtt_info.get("roomType") is not None:
+            # Torneo sin RoundHint aún: el sng_info trae el
+            # room_type («OMAHA_MTT_ROOM»).
+            descriptor["format"] = _format_for_room(
+                {"roomType": self._mtt_info.get("roomType")})
         else:
             descriptor["format"] = "cash"
         sb, bb = self._ciegas(room)
@@ -2959,6 +3140,10 @@ class CcTranslator:
             num_seats = _code_int(hint.get("seatNum"))
         if num_seats not in (5, 6, 7):
             num_seats = None
+        if descriptor.get("format") == "torneo":
+            bloque = self._bloque_torneo(descriptor, num_seats)
+            if bloque is not None:
+                descriptor["tournament"] = bloque
         tid = _code_int((self.table_status or {}).get("tid"))
         ok = self._emit(build_snapshot_event, seats=seats,
                         descriptor=descriptor, hand=None,
@@ -2966,6 +3151,10 @@ class CcTranslator:
         if not ok:
             return False
         self.snapshot_sent = True
+        # El primer snapshot ya trae las ciegas vigentes (de los
+        # posteos): un cambio de nivel anterior a él queda
+        # consumido y no debe forzar una reemisión.
+        self._nivel_cambiado = False
         self.snapshot_descriptor = descriptor
         self.snapshot_seats = seats
         self.snapshot_roomid = roomid
@@ -2991,12 +3180,35 @@ class CcTranslator:
         el feed, nueva letra). Solo se resetea SIN mano activa: con
         una mano en curso en la mesa anterior, se sigue ella.
 
-        Lo que NO se toca: el dispositivo (device_id, hero_uid,
-        seq — el seq es monótono por dispositivo y el feed lo
-        sigue por flujo), la contabilidad (counts, sent) ni el
-        codec.
+        Lo que NO se toca: el dispositivo (device_id, hero_uid),
+        la contabilidad (counts, sent) ni el codec.
+
+        El seq SÍ se resetea (a 0) y se abre una sesión nueva por
+        visita (cc:<device>:<n>): la unión es POR MESA y la mesa
+        nueva tiene una unión fresca cuyo flujo tiene last_seq==0;
+        el receptor solo abre una sesión nueva con un snapshot con
+        seq=1. Sin el reseteo, el snapshot nuevo salía con el seq
+        continuando (vivo 2026-12-03: seq=73, rechazado con
+        SESION_DISTINTA, y jugador2 se quedó sin consejos en la
+        mesa nueva aunque el resolvedor ya la había creado como
+        PLO6_DB). Sin sesión nueva, VOLVER a una mesa vieja se
+        trataría como duplicado del flujo anterior (mismo
+        session_id, seq <= last_seq) y se descartaría: la visita
+        nueva es una sesión nueva aunque la mesa sea la misma.
+        La variante / el RoomInfo restaurado también se limpian
+        aquí (room_info, _round_hint, _restaurado y la marca de
+        doble board): el snapshot nuevo debe declarar la variante
+        de la mesa NUEVA (del RoomInfo que llega tras el reset),
+        no la de la vieja.
         """
         anterior = self.snapshot_roomid
+        # Sesión nueva por visita + seq a 0: el snapshot nuevo
+        # sale con seq=1 y la unión de la mesa nueva lo acepta
+        # como flujo nuevo (ver docstring).
+        self.seq = 0
+        self._sesiones_mesa += 1
+        self.session_id = "cc:%s:%d" % (self.device_id,
+                                        self._sesiones_mesa)
         self.source_screen = self.device_id
         self.table = None
         self.letra = None
@@ -3026,6 +3238,13 @@ class CcTranslator:
         self._sb_hint = None
         self._sb_post = None
         self._bb_post = None
+        # Estado de torneo: es DE ESTA mesa (nivel, campo y
+        # descriptor del MTT); al cambiar de mesa se descarta y se
+        # reconstruye con el tráfico de la mesa nueva.
+        self._nivel_torneo = None
+        self._campo_torneo = None
+        self._mtt_info = None
+        self._nivel_cambiado = False
         self._last_pool = None
         self._shown_cards = {}
         self.hand_active = False
@@ -3244,8 +3463,26 @@ class CcTranslator:
 
         changed = [_clave(s) for s in seats] != \
             [_clave(s) for s in self.snapshot_seats]
-        if not changed and not self._mano_atorada:
+        if not changed and not self._mano_atorada \
+                and not self._nivel_cambiado:
             return False
+        if self._nivel_cambiado:
+            # Cambio de nivel del torneo: las ciegas suben. La
+            # ciega chica vigente es la de BlindStatusBRC
+            # (cur_blind); si no llegó, la de la mano en curso.
+            # Sin actualizar aquí el descriptor, el receptor
+            # seguiría con las ciegas del nivel viejo (la
+            # corrección A-108 exige bb estrictamente mayor).
+            sb_nuevo, bb_nuevo = self._ciegas_nivel()
+            if sb_nuevo is not None and bb_nuevo is not None:
+                self.snapshot_descriptor["sb"] = sb_nuevo
+                self.snapshot_descriptor["bb"] = bb_nuevo
+        if isinstance(self.snapshot_descriptor, dict) \
+                and self.snapshot_descriptor.get("format") == "torneo":
+            bloque = self._bloque_torneo(
+                self.snapshot_descriptor, self.snapshot_num_seats)
+            if bloque is not None:
+                self.snapshot_descriptor["tournament"] = bloque
         tid = _code_int((self.table_status or {}).get("tid"))
         ok = self._emit(build_snapshot_event, seats=seats,
                         descriptor=self.snapshot_descriptor, hand=None,
@@ -3254,6 +3491,7 @@ class CcTranslator:
         if not ok:
             return False
         self._mano_atorada = False
+        self._nivel_cambiado = False
         self.snapshot_seats = seats
         # Los levantados que el snapshot reemitido ya no trae quedan
         # consumidos: la mano siguiente ya se arma sin ellos. Si la
@@ -4480,8 +4718,104 @@ class CcTranslator:
                    "de mano del contrato")
 
     def _on_blind_status(self, record, js):
+        """BlindStatusBRC: nivel vigente del torneo.
+
+        No es un evento de mano (se descarta con el motivo de
+        siempre), pero SÍ es estado de mesa: guarda el nivel
+        (nº de nivel, siguiente ciega, tiempo restante, ciega
+        chica vigente) en ``_nivel_torneo``. Si el nivel cambió
+        y el snapshot ya se emitió, las ciegas subieron: se marca
+        ``_nivel_cambiado`` y se intenta el resync, que reemite
+        el snapshot con las ciegas nuevas (el receptor lo aplica
+        como cambio de nivel, corrección A-108). Entre manos; si
+        hay una mano en curso, el resync lo reintenta en la
+        siguiente mano (DealerInfoRSP). La ciega chica vigente
+        es ``curBlind`` (la de ESTE nivel); ``nextBlind`` es la
+        del nivel SIGUIENTE (solo informativa, nunca se usa como
+        ciega vigente: vivo 2026-12-03, foto2 del torneo, la
+        pantalla muestra «Next: 1,500/3,000» durante el nivel
+        1,200/2,400).
+        """
+        nivel = _as_int(js.get("currentBlindLevel"))
+        siguiente = js.get("nextBlind")
+        tiempo = _as_int(js.get("time"))
+        cur = _as_int(js.get("curBlind"))
+        if cur is None:
+            cur = _as_int(js.get("blind"))
+        if cur is None:
+            cur = _as_int(js.get("smallBlind"))
+        anterior = self._nivel_torneo or {}
+        self._nivel_torneo = {"level": nivel, "next_blind": siguiente,
+                              "time": tiempo, "cur_blind": cur}
+        self._estado_sucio = True
+        if self.snapshot_sent and nivel is not None \
+                and anterior.get("level") is not None \
+                and nivel != anterior.get("level"):
+            # Cambio de nivel (las ciegas suben, nunca bajan). Solo
+            # se marca: el resync lo hace el DealerInfoRSP de la
+            # mano siguiente, que trae el start_info con los stacks
+            # vigentes. Resincronizar AQUÍ reconstruiría los
+            # asientos desde el start_info de la mano VIEJA y
+            # resetearía los stacks, deshaciendo los posteos y el
+            # bote de la mano que acaba de terminar (vivo 2026-12-03,
+            # torneo foto1->foto2: el héroe quedaba en 2.810.000 en
+            # vez de 3.010.000).
+            self._nivel_cambiado = True
         self._skip(record, "BlindStatusBRC es estado de ciegas, no "
                    "evento de mano del contrato")
+
+    def _on_mtt_rank(self, record, js):
+        """MttMyRankInfoBRC: campo del torneo (vivos, pagados,
+        posición del héroe).
+
+        No es un evento de mano: se guarda en ``_campo_torneo``
+        y alimenta el bloque «tournament» del snapshot (la capa
+        ICM necesita el campo real, no solo la mesa). Si el
+        snapshot ya se emitió, el bloque guardado se actualiza
+        en su sitio para que la próxima reemisión lo lleve; no
+        se fuerza una reemisión solo por el campo (llega varias
+        veces por mano y el cambio es informativo hasta la
+        siguiente mano).
+        """
+        vivos = _as_int(js.get("alivePlayerNum"))
+        pagados = _as_int(js.get("itmPlayerNum"))
+        puesto = _as_int(js.get("rank"))
+        if vivos is None and pagados is None and puesto is None:
+            self._skip(record, "MttMyRankInfoBRC sin campo "
+                       "(alive_player_num/itm_player_num/rank)")
+            return
+        self._campo_torneo = {"alive": vivos, "paid": pagados,
+                              "rank": puesto}
+        self._estado_sucio = True
+        if self.snapshot_sent and isinstance(
+                self.snapshot_descriptor, dict):
+            bloque = self._bloque_torneo(self.snapshot_descriptor)
+            if bloque is not None:
+                self.snapshot_descriptor["tournament"] = bloque
+        self._skip(record, "MttMyRankInfoBRC es campo del torneo "
+                   "(vivos/pagados/posición), no evento de mano")
+
+    def _on_mtt_info(self, record, js):
+        """MttInfoRSP: descriptor del torneo (sng_info).
+
+        No es un evento de mano: guarda el sng_info (game_mode,
+        room_type, blind, seat_num) en ``_mtt_info`` como
+        respaldo para variante y formato cuando el RoundHint aún
+        no llegó, y reintenta el snapshot por indicios (que es
+        la vía que arma la mesa de torneo).
+        """
+        info = js.get("sngInfo")
+        if not isinstance(info, dict):
+            # El sng_info puede venir en el nivel superior.
+            info = js if isinstance(js.get("gameMode"), str) else None
+        if not isinstance(info, dict) or not info:
+            self._skip(record, "MttInfoRSP sin sng_info")
+            return
+        self._mtt_info = dict(info)
+        self._estado_sucio = True
+        self._ensure_snapshot(force=True)
+        self._skip(record, "MttInfoRSP es descriptor del torneo "
+                   "(sng_info), no evento de mano")
 
     def _on_roster(self, record, js):
         """SitDownBRC / StandUpBRC / OtherLeaveRoomBRC: cambio de

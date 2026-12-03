@@ -286,6 +286,60 @@ def snapshot_is_roster_shrink(old_fingerprint: str, event: dict) -> bool:
     return True
 
 
+def snapshot_is_level_up(old_fingerprint: str, event: dict) -> bool:
+    """True si el snapshot es una SUBIDA DE NIVEL de torneo
+    respecto a la huella pública ya aplicada: la misma mesa, el
+    mismo elenco y la misma variante, pero las ciegas SUBIERON.
+
+    Es el cambio de nivel del torneo (BlindStatusBRC): el
+    alimentador re-emite el snapshot con la ciega del nivel nuevo.
+    No es discrepancia: el descriptor cambia SOLO en sb/bb (la
+    grande estrictamente mayor: un nivel sube, nunca baja), el
+    formato es «torneo», el elenco es el mismo (mismos asientos
+    y nombres; los stacks no se comparan: cambian durante el
+    juego) y la mano no se compara (el snapshot de subida llega
+    entre manos, sin bloque hand).
+
+    Cualquier otro cambio — otra variante, asiento añadido o
+    quitado, nombre cambiado, ciega que baja o formato cash —
+    NO es subida de nivel.
+    """
+    try:
+        old = json.loads(old_fingerprint)
+        new = json.loads(public_fingerprint(event))
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return False
+    if old.get("type") != "snapshot" or new.get("type") != "snapshot":
+        return False
+    if old.get("format") != "torneo" or new.get("format") != "torneo":
+        return False
+    for field in ("variant", "boards", "special_hands"):
+        if old.get(field) != new.get(field):
+            return False
+    old_seats = {row.get("seat"): row.get("name")
+                 for row in old.get("seats") or []
+                 if isinstance(row, dict)}
+    new_seats = {row.get("seat"): row.get("name")
+                 for row in new.get("seats") or []
+                 if isinstance(row, dict)}
+    if old_seats != new_seats:
+        return False
+    old_bb = _norm_amount(old.get("bb"))
+    new_bb = _norm_amount(new.get("bb"))
+    old_sb = _norm_amount(old.get("sb"))
+    new_sb = _norm_amount(new.get("sb"))
+    if old_bb is None or new_bb is None:
+        return False
+    if not new_bb > old_bb:
+        return False
+    if old_sb is not None and new_sb is not None \
+            and not new_sb >= old_sb:
+        return False
+    return True
+
+
 def snapshot_is_variant_promotion(old_fingerprint: str, event: dict) -> bool:
     """True si el snapshot es una PROMOCIÓN a doble board respecto
     a la huella pública ya aplicada: la mesa se declaró sencilla

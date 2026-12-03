@@ -201,31 +201,16 @@
     <!-- ================= MESA ================= -->
     <section class="vista" id="vista-mesa">
       <div class="card" data-card>
-        <button class="card-head">🪑 Mesa y pantallas <span class="chev">▾</span></button>
-        <div class="card-body">
-          <label>Mesa</label>
-          <select id="mesa-select"></select>
-          <p class="detalle" id="mesa-detalle" style="margin-top:8px;"></p>
-          <div id="mesa-pantallas"></div>
-        </div>
-      </div>
-      <div class="card" data-card>
-        <button class="card-head">🔤 Letras y modelos <span class="chev">▾</span></button>
-        <div class="card-body" id="mesa-asignar">
-          <p class="vacio">Elige una mesa.</p>
-        </div>
-      </div>
-      <div class="card" data-card>
         <button class="card-head">🃏 Mesas activas — cartas en vivo <span class="chev">▾</span></button>
         <div class="card-body">
           <div id="vivo-lista"><p class="vacio">Cargando…</p></div>
           <div id="vivo-mesa" class="oculto"></div>
         </div>
       </div>
-      <div class="card" data-card id="cc-card">
-        <button class="card-head">📡 Puente CC — datos en vivo <span class="chev">▾</span></button>
-        <div class="card-body">
-          <div id="cc-estado"><p class="vacio">Cargando…</p></div>
+      <div class="card" data-card>
+        <button class="card-head">🎚️ Combinaciones medidas <span class="chev">▾</span></button>
+        <div class="card-body" id="comp-zona">
+          <p class="vacio">Cargando…</p>
         </div>
       </div>
     </section>
@@ -283,6 +268,19 @@
     <!-- ================= ESTADÍSTICAS ================= -->
     <section class="vista" id="vista-estadisticas">
       <div class="card" data-card>
+        <button class="card-head">🧮 Contadores <span class="chev">▾</span></button>
+        <div class="card-body">
+          <p class="detalle" id="stats-desde">Contando desde el principio.</p>
+          <div style="margin-top:10px;">
+            <button class="peligro" id="stats-reiniciar" style="width:100%;">Reiniciar estadísticas</button>
+          </div>
+          <p class="detalle" style="margin-top:10px;">El reinicio pone los
+            contadores a cero desde este momento y CONSERVA el historial
+            de manos en la base (es material de estudio): lo anterior
+            deja de contar, pero no se borra.</p>
+        </div>
+      </div>
+      <div class="card" data-card>
         <button class="card-head">🤝 El equipo entero <span class="chev">▾</span></button>
         <div class="card-body" id="stats-equipo">
           <p class="vacio">Cargando…</p>
@@ -299,11 +297,11 @@
 
   <nav class="bottom">
     <button data-vista="conectados" class="activa"><span class="ico">🟢</span>Conectados</button>
-    <button data-vista="usuarios"><span class="ico">👥</span>Usuarios</button>
     <button data-vista="mesa"><span class="ico">🪑</span>Mesa</button>
+    <button data-vista="usuarios"><span class="ico">👥</span>Usuarios</button>
     <button data-vista="estadisticas"><span class="ico">📈</span>Estadísticas</button>
-    <button data-vista="perfil"><span class="ico">👤</span>Mi perfil</button>
     <button data-vista="actualizacion"><span class="ico">⬆️</span>Actualización</button>
+    <button data-vista="perfil"><span class="ico">👤</span>Mi perfil</button>
   </nav>
 </div>
 
@@ -397,17 +395,33 @@ let usuariosCache = [];
 async function cargarConectados() {
   const data = await api("GET", "/panel/api/admin/conectados");
   const lista = $("#conectados-lista");
-  if (!data.conectados.length) {
+  // Por DISPOSITIVO (punto 2): cada sesión viva es una fila —
+  // un mismo usuario en dos emuladores sale dos veces, con el
+  // AndroidID corto del dispositivo que su asignación declara.
+  const dispCorto = a => {
+    const d = a && a.dispositivo ? String(a.dispositivo) : "";
+    if (!d) return "";
+    const pref = (a.usuario || "") + "-";
+    const resto = d.startsWith(pref) ? d.slice(pref.length)
+      : (d === a.usuario ? "" : d);
+    return resto ? ` · disp. ${esc(resto.slice(0, 8))}…` : "";
+  };
+  const sesiones = (data.sesiones && data.sesiones.length)
+    ? data.sesiones : (data.conectados || []);
+  if (!sesiones.length) {
     lista.innerHTML = '<p class="vacio">Nadie conectado ahora. ' +
       'Cuando un jugador entre en la aplicación, aparece aquí.</p>';
   } else {
-    lista.innerHTML = data.conectados.map(u => {
-      const asig = (u.asignaciones || []).map(a =>
+    lista.innerHTML = sesiones.map(u => {
+      const deLaMesa = (u.asignaciones || []).filter(a =>
+        !u.mesa_actual || a.table_id === u.mesa_actual);
+      const asig = deLaMesa.map(a =>
         `<span class="letra">${esc(a.letra)}</span>` +
         `<span class="chip">${esc(a.modelo || "sin modelo")}</span>`).join(" ");
+      const disp = deLaMesa.map(dispCorto).find(x => x) || "";
       return `<div class="fila"><span class="punto"></span>` +
         `<div class="crece"><span class="nombre">${esc(u.nombre || u.usuario)}</span> ` +
-        `<span class="detalle">@${esc(u.usuario)}</span>` +
+        `<span class="detalle">@${esc(u.usuario)}${disp}</span>` +
         `<div class="detalle">último latido hace ${fmt(u.hace_s)} s` +
         (u.mesa_actual ? ` · en la mesa nº ${u.mesa_actual}` : "") +
         `</div></div>${asig || '<span class="chip pendiente">sin letra</span>'}</div>`;
@@ -419,6 +433,7 @@ async function cargarConectados() {
     (m.asignaciones || []).forEach(a => filas.push(
       `<div class="fila"><span class="letra">${esc(a.letra)}</span>` +
       `<div class="crece"><span class="nombre">${esc(a.nombre || a.usuario)}</span>` +
+      `<span class="detalle">@${esc(a.usuario)}${dispCorto(a)}</span>` +
       `<div class="detalle">mesa nº ${m.table_id} · ${esc(m.variant || "")}</div></div>` +
       `<span class="chip">${esc(a.modelo || "sin modelo")}</span>` +
       `<span class="chip">${a.origen === "automatica" ? "automática" : "del admin"}</span>` +
@@ -429,7 +444,7 @@ async function cargarConectados() {
   });
   asig.innerHTML = filas.length ? filas.join("")
     : '<p class="vacio">Sin asignaciones todavía. Las letras se dan solas, ' +
-      'por orden de conexión, o a mano en la sección Mesa.</p>';
+      'por orden de conexión; el modelo se cambia en la mesa, en vivo.</p>';
 }
 
 /* ---------- usuarios ---------- */
@@ -483,91 +498,43 @@ $("#nu-crear").addEventListener("click", async () => {
   } catch (e) { aviso(e.message, true); }
 });
 
-/* ---------- mesa ---------- */
-let mesasCache = [];
-async function cargarMesas() {
-  const data = await api("GET", "/panel/api/admin/mesas");
-  mesasCache = data.mesas;
-  const sel = $("#mesa-select");
-  const previa = sel.value;
-  sel.innerHTML = data.mesas.map(m =>
-    `<option value="${m.id}">nº ${m.id} · ${esc(m.name)} · ${esc(m.variant)}</option>`
-  ).join("");
-  if (previa && data.mesas.some(m => String(m.id) === previa))
-    sel.value = previa;
-  if (data.mesas.length) cargarMesa();
-  else $("#mesa-detalle").textContent = "No hay mesas creadas.";
-}
-$("#mesa-select").addEventListener("change", cargarMesa);
-
-async function cargarMesa() {
-  const id = $("#mesa-select").value;
-  if (!id) return;
-  const data = await api("GET", `/panel/api/admin/mesa?table=${id}`);
-  const m = data.mesa;
-  $("#mesa-detalle").textContent =
-    `Variante ${m.variant} · ciega grande ${fmt(m.big_blind, 2)} · ` +
-    `los modelos de esta mesa son solo de ${m.variant}.`;
-  const pant = $("#mesa-pantallas");
-  pant.innerHTML = (data.pantallas || []).length
-    ? data.pantallas.map(p =>
-      `<div class="fila"><span class="letra">${esc(p.pantalla)}</span>` +
-      `<div class="crece"><span class="nombre">Pantalla ${esc(p.pantalla)}</span>` +
-      `<div class="detalle">${p.hero_seat !== null && p.hero_seat !== undefined
-        ? "su asiento es el " + p.hero_seat
-        : "todavía no declara su asiento"}</div></div></div>`).join("")
-    : '<p class="vacio">Ninguna pantalla ha reportado a esta mesa todavía.</p>';
-
-  const zona = $("#mesa-asignar");
-  const opcionesModelo = (sel) => data.modelos.map(mo =>
-    `<option value="${mo.id}" ${mo.id === sel ? "selected" : ""}>${esc(mo.label)}</option>`
-  ).join("");
-  zona.innerHTML = ["A", "B", "C"].map(letra => {
-    const a = (data.asignaciones || []).find(x => x.letra === letra);
-    const opcionesUsuario = ['<option value="">— nadie —</option>']
-      .concat(usuariosCache.map(u =>
-        `<option value="${u.id}" ${a && a.user_id === u.id ? "selected" : ""}>` +
-        `${esc(u.nombre || u.usuario)} (@${esc(u.usuario)})</option>`)).join("");
-    return `<div class="fila"><span class="letra ${a ? "" : "libre"}">${letra}</span>` +
-      `<div class="crece"><select data-campo="usuario" data-letra="${letra}">${opcionesUsuario}</select>` +
-      `<div style="margin-top:6px;"><select data-campo="modelo" data-letra="${letra}">` +
-      `<option value="">— modelo por defecto —</option>${opcionesModelo(a ? a.modelo : null)}</select></div>` +
-      (a ? `<div class="detalle" style="margin-top:4px;">` +
-        (a.origen === "automatica"
-          ? "asignación automática por orden de conexión · "
-          : "asignación del administrador · ") +
-        (a.aplicada
-          ? `aplicada al asiento ${a.seat} (marcha ${esc(a.gear || "")})`
-          : "guardada; se aplica cuando su pantalla declare su asiento") +
-        `</div>` : "") +
-      `</div>` +
-      `<button class="acento" data-accion="asignar" data-letra="${letra}">Asignar</button>` +
-      (a ? `<button class="peligro" data-accion="desasignar" data-letra="${letra}">Quitar</button>` : "") +
-      `</div>`;
-  }).join("");
-  $$("#mesa-asignar button").forEach(btn => {
-    btn.addEventListener("click", async () => {
-      const letra = btn.dataset.letra;
-      try {
-        if (btn.dataset.accion === "asignar") {
-          const userId = $(`select[data-campo="usuario"][data-letra="${letra}"]`).value;
-          const modelo = $(`select[data-campo="modelo"][data-letra="${letra}"]`).value;
-          if (!userId) { aviso("Elige primero qué jugador lleva la letra " + letra + ".", true); return; }
-          await api("POST", "/panel/api/admin/asignar", {
-            table: Number(id), user_id: Number(userId), letra,
-            modelo: modelo || null,
-          });
-          aviso(`Letra ${letra} asignada.`);
-        } else {
-          const a = (data.asignaciones || []).find(x => x.letra === letra);
-          if (a) await api("POST", "/panel/api/admin/desasignar",
-            { table: Number(id), user_id: a.user_id });
-          aviso(`Letra ${letra} liberada.`);
-        }
-        cargarMesa(); cargarConectados();
-      } catch (e) { aviso(e.message, true); }
-    });
-  });
+/* ---------- combinaciones medidas ---------- */
+// Lo que rinde cada combinación, junto a la asignación: SOLO
+// números medidos (el respaldo firmado de la capa de marchas,
+// mesas bomba de doble board). Lo no medido se dice «sin
+// medir», nunca se inventa una cifra.
+async function cargarComposiciones() {
+  const zona = $("#comp-zona");
+  if (!zona) return;
+  const q = vivoMesa !== null && vivoMesa !== undefined
+    ? `?table=${vivoMesa}` : "";
+  const data = await api("GET", `/panel/api/admin/composiciones${q}`);
+  if (data.sin_medir) {
+    zona.innerHTML =
+      `<p class="detalle">${esc(data.sin_medir)}</p>` +
+      `<p class="detalle">${esc(data.medido_en || "")}</p>`;
+    return;
+  }
+  const fmtMed = m =>
+    (m.delta_bb100 === null || m.delta_bb100 === undefined)
+      ? "sin número"
+      : `${conSigno(m.delta_bb100, 2)} ± ${fmt(m.se, 2)} bb/100 (z ${conSigno(m.z, 2)})`;
+  zona.innerHTML =
+    (data.equipo_sentado !== null && data.equipo_sentado !== undefined
+      ? `<p><span class="nombre">Sentados en la mesa: ${fmt(data.equipo_sentado)}</span></p>`
+      : "") +
+    (data.composiciones || []).map(c =>
+      `<div class="fila"><div class="crece">` +
+      `<span class="nombre">${esc(c.config)}</span>` +
+      (c.es_actual ? ` <span class="chip aplicada">la de ahora</span>` : "") +
+      `<div class="detalle">por defecto: <b>${esc(c.default_modelo || c.default || "—")}</b></div>` +
+      (c.medidas || []).map(m =>
+        `<div class="detalle">${esc(m.etiqueta)}: ${fmtMed(m)} · ${esc(m.nivel)}</div>`
+      ).join("") +
+      `</div></div>`).join("") +
+    `<p class="detalle" style="margin-top:8px;">${esc(data.medido_en || "")}</p>` +
+    (data.nota_variante
+      ? `<p class="detalle">${esc(data.nota_variante)}</p>` : "");
 }
 
 /* ---------- mesas activas — cartas en vivo ---------- */
@@ -577,6 +544,10 @@ async function cargarMesa() {
 // detiene por completo (tráfico CERO cuando nadie está mirando).
 let vivoMesa = null;
 let vivoTimer = null;
+// Referencia del rival cuyo nombre se está editando en la
+// vista en vivo (mientras se edita, el refresco de 5 s se
+// pausa para no borrar lo que el admin está escribiendo).
+let rivalEdit = null;
 
 const PALOS = { s: "♠", h: "♥", d: "♦", c: "♣" };
 function cartaHTML(carta) {
@@ -629,8 +600,9 @@ async function cargarMesasActivas() {
   });
 }
 
-async function cargarVivo() {
+async function cargarVivo(forzar) {
   if (vivoMesa === null) return;
+  if (rivalEdit && !forzar) return;
   const data = await api("GET", `/panel/api/admin/mesa-en-vivo?table=${vivoMesa}`);
   const zona = $("#vivo-mesa");
   const boards = (data.boards || []).map((b, i) =>
@@ -638,6 +610,52 @@ async function cargarVivo() {
     `<div style="margin-top:4px;">${(b || []).length ? cartasHTML(b)
       : '<span class="detalle">sin cartas todavía</span>'}</div></div></div>`
   ).join("");
+  const etiquetaModelo = id => {
+    const mo = (data.modelos || []).find(x => x.id === id);
+    return mo ? mo.label : (id || "—");
+  };
+  const filaJugador = j => {
+    let extra = "";
+    if (j.kind === "rival" && j.rival_ref) {
+      if (rivalEdit && rivalEdit.ref === j.rival_ref) {
+        extra = `<div style="margin-top:6px;">` +
+          `<input data-nombre-rival="${esc(j.rival_ref)}" ` +
+          `value="${/^Rival \d+$/.test(j.etiqueta) ? "" : esc(j.etiqueta)}" ` +
+          `placeholder="Nombre del rival">` +
+          `<div style="margin-top:6px;">` +
+          `<button class="acento" data-guardar-nombre="${esc(j.rival_ref)}">Guardar nombre</button> ` +
+          `<button data-cancelar-nombre>Cancelar</button></div></div>`;
+      } else {
+        extra = `<div style="margin-top:6px;">` +
+          `<button data-nombrar="${esc(j.rival_ref)}">✎ Poner nombre</button></div>`;
+      }
+    }
+    if (j.kind !== "rival" && j.usuario) {
+      extra += `<div class="detalle" style="margin-top:6px;">Modelo: ` +
+        `<b>${esc(etiquetaModelo(j.modelo))}</b>` +
+        (j.modelo_pendiente
+          ? ` → <b>${esc(etiquetaModelo(j.modelo_pendiente))}</b> desde la siguiente mano`
+          : "") + `</div>`;
+      if (j.letra && (data.modelos || []).length) {
+        extra += `<div style="margin-top:6px;">` +
+          `<select data-modelo-de="${esc(j.letra)}">` +
+          data.modelos.map(mo =>
+            `<option value="${mo.id}" ${mo.id === j.modelo ? "selected" : ""}>${esc(mo.label)}</option>`
+          ).join("") + `</select> ` +
+          `<button class="acento" data-cambiar-modelo="${esc(j.letra)}">Cambiar</button></div>` +
+          `<div class="detalle">El cambio entra en la siguiente mano.</div>`;
+      }
+    }
+    return `<div class="fila"><span class="punto${j.folded ? " fuera" : " parpadea"}"></span>` +
+      `<div class="crece"><span class="asiento">${j.seat}</span>` +
+      `<span class="nombre">${esc(j.etiqueta)}</span>` +
+      (j.usuario && j.usuario !== j.etiqueta
+        ? ` <span class="detalle">@${esc(j.usuario)}</span>` : "") +
+      (j.letra ? ` <span class="letra">${esc(j.letra)}</span>` : "") +
+      `<div class="detalle">Asiento ${j.seat}</div>` +
+      `<div style="margin-top:4px;">${cartasHTML(j.cartas)}</div>` +
+      extra + `</div></div>`;
+  };
   zona.innerHTML =
     `<div style="margin:8px 0;"><button id="vivo-volver">← Volver a la lista</button></div>` +
     `<p><span class="nombre">${esc(data.mesa.name)}</span> ` +
@@ -649,23 +667,64 @@ async function cargarVivo() {
       ? `<span class="mano-id">Mano: ${esc(data.hand_id)}</span>`
       : '<span class="detalle">Sin mano en curso</span>'}</p>` +
     boards +
-    (data.jugadores || []).map(j =>
-      `<div class="fila"><span class="punto${j.folded ? " fuera" : " parpadea"}"></span>` +
-      `<div class="crece"><span class="asiento">${j.seat}</span>` +
-      `<span class="nombre">${esc(j.etiqueta)}</span>` +
-      (j.usuario && j.usuario !== j.etiqueta
-        ? ` <span class="detalle">@${esc(j.usuario)}</span>` : "") +
-      `<div class="detalle">Asiento ${j.seat}</div>` +
-      `<div style="margin-top:4px;">${cartasHTML(j.cartas)}</div></div></div>`).join("");
+    (data.jugadores || []).map(filaJugador).join("");
   $("#vivo-volver").addEventListener("click", pararVivo);
+  $$("#vivo-mesa [data-cambiar-modelo]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const letra = btn.dataset.cambiarModelo;
+      const sel = $(`#vivo-mesa select[data-modelo-de="${letra}"]`);
+      const modelo = sel ? sel.value : "";
+      if (!modelo) return;
+      if (!confirm(`¿Cambiar el modelo de la letra ${letra} a ${modelo}? Entra en la siguiente mano.`))
+        return;
+      try {
+        await api("POST", "/panel/api/admin/modelo-en-vivo", {
+          table: vivoMesa, letra, modelo,
+        });
+        aviso(`Modelo ${modelo} anotado para la letra ${letra}: entra en la siguiente mano.`);
+        cargarVivo(true).catch(() => {});
+      } catch (e) { aviso(e.message, true); }
+    });
+  });
+  $$("#vivo-mesa [data-nombrar]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      rivalEdit = { ref: btn.dataset.nombrar };
+      cargarVivo(true).catch(() => {});
+    });
+  });
+  $$("#vivo-mesa [data-guardar-nombre]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const ref = btn.dataset.guardarNombre;
+      const input = $(`#vivo-mesa input[data-nombre-rival="${ref}"]`);
+      const nombre = input ? input.value.trim() : "";
+      try {
+        await api("POST", "/panel/api/admin/rival-nombre", {
+          table: vivoMesa, rival_ref: ref, nombre,
+        });
+        rivalEdit = null;
+        aviso(nombre
+          ? `Rival guardado como «${nombre}»: el nombre queda ligado a ese rival en esta mesa.`
+          : "Nombre del rival quitado.");
+        cargarVivo(true).catch(() => {});
+      } catch (e) { aviso(e.message, true); }
+    });
+  });
+  $$("#vivo-mesa [data-cancelar-nombre]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      rivalEdit = null;
+      cargarVivo(true).catch(() => {});
+    });
+  });
 }
 
 function pararVivo() {
   if (vivoTimer !== null) { clearInterval(vivoTimer); vivoTimer = null; }
   vivoMesa = null;
+  rivalEdit = null;
   $("#vivo-mesa").classList.add("oculto");
   $("#vivo-mesa").innerHTML = "";
   $("#vivo-lista").classList.remove("oculto");
+  if (vistaActual === "mesa") cargarComposiciones().catch(() => {});
 }
 
 async function entrarVivo(id) {
@@ -680,17 +739,13 @@ async function entrarVivo(id) {
     aviso(e.message, true);
     return;
   }
+  cargarComposiciones().catch(() => {});
   if (document.visibilityState === "visible") {
     vivoTimer = setInterval(() => { cargarVivo().catch(() => {}); }, 5000);
   }
 }
 
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden") {
-    pararCcEstado();
-  } else if (vistaActual === "mesa") {
-    arrancarCcEstado();
-  }
   if (vivoMesa === null) return;
   if (document.visibilityState === "hidden") {
     if (vivoTimer !== null) { clearInterval(vivoTimer); vivoTimer = null; }
@@ -701,13 +756,10 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 
-/* ---------- puente CC: datos en vivo ---------- */
-let ccTimer = null;
-
-// Solo lo vivo: una pantalla desconectada no se lista.
-function dispositivosVivos(dispositivos) {
-  return (dispositivos || []).filter(d => d.conectado);
-}
+/* ---------- agrupación de la lista de mesas en vivo ---------- */
+// (La tarjeta del Puente CC salió del panel por orden del
+// Ingeniero, 2026-12-03: el puente sigue vivo en el servidor,
+// solo se quitó su vista.)
 
 // Mesas en dos grupos: con mano en curso primero, el resto
 // aparte y apagado para que no estorbe.
@@ -724,114 +776,6 @@ function esMesaPrueba(m) {
   return /prueba/i.test(m.name || "");
 }
 
-function haceSeg(iso) {
-  if (!iso) return null;
-  const s = Math.round((Date.now() - Date.parse(iso)) / 1000);
-  return Number.isFinite(s) ? Math.max(0, s) : null;
-}
-
-function ccAbierta() {
-  const card = $("#cc-card");
-  return card !== null && !card.classList.contains("cerrada");
-}
-
-function pararCcEstado() {
-  if (ccTimer !== null) { clearInterval(ccTimer); ccTimer = null; }
-}
-
-function arrancarCcEstado() {
-  if (ccTimer !== null || !ccAbierta() || vistaActual !== "mesa"
-      || document.visibilityState !== "visible"
-      || $("#app").classList.contains("oculto")) return;
-  cargarCcEstado().catch(() => {});
-  ccTimer = setInterval(() => { cargarCcEstado().catch(() => {}); }, 5000);
-}
-
-async function cargarCcEstado() {
-  if (!ccAbierta() || vistaActual !== "mesa"
-      || document.visibilityState !== "visible") {
-    pararCcEstado();
-    return;
-  }
-  const data = await api("GET", "/panel/api/admin/cc-estado");
-  const zona = $("#cc-estado");
-  const ing = data.ingesta || {};
-  // Solo lo vivo: las pantallas desconectadas no se listan (su
-  // historial queda en el servidor, no estorba aquí).
-  const dispositivos = dispositivosVivos(data.dispositivos);
-  let html = `<p><span class="nombre">Puente ${data.puente && data.puente.activo ? "activo" : "apagado"}</span> ` +
-    `<span class="detalle">· puerto ${data.puente ? fmt(data.puente.puerto) : "—"}` +
-    ` · mapa de cartas ${data.mapa_cartas && data.mapa_cartas.cargado ? "cargado (" + fmt(data.mapa_cartas.codigos) + " códigos)" : "sin cargar"}` +
-    ` · totales: ${fmt(ing.paquetes)} paquetes · ${fmt(ing.excepciones)} excepciones</span></p>`;
-  if (!dispositivos.length) {
-    html += '<p class="vacio">Sin pantallas conectadas ahora. Cuando una app se conecte por el puente CC, aparece aquí.</p>';
-  }
-  html += dispositivos.map(d => {
-    const g = d.ingesta || null;
-    const verde = d.last_packet_hace_s !== null && d.last_packet_hace_s !== undefined && d.last_packet_hace_s <= 60;
-    const punto = !d.conectado ? "apagado" : verde ? "parpadea" : "fuera";
-    const estado = !d.conectado ? "desconectado" : verde ? "llegan paquetes" : "conectado, sin paquetes >60 s";
-    let fila = `<div class="fila"><span class="punto ${punto}"></span><div class="crece">` +
-      `<span class="nombre">${esc(d.usuario || d.device_id)}</span> ` +
-      (g && g.letra ? `<span class="letra">${esc(g.letra)}</span> ` : "") +
-      `<span class="detalle">${esc(estado)}` +
-      // Multi-sesión: dos emuladores del mismo usuario se
-      // distinguen por su AndroidID (los 8 primeros caracteres).
-      (d.android_id ? ` · dispositivo ${esc(d.android_id.slice(0, 8))}…` : "") +
-      (g && g.table !== null && g.table !== undefined ? ` · mesa nº ${fmt(g.table)}` : "") +
-      (g && g.table_key ? ` · huella ${esc(g.table_key)}` : "") +
-      (d.game_type ? ` · ${esc(d.game_type)}` : "") +
-      (d.working_mode ? ` · ${esc(d.working_mode)}` : "") +
-      `</span>` +
-      `<div class="detalle"><span class="num">${fmt(d.packets)} paquetes recibidos</span> · ` +
-      `<span class="num">${fmt(d.pings)} pings</span> · ` +
-      `<span class="num">${fmt(d.scactions)} consejos enviados</span> · ` +
-      `último paquete hace ${fmt(d.last_packet_hace_s)} s</div>`;
-    if (g === null) {
-      fila += `<div class="detalle">Sin datos de juego todavía: la pantalla está conectada pero no ha mandado paquetes de juego.</div>`;
-    } else {
-      fila += `<div class="detalle"><span class="num">${fmt(g.eventos_aplicados)} eventos aplicados</span> · ` +
-        `<span class="num">${fmt(g.descartados)} descartados</span>` +
-        (g.snapshot_sent ? ` · <span class="chip aplicada">snapshot enviado</span>`
-                         : ` · <span class="chip pendiente">snapshot sin enviar</span>`) +
-        (g.cartas_pendientes_codec > 0 ? ` · <span class="chip pendiente">${fmt(g.cartas_pendientes_codec)} cartas pendientes por el mapa</span>` : "") +
-        `</div>`;
-      const pendientes = [];
-      if (g.cartas_pendientes_ahora && g.cartas_pendientes_ahora.hero_cards) pendientes.push("hero_cards");
-      if (g.cartas_pendientes_ahora && g.cartas_pendientes_ahora.board) pendientes.push("board");
-      if (pendientes.length)
-        fila += `<div class="detalle">Pendiente por el mapa ahora: ${esc(pendientes.join(", "))}.</div>`;
-      fila += `<div class="detalle">Última aplicación hace ${fmt(haceSeg(g.last_applied_at))} s · último rechazo hace ${fmt(haceSeg(g.last_rejected_at))} s</div>`;
-      const motivos = Object.entries(g.descartados_por_motivo || {});
-      if (motivos.length)
-        fila += `<div class="detalle">Descartes por motivo: ` + motivos.map(([m, n]) =>
-          `<span class="chip">${esc(m)}: ${fmt(n)}</span>`).join(" ") + `</div>`;
-      const sinMapeo = Object.entries(g.sin_mapeo_por_packetid || {});
-      if (sinMapeo.length)
-        fila += `<div class="detalle">PacketIds sin mapeo (últimos 50 descartes): ` + sinMapeo.map(([p, n]) =>
-          `<span class="chip">${esc(p)}: ${fmt(n)}</span>`).join(" ") + `</div>`;
-      const tipos = Object.entries(g.sent_by_type || {});
-      if (tipos.length)
-        fila += `<div class="detalle">Aplicados por tipo: ` + tipos.map(([t, n]) =>
-          `${esc(t)} ${fmt(n)}`).join(" · ") + `</div>`;
-      (g.ultimos_descartes || []).forEach(x => {
-        fila += `<div class="detalle">Descarte: ${esc(x.packet_id || "—")} — ${esc(x.reason || "—")}</div>`;
-      });
-      (g.warnings || []).forEach(w => {
-        fila += `<div class="detalle">Aviso: ${esc(w)}</div>`;
-      });
-    }
-    return fila + `</div></div>`;
-  }).join("");
-  zona.innerHTML = html;
-}
-
-// Al abrir/cerrar la tarjeta arranca o se detiene el refresco
-// (el toggle genérico de [data-card] ya cambió la clase).
-$("#cc-card > .card-head").addEventListener("click", () => {
-  if (ccAbierta()) arrancarCcEstado(); else pararCcEstado();
-});
-
 /* ---------- estadísticas ---------- */
 function bloqueStats(t) {
   return `<span class="num">${fmt(t.manos)} manos</span> · ` +
@@ -841,6 +785,10 @@ function bloqueStats(t) {
 }
 async function cargarEstadisticas() {
   const data = await api("GET", "/panel/api/admin/estadisticas");
+  $("#stats-desde").textContent = data.desde
+    ? `Contando desde el reinicio del ${String(data.desde).replace("T", " ")}. ` +
+      "Lo anterior sigue guardado en el historial, pero ya no cuenta."
+    : "Contando desde el principio (todavía sin reinicios).";
   $("#stats-equipo").innerHTML =
     `<div class="fila"><div class="crece">${bloqueStats(data.equipo.total)}</div></div>` +
     (data.equipo.por_sesion || []).map(s =>
@@ -869,6 +817,18 @@ async function cargarEstadisticas() {
       ? `<p class="detalle" style="margin-top:8px;">Límites de hoy:<br>` +
         data.limites.map(esc).join("<br>") + `</p>` : "");
 }
+
+$("#stats-reiniciar").addEventListener("click", async () => {
+  if (!confirm("¿Reiniciar las estadísticas? Los contadores vuelven a " +
+      "cero desde ahora; el historial de manos se conserva."))
+    return;
+  try {
+    const r = await api("POST", "/panel/api/admin/reiniciar-estadisticas", {});
+    aviso("Estadísticas reiniciadas: cuentan desde " +
+      (r.desde ? String(r.desde).replace("T", " ") : "ahora") + ".");
+    cargarEstadisticas();
+  } catch (e) { aviso(e.message, true); }
+});
 
 /* ---------- actualización de la app ---------- */
 /* El enlace de descarga siempre sigue el mismo patrón: solo cambia la
@@ -943,17 +903,14 @@ $("#perfil-guardar").addEventListener("click", async () => {
 /* ---------- refresco ---------- */
 async function refrescar() {
   // Al salir de la sección Mesa se detiene por completo el
-  // refresco de cartas en vivo y del estado CC (tráfico CERO
-  // fuera de la vista).
-  if (vistaActual !== "mesa") { pararVivo(); pararCcEstado(); }
+  // refresco de cartas en vivo (tráfico CERO fuera de la vista).
+  if (vistaActual !== "mesa") { pararVivo(); }
   try {
     if (vistaActual === "conectados") await cargarConectados();
     else if (vistaActual === "usuarios") await cargarUsuarios();
     else if (vistaActual === "mesa") {
-      if (!usuariosCache.length) await cargarUsuarios();
-      await cargarMesas();
       await cargarMesasActivas();
-      arrancarCcEstado();
+      await cargarComposiciones();
     } else if (vistaActual === "estadisticas") await cargarEstadisticas();
     else if (vistaActual === "perfil") await cargarPerfil();
     else if (vistaActual === "actualizacion") await cargarActualizacion();
@@ -962,6 +919,11 @@ async function refrescar() {
         String(e.message).includes("Sesión") ||
         String(e.message).includes("administrador"))
       entrar();
+    else
+      // Antes el error se tragaba en silencio y la vista se
+      // quedaba en «Cargando…» para siempre (el fallo del
+      // punto 0): ahora se DICE qué falló.
+      aviso("No se pudo cargar esta vista: " + e.message, true);
   }
 }
 setInterval(() => {
