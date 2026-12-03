@@ -359,6 +359,110 @@ class TestTraductorPuro(unittest.TestCase):
         self.assertEqual(translator.sent, 0)
         self.assertEqual(len(translator.untranslated), 2)
 
+    def test_bloque_torneo_sin_num_seats_no_rompe(self):
+        # Regresión 2026-12-03, jugador3, torneo 15122163: el
+        # bloque «tournament» se pedía sin num_seats (vía
+        # _on_mtt_rank y vía _resync_snapshot con
+        # snapshot_num_seats=None) y el descriptor no trae
+        # 'num_seats': len(self.roster) rompía con AttributeError
+        # ('CcTranslator' object has no attribute 'roster') porque
+        # el atributo se llama self._roster. El paquete entero se
+        # descartaba (18 veces en 5 min en vivo) y el resync no
+        # reemitía el snapshot tras el cambio de mesa.
+        def falso_apply(device_id, event):
+            return {"ok": True, "applied": True, "table": 10,
+                    "letra": "A", "table_key": 15122163}
+
+        translator = CcTranslator(device_id="jugador3",
+                                  apply=falso_apply)
+        descriptor = {"format": "torneo", "variant": "PLO5",
+                      "boards": 1, "sb": 40000, "bb": 80000,
+                      "display_factor": 0.01}
+        # Sin num_seats y roster vacío: respaldo (mesa = 6).
+        bloque = translator._bloque_torneo(descriptor)
+        self.assertEqual(bloque["players_remaining"], 6, bloque)
+        self.assertEqual(bloque["places_paid"], 1, bloque)
+        self.assertEqual(bloque["prizes_buyins"], [1.0], bloque)
+        self.assertEqual(bloque["small_blind"], 40000, bloque)
+        self.assertEqual(bloque["big_blind"], 80000, bloque)
+        # Con roster parcial: el tamaño del roster es el respaldo.
+        translator._roster = {0: {"uid": 111}, 1: {"uid": 222},
+                              2: {"uid": 333}}
+        bloque = translator._bloque_torneo(descriptor, None)
+        self.assertEqual(bloque["players_remaining"], 3, bloque)
+        # Con num_seats explícito: manda él, no el roster.
+        bloque = translator._bloque_torneo(descriptor, 6)
+        self.assertEqual(bloque["players_remaining"], 6, bloque)
+        # Con campo real: manda el campo, no el respaldo.
+        translator._campo_torneo = {"alive": 13, "paid": 5,
+                                    "rank": 11}
+        bloque = translator._bloque_torneo(descriptor)
+        self.assertEqual(bloque["players_remaining"], 13, bloque)
+        self.assertEqual(bloque["places_paid"], 5, bloque)
+
+    def test_resync_hereda_nombres_reales_en_lugar_de_placeholder(self):
+        # Regresión 2026-12-03, mesa 6, roomid 15099991: el snapshot
+        # anterior trae los nombres REALES (TableStatus) y el roster
+        # trae None en varios asientos (solo WinnerRSP los sembró).
+        # El resync construía los asientos con el placeholder
+        # «seatN» y la unión no lo reconocía como crecimiento (los
+        # nombres no coinciden) → discrepancia → el roster quedaba
+        # rancio y las acciones del asiento nuevo se rechazaban
+        # (ASIENTO_INVALIDO). El placeholder hereda el nombre real
+        # anterior del mismo asiento.
+        emitidos = []
+
+        def falso_apply(device_id, event):
+            emitidos.append(event)
+            return {"ok": True, "applied": True, "table": 6,
+                    "letra": "A", "table_key": 15099991}
+
+        translator = CcTranslator(device_id="jugador1",
+                                  apply=falso_apply)
+        translator.hero_uid = 14070159
+        translator.snapshot_sent = True
+        translator.hand_active = False
+        translator.room_info = {"roomid": 15099991}
+        translator.snapshot_roomid = 15099991
+        translator.snapshot_num_seats = 6
+        translator.snapshot_descriptor = {
+            "variant": "PLO5", "boards": 1, "format": "cash",
+            "sb": 2, "bb": 4}
+        # Snapshot anterior: 5 asientos con nombres REALES.
+        translator.snapshot_seats = [
+            {"seat": 1, "kind": "yo", "name": "pp14070159",
+             "stack": 431},
+            {"seat": 2, "kind": "rival", "name": "jugadorX",
+             "stack": 242},
+            {"seat": 3, "kind": "rival", "name": "talewa",
+             "stack": 200},
+            {"seat": 4, "kind": "rival", "name": "grichico",
+             "stack": 239},
+            {"seat": 5, "kind": "rival", "name": "jugadorY",
+             "stack": 1046},
+        ]
+        # Roster: el nuevo («C@du») trae nombre real; tres asientos
+        # solo los sembró WinnerRSP (nombre None -> placeholder).
+        translator._roster = {
+            0: {"uid": 14070159, "name": None, "chips": 431},
+            1: {"uid": 5756663, "name": None, "chips": 242},
+            2: {"uid": 3742435, "name": "talewa", "chips": 200},
+            3: {"uid": 11921414, "name": "grichico", "chips": 239},
+            4: {"uid": 9433999, "name": None, "chips": 1046},
+            5: {"uid": 1835030, "name": "C@du", "chips": 370},
+        }
+        translator._asientos_levantados = set()
+        translator.dealer_info = {"startInfo": [
+            {"seatid": i, "chips": c, "isInGame": True}
+            for i, c in enumerate([431, 242, 200, 239, 1046, 370])]}
+        self.assertTrue(translator._resync_snapshot())
+        self.assertEqual(len(emitidos), 1, emitidos)
+        asientos = {s["seat"]: s["name"]
+                    for s in emitidos[0]["seats"]}
+        self.assertEqual(asientos, {
+            1: "pp14070159", 2: "jugadorX", 3: "talewa",
+            4: "grichico", 5: "jugadorY", 6: "C@du"}, asientos)
+
 
 class TestFactorPantalla(unittest.TestCase):
     """El factor de presentación por mesa (números en pantalla).
@@ -1304,6 +1408,225 @@ class TestIngestaServidor(unittest.TestCase):
         self.assertAlmostEqual(consejo2["display_factor"], 0.01)
         self.assertAlmostEqual(
             consejo2["amount"] * consejo2["display_factor"], 1200.0)
+
+    def test_torneo_rebuy_cambio_mesa_sigue_aconsejando(self):
+        # Vivo 2026-12-03, jugador3, torneo MTT PLO5 PKO roomid
+        # 15122163, mesa 10, letra A, buy-in 35. Mano #170 (foto):
+        # 4 asientos, héroe seatid 0 (K♦ 8♣ 6♠ 5♦ 4♣), bote 4,000,
+        # Call 2,000 en pantalla; el cerebro aconseja y el héroe
+        # pierde todo y recompra. El torneo lo mueve de mesa: héroe
+        # a seatid 4, 6 asientos, mano #176, MISMO roomid.
+        # ANTES del arreglo, _bloque_torneo se llamaba sin num_seats
+        # (vía _on_mtt_rank y vía _resync_snapshot con
+        # snapshot_num_seats=None) y el descriptor no trae
+        # 'num_seats': len(self.roster) rompía con AttributeError y
+        # el paquete entero se descartaba. Sin resync, el receptor
+        # seguía con los 4 asientos viejos: la acción del asiento 5
+        # se rechazaba ASIENTO_INVALIDO, las cartas del héroe no
+        # llegaban (CARTAS_HEROE_AUSENTES) y el turno se
+        # desincronizaba (FUERA_DE_TURNO). Cero consejos desde el
+        # all-in de la mano #170 (18 AttributeError en 5 min).
+        # DESPUÉS: el resync reemite el snapshot con el roster
+        # nuevo, las hero_cards llegan y el héroe recibe consejo
+        # en la mano #176.
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        self._feed._advice_sims = 300
+        hero = 1001
+
+        def hint(blind):
+            return {"roomtype": 27, "blind": blind, "ante": 0,
+                    "roomid": 15122163,
+                    "room_name": "MTT PLO5 PKO",
+                    "seat_num": 6, "room_mode": "ROOM_MODE_CLUB",
+                    "room_type": "OMAHA_MTT_ROOM",
+                    "game_mode": "GAME_MODE_SNOWBALL_HUNTER_5_CARDS"}
+
+        def dealer(gameid, d, sb, bb, info):
+            return {"start_info": [dict(s) for s in info],
+                    "gameid": gameid, "is_in_squid_round": False,
+                    "dealer": d, "small_blind": sb, "big_blind": bb}
+
+        def post(seat, tipo, chips):
+            return {"seatid": seat, "actionType": tipo,
+                    "chips": chips}
+
+        def fold(seat):
+            return {"seatid": seat, "actionType": 1, "chips": 0}
+
+        def bet(seat, chips):
+            return {"seatid": seat, "actionType": 7, "chips": chips}
+
+        def notify(seat, to_call):
+            return {"seatid": seat, "call_need_chips": to_call,
+                    "min_chipin": 160000 if to_call else 0,
+                    "max_chipin": 4800000}
+
+        def sitdown(seat, uid, name):
+            return {"seatid": seat,
+                    "brief": {"uid": uid, "name": name}}
+
+        # Entrada al torneo + roster de la mano #170 (4 asientos,
+        # con nombres reales: sin ellos el cambio de elenco pasa
+        # por crecimiento y la prueba no reproduce el vivo).
+        entrada = [
+            rec("u0-info", "MttInfoRSP",
+                {"sng_info": {
+                    "game_mode": "GAME_MODE_SNOWBALL_HUNTER_5_CARDS",
+                    "room_type": "OMAHA_MTT_ROOM", "blind": 40000,
+                    "seat_num": 6,
+                    "reward_mode": "MTT_TOP_HEAVY"}}),
+            rec("u0-rank", "MttMyRankInfoBRC",
+                {"alive_player_num": 13, "itm_player_num": 5,
+                 "rank": 11}),
+            rec("u0-blind", "BlindStatusBRC",
+                {"current_blind_level": 8, "next_blind": 50000,
+                 "time": 349, "cur_blind": 40000}),
+            rec("u0-s0", "SitDownBRC",
+                sitdown(0, hero, "pp14070302")),
+            rec("u0-s1", "SitDownBRC",
+                sitdown(1, 1002, "el gato BV")),
+            rec("u0-s2", "SitDownBRC",
+                sitdown(2, 1003, "RNAAAA")),
+            rec("u0-s3", "SitDownBRC",
+                sitdown(3, 1004, "PARABELLUM")),
+            rec("u0-win", "WinnerRSP",
+                {"winner": [],
+                 "current_profit": [
+                     {"seatid": i,
+                      "uid": hero if i == 0 else 1002 + i - 1,
+                      "current_profit": 0} for i in range(4)]}),
+        ]
+        # Mano #170 (foto): héroe BB (seatid 0, K♦ 8♣ 6♠ 5♦ 4♣),
+        # el gato apuesta 280000 (2,800); el héroe enfrenta 200000
+        # (2,000 en pantalla).
+        info170 = [{"seatid": i, "chips": chips, "isInGame": True}
+                   for i, chips in enumerate(
+                       [2000000, 3706000, 15129500, 20730000])]
+        mano170 = [
+            rec("u1-dealer", "DealerInfoRSP",
+                dealer("261203200925-15122163-0000170-1", 2, 3, 0,
+                       info170)),
+            rec("u1-hint", "RoundHintMultipleTableRSP", hint(40000)),
+            rec("u1-rs", "RoundStartBRC",
+                {"stage": "ROUND_PRE_FLOP", "cur_blind": 40000}),
+            rec("u1-hc", "HandCardRSP",
+                {"card1": 269, "card2": 520, "card3": 1030,
+                 "card4": 261, "card5": 516, "canViewHand": True}),
+            rec("u1-sb", "ActionBRC", post(3, 8, 40000)),
+            rec("u1-bb", "ActionBRC", post(0, 9, 80000)),
+            rec("u1-bet", "ActionBRC", bet(1, 280000)),
+            rec("u1-f2", "ActionBRC", fold(2)),
+            rec("u1-f3", "ActionBRC", fold(3)),
+            rec("u1-notify", "ActionNotifyBRC", notify(0, 200000)),
+            rec("u1-cierre", "WinnerRSP",
+                {"winner": [{"seatid": 1, "uid": 1002,
+                            "chips": 400000}],
+                 "current_profit": [
+                     {"seatid": i,
+                      "uid": hero if i == 0 else 1002 + i - 1,
+                      "current_profit": 0} for i in range(4)]}),
+        ]
+        for registro in entrada + mano170:
+            feed_server._cc_ingest_packet(
+                "jugador3", paquete_cspacket(registro))
+        translator = feed_server._CC_TRANSLATORS["jugador3"]
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("snapshot"), 1,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hand_start"), 1,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hero_cards"), 1,
+                         stats)
+        self.assertEqual(stats["letra"], "A")
+        self.assertTrue(stats["mesa_creada"])
+        mesa = self._tabla_por_huella("15122163")
+        self.assertIsNotNone(mesa)
+        self.assertEqual(mesa["variant"], "PLO5")
+        self.assertEqual(mesa["big_blind"], 80000.0)
+        consejos170 = len(self.bridge.sent)
+        self.assertGreaterEqual(consejos170, 1, self.bridge.sent)
+        # El campo llega también DESPUÉS del snapshot (vivo: varias
+        # veces por mano): antes del arreglo, _on_mtt_rank rompía
+        # con AttributeError ('roster') y el paquete se descartaba.
+        feed_server._cc_ingest_packet(
+            "jugador3", paquete_cspacket(
+                rec("u1-rank", "MttMyRankInfoBRC",
+                    {"alive_player_num": 13, "itm_player_num": 5,
+                     "rank": 11})))
+        # Recompra + cambio de mesa: héroe a seatid 4, 6 asientos,
+        # nombres nuevos (el elenco cambió entero, mismo roomid).
+        feed_server._cc_ingest_packet(
+            "jugador3", paquete_cspacket(
+                rec("u2-rebuy", "RebuyNotifyRSP",
+                    {"left_time": 60, "seatid": 4})))
+        for seat, uid, name in (
+                (0, 2001, "jugadorA"), (1, 2002, "jugadorB"),
+                (2, 2003, "jugadorC"), (3, 2004, "jugadorD"),
+                (4, hero, "pp14070302"), (5, 2005, "RNAAAA")):
+            feed_server._cc_ingest_packet(
+                "jugador3", paquete_cspacket(
+                    rec("u2-s%d" % seat, "SitDownBRC",
+                        sitdown(seat, uid, name))))
+        feed_server._cc_ingest_packet(
+            "jugador3", paquete_cspacket(
+                rec("u2-win", "WinnerRSP",
+                    {"winner": [],
+                     "current_profit": [
+                         {"seatid": i,
+                          "uid": (hero if i == 4 else 2001 + i
+                                  if i < 4 else 2005),
+                          "current_profit": 0}
+                         for i in range(6)]})))
+        # Mano #176: héroe seatid 4 (asiento 5 del contrato),
+        # A♣ A♦ K♠ Q♣ 5♥; ciega chica 2, grande 3, el héroe es UTG
+        # y enfrenta la BB (80000 = 800 en pantalla).
+        info176 = [{"seatid": i, "chips": chips, "isInGame": True}
+                   for i, chips in enumerate(
+                       [17197000, 5190000, 2372500, 14293200,
+                        4800000, 21155500])]
+        mano176 = [
+            rec("u3-dealer", "DealerInfoRSP",
+                dealer("261203200925-15122163-0000176-3", 1, 2, 3,
+                       info176)),
+            rec("u3-hint", "RoundHintMultipleTableRSP", hint(40000)),
+            rec("u3-rs", "RoundStartBRC",
+                {"stage": "ROUND_PRE_FLOP", "cur_blind": 40000}),
+            rec("u3-hc", "HandCardRSP",
+                {"card1": 526, "card2": 270, "card3": 1037,
+                 "card4": 524, "card5": 773, "canViewHand": True}),
+            rec("u3-sb", "ActionBRC", post(2, 8, 40000)),
+            rec("u3-bb", "ActionBRC", post(3, 9, 80000)),
+            rec("u3-notify", "ActionNotifyBRC", notify(4, 80000)),
+        ]
+        for registro in mano176:
+            feed_server._cc_ingest_packet(
+                "jugador3", paquete_cspacket(registro))
+        stats = translator.stats()
+        # El resync reemitió el snapshot con el roster nuevo (2),
+        # la mano #176 se abrió y las hero_cards llegaron (2).
+        self.assertEqual(stats["sent_by_type"].get("snapshot"), 2,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hand_start"), 2,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hero_cards"), 2,
+                         stats)
+        # El héroe recibe consejo en la mano #176 (antes: cero
+        # consejos desde el all-in de la #170, con ASIENTO_INVALIDO
+        # + CARTAS_HEROE_AUSENTES + FUERA_DE_TURNO en la bitácora).
+        self.assertGreater(len(self.bridge.sent), consejos170,
+                           self.bridge.sent)
+        consejo176 = self.bridge.sent[-1][1]
+        # El cerebro FOLDEA AAKQ5 UTG 6-way (equity 0.208 < umbral
+        # 0.305, pot odds 0.4): es decisión del cerebro, no del
+        # pipeline — lo que esta prueba exige es que el consejo
+        # LLEGUE (antes: cero consejos desde el all-in de la #170).
+        self.assertEqual(consejo176["action"], "FOLD", consejo176)
+        self.assertAlmostEqual(consejo176["display_factor"], 0.01)
+        mesa = self._tabla_por_huella("15122163")
+        self.assertEqual(mesa["num_seats"], 6)
+        estado = self._feed.status(int(mesa["id"]))
+        self.assertEqual(estado["descriptor"]["format"], "torneo")
 
     def test_mano_con_asiento_en_cero_se_abre_y_aconseja(self):
         # Vivo 2026-12-03 (mesa 15084276): un asiento ocupado en 0
@@ -4493,6 +4816,117 @@ class TestStandUpMediaMano(TestIngestaServidor):
         self.assertEqual(status, 400, payload)
         self.assertEqual(payload["error"]["code"], "ASIENTO_INVALIDO",
                          payload)
+
+
+class TestBotonMuertoYRelevo(TestIngestaServidor):
+    """Botón muerto + relevo de asiento (vivo 2026-12-03, mesa 6,
+    PLO5, roomid 15099991, jugador1): el jugador del botón se sale
+    y la mano siguiente trae el botón en ese asiento vacío; después
+    llega un jugador nuevo a ese asiento y actúa.
+
+    Regla de Hugo (2026-12-03 ~16:01 CST): el botón, si ya tocaba
+    ahí, tiene que SEGUIR ahí (botón muerto) — NO se mueve al
+    siguiente ocupado. Las ciegas las postean los siguientes
+    ocupados (obligadas). El roster debe actualizarse en CADA cambio
+    de asiento (salida Y llegada) para que las acciones del nuevo
+    se acepten.
+
+    Antes: el hand_start con botón en asiento vacío se rechazaba
+    (ASIENTO_INVALIDO, «mano que no juega») y las acciones del
+    asiento del nuevo se rechazaban (ASIENTO_INVALIDO, roster
+    rancio). Después: la mano abre con el botón muerto en el 6 y
+    aconseja, y el relevo entra en el roster y sus acciones se
+    aceptan.
+    """
+
+    CHIPS = [560, 134, 5244, 3690, 536, 5154]
+    GAMEID_1 = "261202202334-15084276-0000471-1"
+    GAMEID_2 = "261202202334-15084276-0000472-1"
+    GAMEID_3 = "261202202334-15084276-0000473-1"
+
+    def _alimentar(self, registros):
+        for registro in registros:
+            feed_server._cc_ingest_packet(
+                "jugador1", paquete_cspacket(registro))
+
+    def _accion(self, prefijo, seatid, tipo, chips, hand_chips=None):
+        js = {"seatid": seatid, "actionType": tipo, "chips": chips}
+        if hand_chips is not None:
+            js["handChips"] = hand_chips
+        return rec(prefijo, "ActionBRC", js)
+
+    def _cierre(self, prefijo, seatids, winner_seatid, chips):
+        profit = [{"seatid": i, "uid": 1001 + i,
+                   "current_profit": 0} for i in seatids]
+        return [rec(prefijo, "WinnerRSP",
+                    {"winner": [{"seatid": winner_seatid,
+                                 "uid": 1001 + winner_seatid,
+                                 "chips": chips}],
+                     "current_profit": profit})]
+
+    def test_boton_muerto_abre_mano_y_relevo_actua(self):
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        # Mano 1: 6 asientos, botón 4, SB 5, BB 6; el héroe (asiento
+        # 1) recibe consejo al abrir (es UTG tras la BB).
+        self._alimentar(self._apertura_pista(
+            self.GAMEID_1, list(self.CHIPS), prefijo="a"))
+        consejos1 = len(self.bridge.sent)
+        self.assertGreaterEqual(consejos1, 1, self.bridge.sent)
+        mesa = self._tabla_por_huella("15084276")
+        self.assertEqual(mesa["num_seats"], 6)
+        # Cierre mano 1 (bote 6: SB 2 + BB 4, se lo lleva la BB).
+        self._alimentar(self._cierre("a-win", range(6), 5, 6))
+        # El jugador del botón de la mano siguiente (asiento 6,
+        # seatid 5, uid 1006) se sale entre manos.
+        self._alimentar([rec("a-up", "StandUpBRC", {"seatid": 5})])
+        # Mano 2: el botón QUEDA en el 6 (muerto, vacío); la ciega
+        # chica la postea el héroe (asiento 1, siguiente ocupado
+        # tras el 6) y la grande el asiento 2.
+        self._alimentar(self._apertura_pista(
+            self.GAMEID_2, list(self.CHIPS[:5]), dealer=5, sb=0, bb=1,
+            prefijo="b", con_cierre_previo=False))
+        translator = feed_server._CC_TRANSLATORS["jugador1"]
+        estado = self._feed.status(translator.table)
+        self.assertEqual(estado["phase"], "hand", estado)
+        self.assertEqual(estado["hand_id"], self.GAMEID_2, estado)
+        # El botón muerto sigue en el 6 (no se movió al 1).
+        sesion = self._sessions[int(translator.table)]
+        self.assertEqual(sesion.button, 6, sesion.snapshot())
+        # UTG (3), 4 y 5 igualan; el héroe (SB) recibe consejo.
+        self._alimentar([
+            self._accion("b-c2", 2, "ACTION_CALL", 4, 5240),
+            self._accion("b-c3", 3, "ACTION_CALL", 4, 3686),
+            self._accion("b-c4", 4, "ACTION_CALL", 4, 532),
+        ])
+        self.assertGreater(len(self.bridge.sent), consejos1,
+                           self.bridge.sent)
+        # Cierre mano 2 (bote 18: SB 2 + BB 4 + 3 calls de 4).
+        self._alimentar(self._cierre("b-win", range(5), 1, 18))
+        # Relevo: un jugador nuevo se sienta en el 6 (seatid 5).
+        self._alimentar([rec("b-sd", "SitDownBRC",
+                            {"seatid": 5,
+                             "brief": {"uid": 2006, "name": "C@du"}})])
+        # Mano 3: el nuevo está repartido (start_info lo trae); el
+        # resync lo mete en el roster (crecimiento) y sus acciones
+        # se aceptan.
+        self._alimentar(self._apertura_pista(
+            self.GAMEID_3, [560, 134, 5244, 3690, 536, 370],
+            dealer=0, sb=1, bb=2, prefijo="c",
+            con_cierre_previo=False))
+        mesa = self._tabla_por_huella("15084276")
+        self.assertEqual(mesa["num_seats"], 6)
+        asientos = {r["seat"]: r for r in mesa["seats"]}
+        self.assertEqual(asientos[6]["kind"], "rival", mesa)
+        self.assertEqual(asientos[6]["name"], "C@du", mesa)
+        consejos2 = len(self.bridge.sent)
+        self._alimentar([
+            self._accion("c-c3", 3, "ACTION_CALL", 4, 3686),
+            self._accion("c-c4", 4, "ACTION_CALL", 4, 532),
+            self._accion("c-c5", 5, "ACTION_CALL", 4, 366),
+        ])
+        self.assertGreater(len(self.bridge.sent), consejos2,
+                           self.bridge.sent)
 
 
 class TestCambioMesa(unittest.TestCase):

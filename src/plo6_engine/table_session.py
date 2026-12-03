@@ -1000,10 +1000,15 @@ class TableSession:
         occupied = sorted(self._seats)
         if button is not None:
             if isinstance(button, bool) or not isinstance(button, int) \
-                    or button not in self._seats:
+                    or not 1 <= button <= self.num_seats:
                 raise TableSessionError(
-                    f"Botón inválido: {button!r} (debe ser un asiento ocupado)."
+                    f"Botón inválido: {button!r} (debe ser un asiento "
+                    f"de la mesa, 1..{self.num_seats})."
                 )
+            # Botón muerto (Hugo, 2026-12-03): el botón se queda en
+            # el asiento vacío (el del botón se salió); no se mueve.
+            # _set_turn_after lo salta: el turno va al siguiente
+            # ocupado (la ciega chica, obligada).
             self.button = button
         elif occupied:
             if self.button is None or self.button not in self._seats:
@@ -1068,8 +1073,11 @@ class TableSession:
         if isinstance(street_index, bool) or not isinstance(street_index, int) \
                 or not 0 <= street_index < len(STREET_NAMES):
             raise TableSessionError(f"Calle inválida: {street_index!r}")
-        if button is not None and button not in self._seats:
-            raise TableSessionError(f"Botón en asiento no ocupado: {button!r}")
+        if button is not None and (
+                isinstance(button, bool) or not isinstance(button, int)
+                or not 1 <= button <= self.num_seats):
+            raise TableSessionError(
+                f"Botón en asiento inválido: {button!r}")
         if turn_seat is not None and turn_seat not in self._seats:
             raise TableSessionError(f"Turno en asiento no ocupado: {turn_seat!r}")
         for label, value in (("bote de calles anteriores", pot_carried),

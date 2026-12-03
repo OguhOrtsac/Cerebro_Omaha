@@ -2199,7 +2199,7 @@ class CcTranslator:
             return None
         num_seats = _as_int(num_seats) \
             or _as_int(descriptor.get("num_seats")) \
-            or len(self.roster) or 6
+            or len(self._roster) or 6
         campo = self._campo_torneo or {}
         vivos = _as_int(campo.get("alive")) or num_seats
         pagados = _as_int(campo.get("paid")) or 1
@@ -3451,6 +3451,24 @@ class CcTranslator:
                     continue
                 seats.append({**prev, "stack": 0})
         seats.sort(key=lambda s: s["seat"])
+        # Nombres (vivo 2026-12-03, mesa 6): el resync construye
+        # los asientos desde start_info + roster, y si el roster no
+        # trae el nombre pone el placeholder «seatN». Pero el
+        # snapshot anterior trae los nombres REALES (TableStatus):
+        # si se reemite con placeholders, la unión no lo reconoce
+        # como crecimiento (los nombres no coinciden) y lo rechaza
+        # como discrepancia — el roster queda rancio y las acciones
+        # del asiento nuevo se rechazan (ASIENTO_INVALIDO). El
+        # placeholder hereda el nombre real anterior del mismo
+        # asiento (si el jugador cambió de verdad, el roster trae
+        # su nombre real y no es placeholder).
+        prev_by_seat = {s["seat"]: s for s in self.snapshot_seats}
+        for s in seats:
+            if s["name"] == "seat%s" % s["seat"]:
+                prev = prev_by_seat.get(s["seat"])
+                if prev is not None and prev.get("name") \
+                        and prev["name"] != "seat%s" % s["seat"]:
+                    s["name"] = prev["name"]
         heroes = [s for s in seats if s["kind"] == "yo"]
         if len(heroes) != 1:
             return False

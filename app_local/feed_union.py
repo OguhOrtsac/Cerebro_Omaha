@@ -312,6 +312,57 @@ def snapshot_is_roster_shrink(old_fingerprint: str, event: dict) -> bool:
     return True
 
 
+def snapshot_is_roster_replacement(old_fingerprint: str, event: dict) -> bool:
+    """True si el snapshot REEMPLAZA el elenco entero respecto a la
+    huella pública ya aplicada: la misma mesa (mismo descriptor),
+    pero asientos y nombres nuevos — ni crecimiento ni encogida.
+
+    Vivo 2026-12-03, torneo jugador3 (MTT PLO5, roomid 15122163):
+    tras la recompra el héroe cambia de mesa (balanceo del torneo):
+    mismo roomid, misma variante y ciegas, pero el elenco cambió
+    entero (el héroe pasa del asiento 0 al 4 y los rivales son
+    otros). Sin esta regla la unión lo tomaba por discrepancia
+    pública (alarma ``snapshot_publico_discrepa``) y NO lo aplicaba:
+    la mesa se quedaba con el elenco viejo (héroe en su asiento
+    viejo, asientos 5-6 vacíos), las cartas del héroe llegaban a
+    otro asiento (hero_cards_known False) y no había consejo en la
+    mano nueva. «Reemplazo» significa, con precisión:
+      * mismo descriptor (ver ``_snapshot_rosters``);
+      * el elenco CAMBIA de verdad: al menos un asiento viejo
+        desaparece o cambia de nombre (no es el mismo elenco con
+        otros stacks: los stacks no se comparan);
+      * NI crecimiento (todos los viejos presentes con el mismo
+        nombre, solo asientos nuevos) NI encogida (lo simétrico):
+        esas ya las cubren sus reglas y se evalúan antes;
+      * Y la MAYORÍA del elenco viejo cambió (menos de la mitad
+        de los asientos viejos conserva su nombre): un solo
+        renombre sigue siendo alarma, no reemplazo.
+
+    Cualquier otra diferencia sigue siendo alarma, como antes.
+    """
+    rosters = _snapshot_rosters(old_fingerprint, event)
+    if rosters is None:
+        return False
+    old_seats, new_seats = rosters
+    if old_seats == new_seats:
+        return False
+    if snapshot_is_roster_growth(old_fingerprint, event):
+        return False
+    if snapshot_is_roster_shrink(old_fingerprint, event):
+        return False
+    # Y la MAYORÍA del elenco viejo cambió: si casi todos los
+    # asientos viejos siguen con el mismo nombre (un solo renombre
+    # o un cambio puntual), eso sigue siendo alarma, no reemplazo
+    # (test_cambiar_un_jugador_presente_sigue_siendo_alarma: un
+    # nombre cambiado de 5 NO es un balanceo de torneo). En el
+    # balanceo vivo (jugador3) ningún asiento conservó su nombre.
+    kept = sum(1 for seat, name in old_seats.items()
+               if new_seats.get(seat) == name)
+    if kept * 2 >= len(old_seats):
+        return False
+    return True
+
+
 def snapshot_is_level_up(old_fingerprint: str, event: dict) -> bool:
     """True si el snapshot es una SUBIDA DE NIVEL de torneo
     respecto a la huella pública ya aplicada: la misma mesa, el
