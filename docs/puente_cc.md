@@ -291,3 +291,79 @@ La suite completa está en 95 pruebas en verde.
   semántica de `ActionBRC.chips` (incluido el valor de fichas
   de un CALL) siguen sin verificarse: solo se cierran con
   tráfico en vivo.
+
+## Estado instantáneo del puente CC y la ingesta (cc-estado y /salud)
+
+Problema que resuelve: hasta ahora, saber si llegan los datos al
+cerebro exigía entrar a la consola Vultr (30-60 min por revisión).
+Los contadores ya vivían en memoria; lo único que faltaba era
+exponerlos. Ahora se ven en segundos, sin entrar al servidor.
+
+### Qué cuenta cada lado
+
+- **Puente** (`CCBridge.stats()`, `app_local/cc_server.py`): por
+  dispositivo (usuario del panel), acumulados desde que arrancó el
+  proceso y que sobreviven a las reconexiones y a las
+  desconexiones: CSLogin recibidos, CSPackets recibidos, CSPings
+  recibidos, SCAction enviados, y el último visto de cada tipo
+  (`last_login`, `last_packet`, `last_ping`, `last_scaction`).
+  También cuenta cuántos CSPackets llegaron en el último minuto.
+  Antes, `packets` se reiniciaba a 0 en cada CSLogin; ahora se
+  arrastra entre reconexiones (y `connected_devices()` también lo
+  muestra acumulado).
+- **Ingesta** (`CcTranslator.stats()`, `app_local/cc_ingest.py`):
+  por dispositivo, CSPackets recibidos, registros PPP procesados,
+  eventos aplicados (y por tipo), descartados con su motivo
+  (`descartados_por_motivo`, con las claves que ya usaba el
+  traductor: `json_invalido`, `packetid_sin_mapeo`,
+  `receptor_rechazo`, `sin_mano_activa`, `sin_hand_id`, etc.),
+  últimos descartes (los 5 últimos, con `packet_id` y `reason`),
+  cartas pendientes por falta del mapa de cartas
+  (`cartas_pendientes_codec`, una vez por qué+mano) y si hay
+  hero_cards pendientes ahora mismo, y las marcas de tiempo de
+  última aplicación y último rechazo. La lista de descartes está
+  capada a los últimos 50 para que no crezca sin límite.
+- **Global** (`feed_server.py`, `_CC_INGEST_STATS`): paquetes que
+  entraron al callback de ingesta y paquetes descartados por
+  excepción antes de llegar al traductor.
+
+### GET /panel/api/admin/cc-estado (sesión de admin)
+
+En `_panel_get`, junto a `/panel/api/admin/mesas-activas`, con la
+misma autenticación (`_require_admin()`, cookie `panel_admin`).
+Devuelve `desde` (arranque del proceso), el estado del puente
+(activo, puerto), el mapa de cartas (cargado, nº de códigos), los
+contadores globales de ingesta y una fila por dispositivo con sus
+contadores del puente y su ingesta (letra, mesa, huella, snapshot
+enviado, avisos y pendientes incluidos). **Nunca cartas ni datos
+de juego: solo contadores, tiempos y motivos.**
+
+Ejemplo de lectura mientras Hugo juega: un dispositivo conectado
+con `packets` subiendo y `eventos_aplicados` en 0 y `descartados`
+subiendo con motivo `receptor_rechazo` dice que la app sí manda y
+la ingesta lo está tirando; `packets` en 0 con el dispositivo
+conectado dice que la app no manda paquetes de juego (solo pings);
+`cartas_pendientes_codec` mayor que 0 con `hero_cards` aplicado en
+0 dice que las cartas llegan pero no hay mapa para traducirlas.
+
+### GET /salud (público, sin sesión)
+
+`{"ok": true, "servidor": "feed", "cc": {...}}`. Los mismos
+totales en agregado, **sin identificadores**: dispositivos CC
+conectados, CSPackets recibidos (total y último minuto), eventos
+aplicados, descartados, último paquete recibido, última aplicación
+y último rechazo (timestamps ISO), si hay cartas pendientes y si
+hay mapa de cartas cargado, y `desde`. Ni usuarios, ni letras, ni
+mesas, ni huellas, ni cartas, ni datos de juego. Es lo que Nena
+consulta por HTTPS desde fuera, sin sesión, cada pocos segundos,
+para decir si llegan los datos sin entrar a Vultr ni pedir códigos.
+
+### Pruebas
+
+`tests/test_cc_estado.py` (8 tests): contadores del puente con la
+APK simulada (login/ping/paquete/consejo) y su supervivencia a la
+reconexión y a la desconexión; contadores de la ingesta con una
+mano PLO5 completa más descartes, y sin mapa de cartas (las cartas
+pendientes se cuentan); el endpoint con sesión (200, contadores
+correctos, sin cartas) y sin sesión (401); `/salud` con los
+agregados sin identificadores y sin puente (ceros, sin fallar).

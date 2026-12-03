@@ -17,7 +17,10 @@ Rutas (las únicas que existen en esta caja):
     GET  /api/feed/state    la foto de la mesa (con llave)
     GET  /api/feed/advice   el consejo, recalculado (con llave)
     GET  /api/feed/source   el interruptor (con llave)
-    GET  /salud             «estoy vivo» (sin llave, no dice nada más)
+    GET  /salud             «estoy vivo» (sin llave) + agregados
+                           SIN identificadores del estado CC/ingesta
+                           (ver _cc_salud): totales y tiempos, sin
+                           usuarios, letras, mesas ni cartas
 
 Y SOLO si el Super Panel está configurado (cuenta del
 superadministrador creada con ``--panel-crear-admin`` o la
@@ -74,7 +77,9 @@ import os
 import ssl
 import sys
 import threading
+import time
 import urllib.parse
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -848,6 +853,11 @@ def _cc_send_advice(table_id, screen, advice):
 _CC_TRANSLATORS: dict = {}
 _CC_CARD_CODEC = None
 _CC_CARD_CODEC_LOADED = False
+# Contadores globales de la ingesta CC (para cc-estado y /salud):
+# paquetes que entraron al callback y paquetes que se descartaron
+# por excepción antes de llegar al traductor (el único print de la
+# ingesta). Los contadores por dispositivo viven en cada traductor.
+_CC_INGEST_STATS = {"paquetes": 0, "excepciones": 0}
 
 
 def _cc_card_codec():
@@ -931,6 +941,7 @@ def _cc_ingest_packet(device_id, packet):
     """
     try:
         with _LOCK:
+            _CC_INGEST_STATS["paquetes"] += 1
             translator = _CC_TRANSLATORS.get(device_id)
             if translator is None:
                 translator = CcTranslator(
@@ -939,8 +950,155 @@ def _cc_ingest_packet(device_id, packet):
                 _CC_TRANSLATORS[device_id] = translator
             translator.feed_packet(packet)
     except Exception as exc:
+        with _LOCK:
+            _CC_INGEST_STATS["excepciones"] += 1
         print(f"CC ingest: paquete de {device_id} descartado: "
               f"{type(exc).__name__}: {exc}")
+
+
+def _hace_s(iso):
+    """Segundos desde un timestamp ISO (UTC), o None si no hay."""
+    if not iso:
+        return None
+    try:
+        stamp = datetime.fromisoformat(str(iso))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=timezone.utc)
+    return max(0, int(time.time() - stamp.timestamp()))
+
+
+def _cc_estado():
+    """Snapshot del puente CC y la ingesta, para el Super Panel.
+
+    Contadores y tiempos por dispositivo; NUNCA cartas ni datos
+    de juego. Lo lee GET /panel/api/admin/cc-estado (sesión de
+    admin) y lo reutiliza /salud en agregado, sin identificadores
+    (ver _cc_salud)."""
+    with _LOCK:
+        translators = {d: t.stats()
+                       for d, t in _CC_TRANSLATORS.items()}
+        ingest = dict(_CC_INGEST_STATS)
+    puente = _CC.stats() if _CC is not None else None
+    codec = _cc_card_codec()
+
+    def entrada(device_id, info, tr):
+        """Una fila de dispositivo: puente + ingesta de esa pantalla."""
+        return {
+            "device_id": device_id,
+            "conectado": bool((info or {}).get("connected")),
+            "connected_at": (info or {}).get("connected_at"),
+            "last_ping_hace_s": _hace_s((info or {}).get("last_ping")),
+            "last_packet_hace_s": _hace_s(
+                (info or {}).get("last_packet")),
+            "last_login_hace_s": _hace_s((info or {}).get("last_login")),
+            "last_scaction_hace_s": _hace_s(
+                (info or {}).get("last_scaction")),
+            "logins": (info or {}).get("logins", 0),
+            "packets": (info or {}).get("packets", 0),
+            "pings": (info or {}).get("pings", 0),
+            "scactions": (info or {}).get("scactions", 0),
+            "working_mode": (info or {}).get("working_mode"),
+            "game_type": (info or {}).get("game_type"),
+            # La ingesta de esta pantalla (su traductor sobrevive
+            # a la desconexión: sigue aquí aunque el CC se caiga).
+            "ingesta": {
+                "paquetes": tr.get("paquetes", 0),
+                "registros": tr.get("registros", 0),
+                "eventos_aplicados": tr.get("eventos_aplicados", 0),
+                "sent_by_type": tr.get("sent_by_type", {}),
+                "descartados": tr.get("descartados", 0),
+                "descartados_por_motivo": tr.get(
+                    "descartados_por_motivo", {}),
+                "ultimos_descartes": (tr.get("untranslated") or [])[-5:],
+                "cartas_pendientes_codec": tr.get(
+                    "cartas_pendientes_codec", 0),
+                "cartas_pendientes_ahora": tr.get(
+                    "cartas_pendientes_ahora", {}),
+                "last_applied_at": tr.get("last_applied_at"),
+                "last_rejected_at": tr.get("last_rejected_at"),
+                "snapshot_sent": tr.get("snapshot_sent", False),
+                "warnings": (tr.get("warnings") or [])[-5:],
+                "pending": tr.get("pending", []),
+                "letra": tr.get("letra"),
+                "table": tr.get("table"),
+                "table_key": tr.get("table_key"),
+                "mesa_creada": tr.get("mesa_creada"),
+            } if tr else None,
+        }
+
+    dispositivos = []
+    vistos = set()
+    if puente is not None:
+        for device_id, info in sorted(
+                puente["dispositivos"].items()):
+            dispositivos.append(entrada(
+                device_id, info, translators.get(device_id)))
+            vistos.add(device_id)
+    for device_id, tr in sorted(translators.items()):
+        if device_id not in vistos:
+            dispositivos.append(entrada(device_id, None, tr))
+    return {
+        "desde": puente["desde"] if puente is not None else None,
+        "puente": {"activo": puente["activo"] if puente is not None
+                   else False,
+                   "puerto": puente["puerto"] if puente is not None
+                   else None},
+        "mapa_cartas": {"cargado": bool(codec and codec.configured),
+                        "codigos": len(codec.mapping) if codec else 0},
+        "ingesta": ingest,
+        "dispositivos": dispositivos,
+    }
+
+
+def _cc_salud():
+    """Agregados SIN identificadores del estado CC/ingesta, para
+    GET /salud. Solo totales y tiempos: ni usuarios, ni letras,
+    ni mesas, ni cartas, ni datos de juego. Es lo que Nena puede
+    consultar por HTTPS desde fuera, sin sesión, cada pocos
+    segundos, para decir si llegan los datos."""
+    with _LOCK:
+        translators = [t.stats() for t in _CC_TRANSLATORS.values()]
+        ingest = dict(_CC_INGEST_STATS)
+    puente = _CC.stats() if _CC is not None else None
+    codec = _cc_card_codec()
+    if puente is not None:
+        packets = puente["totales"].get("packets", 0)
+        ultimo_paquete = puente.get("ultimo_paquete")
+        dispositivos = puente["dispositivos_conectados"]
+        ultimo_minuto = puente.get("packets_ultimo_minuto", 0)
+        desde = puente.get("desde")
+    else:
+        packets = sum(t.get("paquetes", 0) for t in translators)
+        ultimo_paquete = None
+        dispositivos = 0
+        ultimo_minuto = 0
+        desde = None
+    aplicados = sum(t.get("eventos_aplicados", 0) for t in translators)
+    descartados = sum(t.get("descartados", 0) for t in translators) \
+        + ingest.get("excepciones", 0)
+    ultimas = [t.get("last_applied_at") for t in translators
+               if t.get("last_applied_at")]
+    rechazos = [t.get("last_rejected_at") for t in translators
+                if t.get("last_rejected_at")]
+    cartas_pendientes = any(
+        (t.get("cartas_pendientes_codec", 0) or 0) > 0
+        or (t.get("cartas_pendientes_ahora") or {}).get("hero_cards")
+        for t in translators)
+    return {
+        "dispositivos_conectados": dispositivos,
+        "packets_recibidos": packets,
+        "packets_ultimo_minuto": ultimo_minuto,
+        "eventos_aplicados": aplicados,
+        "descartados": descartados,
+        "ultimo_paquete": ultimo_paquete,
+        "ultima_aplicacion": max(ultimas) if ultimas else None,
+        "ultimo_rechazo": max(rechazos) if rechazos else None,
+        "cartas_pendientes": bool(cartas_pendientes),
+        "mapa_cartas": bool(codec and codec.configured),
+        "desde": desde,
+    }
 
 
 def _panel_attribute(table_id):
@@ -1165,6 +1323,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._require_admin()
                 self._send_json(200, {"mesas": _mesas_activas()})
                 return
+            if path == "/panel/api/admin/cc-estado":
+                self._require_admin()
+                self._send_json(200, _cc_estado())
+                return
             if path == "/panel/api/admin/estadisticas":
                 self._require_admin()
                 user_raw = query.get("user_id", [None])[0]
@@ -1342,7 +1504,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         if path == "/salud":
-            self._send_json(200, {"ok": True, "servidor": "feed"})
+            # «estoy vivo» + agregados SIN identificadores del
+            # estado CC/ingesta (ver _cc_salud): Nena lo consulta
+            # por HTTPS desde fuera, sin sesión, para saber en
+            # segundos si llegan los datos. Ni usuarios, ni letras,
+            # ni mesas, ni cartas, ni datos de juego.
+            self._send_json(200, {"ok": True, "servidor": "feed",
+                                  "cc": _cc_salud()})
             return
         if path == "/panel" or path.startswith("/panel/"):
             self._panel_get(path)

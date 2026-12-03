@@ -69,6 +69,7 @@ feed HTTP, en su propio puerto TCP (19001 por defecto).
 
 from __future__ import annotations
 
+from collections import deque
 import copy
 import json
 import socket
@@ -478,6 +479,15 @@ class CCBridge:
         self._server: socketserver.ThreadingTCPServer | None = None
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        # Contadores persistentes por dispositivo (para el estado
+        # instantáneo: cc-estado y /salud). A diferencia del dict
+        # de conexión (_clients), estos NO se reinician al
+        # reconectar: son acumulados desde que arrancó el proceso.
+        self._started_at = _iso_now()
+        self._stats: dict[str, dict] = {}
+        # Épocas (time.time) de los CSPacket recibidos, acotadas:
+        # para contar cuántos llegaron en el último minuto.
+        self._packet_times: deque = deque(maxlen=1000)
         # Callback de ingesta de tráfico de mesa:
         # ``on_cspacket(device_id, packet)`` con el CSPacket ya
         # decodificado (``parse_cspacket``). Lo registra quien
@@ -521,14 +531,73 @@ class CCBridge:
             server.server_close()
 
     def connected_devices(self) -> dict[str, dict]:
-        """{device_id: {connected_at, last_ping, logins,
-        packets}} — para el panel y el diagnóstico."""
+        """{device_id: {connected_at, last_ping, last_login,
+        last_packet, last_scaction, logins, packets, pings,
+        scactions, ...}} — para el panel y el diagnóstico.
+
+        Es el estado de la CONEXIÓN actual: los contadores se
+        arrastran entre reconexiones del mismo dispositivo, pero
+        el dispositivo desaparece al desconectar. Para contadores
+        acumulados que sobreviven a la desconexión, ver
+        ``stats()``."""
         with self._lock:
             return {
                 device: {k: v for k, v in info.items()
                          if k != "conn" and k != "lock"}
                 for device, info in self._clients.items()
             }
+
+    @staticmethod
+    def _new_stat() -> dict:
+        """Registro persistente de contadores de un dispositivo."""
+        return {"logins": 0, "packets": 0, "pings": 0, "scactions": 0,
+                "last_login": None, "last_packet": None,
+                "last_ping": None, "last_scaction": None,
+                "connected_at": None, "connected": False}
+
+    def _stat_locked(self, device_id: str) -> dict:
+        """El registro persistente de un dispositivo. Solo se llama
+        con ``_lock`` tomado."""
+        stat = self._stats.get(device_id)
+        if stat is None:
+            stat = self._new_stat()
+            self._stats[device_id] = stat
+        return stat
+
+    def stats(self) -> dict:
+        """Snapshot de contadores del puente (para cc-estado y
+        /salud). Solo contadores y tiempos; sin datos de juego.
+
+        Los contadores son acumulados por dispositivo desde que
+        arrancó el proceso y sobreviven a las reconexiones y a
+        las desconexiones (el dispositivo sigue listado con
+        ``connected: False``)."""
+        with self._lock:
+            devices = {d: dict(s) for d, s in self._stats.items()}
+            packet_times = list(self._packet_times)
+        now = time.time()
+        totals = {}
+        for key in ("logins", "packets", "pings", "scactions"):
+            totals[key] = sum(d.get(key, 0) or 0
+                              for d in devices.values())
+        last_packet = None
+        for info in devices.values():
+            stamp = info.get("last_packet")
+            if stamp and (last_packet is None or stamp > last_packet):
+                last_packet = stamp
+        return {
+            "desde": self._started_at,
+            "activo": self._server is not None,
+            "puerto": (self._server.server_address[1]
+                       if self._server is not None else self.port),
+            "dispositivos_conectados": sum(
+                1 for d in devices.values() if d.get("connected")),
+            "dispositivos": devices,
+            "totales": totals,
+            "packets_ultimo_minuto": sum(
+                1 for t in packet_times if now - t <= 60),
+            "ultimo_paquete": last_packet,
+        }
 
     def send_settings(self, device_id: str, *,
                       settings: dict | None = None) -> bool:
@@ -610,6 +679,15 @@ class CCBridge:
             with clock:
                 self._seq += 1
                 conn.sendall(frame_package(SC_ACTION, data, self._seq))
+            now = _iso_now()
+            with self._lock:
+                info = self._clients.get(str(device_id))
+                if info is not None:
+                    info["scactions"] = info.get("scactions", 0) + 1
+                    info["last_scaction"] = now
+                stat = self._stat_locked(str(device_id))
+                stat["scactions"] += 1
+                stat["last_scaction"] = now
             return True
         except (OSError, ConnectionError):
             self._drop(str(device_id), conn)
@@ -620,6 +698,10 @@ class CCBridge:
             info = self._clients.get(device_id)
             if info is not None and info["conn"] is conn:
                 del self._clients[device_id]
+                stat = self._stats.get(device_id)
+                if stat is not None:
+                    stat["connected"] = False
+                    stat["connected_at"] = None
         try:
             conn.close()
         except OSError:
@@ -639,20 +721,38 @@ class CCBridge:
                 if pkg_type == CS_LOGIN:
                     login = parse_cslogin(data)
                     device_id = login["device_id"] or "sin_device"
+                    now = _iso_now()
                     with self._lock:
                         old = self._clients.get(device_id)
+                        # Los contadores se arrastran entre
+                        # reconexiones del mismo dispositivo: del
+                        # registro persistente si la conexión
+                        # anterior ya se cerró (antes se reiniciaban
+                        # a 0 en cada CSLogin).
+                        prev = old if old is not None \
+                            else self._stats.get(device_id) or {}
                         self._clients[device_id] = {
                             "conn": conn, "lock": lock,
-                            "connected_at": _iso_now(),
-                            "last_ping": None,
-                            "logins": (old or {}).get("logins", 0) + 1,
-                            "packets": 0,
+                            "connected_at": now,
+                            "last_ping": prev.get("last_ping"),
+                            "last_login": now,
+                            "last_packet": prev.get("last_packet"),
+                            "last_scaction": prev.get("last_scaction"),
+                            "logins": prev.get("logins", 0) + 1,
+                            "packets": prev.get("packets", 0),
+                            "pings": prev.get("pings", 0),
+                            "scactions": prev.get("scactions", 0),
                             # El modo elegido sobrevive a la
                             # reconexión del mismo dispositivo.
                             "working_mode": (old or {}).get(
                                 "working_mode"),
                             "game_type": (old or {}).get("game_type"),
                         }
+                        stat = self._stat_locked(device_id)
+                        stat["logins"] += 1
+                        stat["last_login"] = now
+                        stat["connected"] = True
+                        stat["connected_at"] = now
                     if old is not None and old["conn"] is not conn:
                         try:
                             old["conn"].close()
@@ -669,15 +769,28 @@ class CCBridge:
                     self._send(conn, lock, SC_FUEL_BALANCE,
                                encode_fuel_balance(self.fuel_coins,
                                                    device_id))
+                    now = _iso_now()
                     with self._lock:
                         info = self._clients.get(device_id)
                         if info is not None:
-                            info["last_ping"] = _iso_now()
+                            info["last_ping"] = now
+                            info["pings"] = info.get("pings", 0) + 1
+                        if device_id:
+                            stat = self._stat_locked(device_id)
+                            stat["pings"] += 1
+                            stat["last_ping"] = now
                 elif pkg_type == CS_PACKET:
+                    now = _iso_now()
                     with self._lock:
                         info = self._clients.get(device_id)
                         if info is not None:
                             info["packets"] += 1
+                            info["last_packet"] = now
+                        if device_id:
+                            stat = self._stat_locked(device_id)
+                            stat["packets"] += 1
+                            stat["last_packet"] = now
+                            self._packet_times.append(time.time())
                     # Tráfico de mesa hacia el cerebro (el camino
                     # de datos por CC): se entrega al callback de
                     # ingesta si hay uno registrado. El callback
