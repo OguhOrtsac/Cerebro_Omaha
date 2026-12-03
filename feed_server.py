@@ -105,7 +105,7 @@ ROOT = _find_root()
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "app_local"))
 
-from cc_ingest import CcTranslator, load_card_map  # noqa: E402
+from cc_ingest import CC_CARD_MAP, CcTranslator, PppCardCodec, load_card_map  # noqa: E402
 from cc_server import CCBridge  # noqa: E402
 from feed_core import FeedHub  # noqa: E402
 from feed_keys import (  # noqa: E402
@@ -784,7 +784,8 @@ def _start_cc(host):
         fuel = int(os.environ.get("CC_FUEL_COINS", "1000000"))
         _CC = CCBridge(host, port, fuel_coins=fuel,
                        action_delay_ms=delay)
-        _cc_card_codec()  # mapa de cartas PPP, si CC_CARD_MAP apunta a uno
+        _cc_card_codec()  # mapa de cartas PPP confirmado en vivo
+        # (CC_CARD_MAP de cc_ingest; un archivo CC_CARD_MAP manda)
         _CC.on_cspacket = _cc_ingest_packet
         _CC.start()
         print(f"Puente CC activo en {host}:{port} "
@@ -861,12 +862,16 @@ _CC_INGEST_STATS = {"paquetes": 0, "excepciones": 0}
 
 
 def _cc_card_codec():
-    """El codec de cartas PPP (opcional, variable CC_CARD_MAP).
+    """El codec de cartas PPP (variable CC_CARD_MAP, opcional).
 
-    Sin mapa, hero_cards/board quedan pendientes de codec (el
-    traductor no inventa cartas): el resto del flujo (snapshot,
-    hand_start, acciones, hand_end) funciona igual. Se carga una
-    sola vez; si el archivo no carga, se avisa y se sigue sin mapa.
+    Por defecto (sin variable) es el mapa confirmado en vivo
+    (CC_CARD_MAP de cc_ingest: entero = palo*256+rango, palo
+    1=diamantes, 2=tréboles, 3=corazones, 4=picas, A=14; sesión
+    2026-12-02, mesa 15084276, 20/20 cartas en 4 manos). Si
+    CC_CARD_MAP apunta a un archivo JSON, ese mapa manda (para
+    corregir el codec sin tocar el código). Si el archivo no
+    carga, se avisa y se sigue con el mapa confirmado. Se carga
+    una sola vez.
     """
     global _CC_CARD_CODEC, _CC_CARD_CODEC_LOADED
     if not _CC_CARD_CODEC_LOADED:
@@ -879,7 +884,10 @@ def _cc_card_codec():
                       f"({len(_CC_CARD_CODEC.mapping)} códigos): {path}")
             except Exception as exc:
                 print(f"AVISO: no se pudo cargar CC_CARD_MAP ({path}): "
-                      f"{exc} — las cartas quedan pendientes de codec.")
+                      f"{exc} — se usa el mapa confirmado en vivo.")
+                _CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        else:
+            _CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
     return _CC_CARD_CODEC
 
 

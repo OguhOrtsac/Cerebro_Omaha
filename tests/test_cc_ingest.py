@@ -34,11 +34,13 @@ sys.path.insert(0, str(ROOT / "src"))
 
 import feed_server  # noqa: E402
 from cc_ingest import (  # noqa: E402
-    CODIGO_CARTA_HIPOTESIS,
+    CC_CARD_MAP,
     CcTranslator,
     PppCardCodec,
     _as_int,
-    hipotesis_codigo_carta,
+    _game_mode_variant,
+    carta_ppp_desde_codigo,
+    descomponer_codigo_carta,
     load_card_map_text,
     parse_traffic_json,
 )
@@ -102,7 +104,10 @@ def rec(pid, packet_id, js, *, direction="ServerToClient"):
 def mano_plo5_legal():
     """Una mano PLO5 completa con orden de turno legal para el
     cerebro: botón 3, ciega chica 1, ciega grande 2; la ciega chica
-    abre cada calle postflop. Héroe en el asiento 1 (uid 1001)."""
+    abre cada calle postflop. Héroe en el asiento 1 (uid 1001).
+    Los seatid del tráfico son 0-based (fieles al vivo: el asiento
+    1 del contrato es seatid 0); el contrato numera 1..7. La ciega
+    chica de PRE_FLOP (curBlind) es su monto en fichas (10)."""
     room = {"roomid": 101, "roomName": "Mesa CC 101", "blind": 20,
             "ante": 0, "seatNum": 6, "roomType": 1, "gameMode": 10,
             "roomMode": 3, "bombpotType": 0, "cycleBombpotHands": 10,
@@ -110,32 +115,32 @@ def mano_plo5_legal():
             "isInBombpot": False, "additionalBoard": 0,
             "bombpotAdditionalBoard": 0, "minBombTimes": 2,
             "maxBombTimes": 5, "clubid": 7, "clubName": "Club Lab"}
-    asientos = [{"seatid": 1,
+    asientos = [{"seatid": 0,
                  "player": {"uid": 1001, "name": "Hero"},
                  "handChips": 5000, "destopChips": 5000,
                  "hasCard": False, "status": 0, "isEmpty": False,
                  "isInGame": True},
-                {"seatid": 2,
+                {"seatid": 1,
                  "player": {"uid": 1002, "name": "Villain1"},
                  "handChips": 5000, "destopChips": 5000,
                  "hasCard": False, "status": 0, "isEmpty": False,
                  "isInGame": True},
-                {"seatid": 3,
+                {"seatid": 2,
                  "player": {"uid": 1003, "name": "Villain2"},
                  "handChips": 6200, "destopChips": 6200,
                  "hasCard": False, "status": 0, "isEmpty": False,
                  "isInGame": True}]
-    mesa = {"isPlaying": False, "actionIdx": 0, "dIdx": 3, "sbIdx": 1,
-            "bbIdx": 2, "seat": asientos, "pool": [0], "stage": 1,
+    mesa = {"isPlaying": False, "actionIdx": 0, "dIdx": 2, "sbIdx": 0,
+            "bbIdx": 1, "seat": asientos, "pool": [0], "stage": 1,
             "board": [], "tid": 101, "gameid": "game-cc-plo5-001"}
-    dealer = {"dealer": 3, "smallBlind": 10, "bigBlind": 20,
+    dealer = {"dealer": 2, "smallBlind": 0, "bigBlind": 1,
               "gameid": "game-cc-plo5-001", "handsToBombpot": 7,
               "isInSquidRound": False,
-              "startInfo": [{"seatid": 1, "chips": 5000,
+              "startInfo": [{"seatid": 0, "chips": 5000,
                              "isInGame": True},
-                            {"seatid": 2, "chips": 5000,
+                            {"seatid": 1, "chips": 5000,
                              "isInGame": True},
-                            {"seatid": 3, "chips": 6200,
+                            {"seatid": 2, "chips": 6200,
                              "isInGame": True}]}
     handcard = {"card1": 12, "card2": 27, "card3": 5, "card4": 18,
                 "card5": 33, "canViewHand": True, "isAllin": False}
@@ -147,7 +152,8 @@ def mano_plo5_legal():
         return js
 
     def ronda(stage, board):
-        return {"stage": stage, "board": board, "curBlind": 20,
+        return {"stage": stage, "board": board,
+                "curBlind": 10 if stage == 1 else 20,
                 "secondBoard": []}
 
     return [
@@ -156,25 +162,25 @@ def mano_plo5_legal():
         rec("cc-003", "DealerInfoRSP", dealer),
         rec("cc-004", "HandCardRSP", handcard),
         rec("cc-005", "RoundStartBRC", ronda(1, [])),
-        rec("cc-006", "ActionBRC", accion(1, 8, 10, 4990)),
-        rec("cc-007", "ActionBRC", accion(2, 9, 20, 4980)),
-        rec("cc-008", "ActionBRC", accion(3, 3, 20, 6180)),
-        rec("cc-009", "ActionBRC", accion(1, 3, 10, 4980)),
-        rec("cc-010", "ActionBRC", accion(2, 2, 0)),
+        rec("cc-006", "ActionBRC", accion(0, 8, 10, 4990)),
+        rec("cc-007", "ActionBRC", accion(1, 9, 20, 4980)),
+        rec("cc-008", "ActionBRC", accion(2, 3, 20, 6180)),
+        rec("cc-009", "ActionBRC", accion(0, 3, 10, 4980)),
+        rec("cc-010", "ActionBRC", accion(1, 2, 0)),
         rec("cc-011", "RoundStartBRC", ronda(2, [41, 7, 9])),
-        rec("cc-012", "ActionBRC", accion(1, 2, 0)),
-        rec("cc-013", "ActionBRC", accion(2, 2, 0)),
-        rec("cc-014", "ActionBRC", accion(3, 7, 40, 6140)),
-        rec("cc-015", "ActionBRC", accion(1, 3, 40, 4940)),
-        rec("cc-016", "ActionBRC", accion(2, 1, 0)),
+        rec("cc-012", "ActionBRC", accion(0, 2, 0)),
+        rec("cc-013", "ActionBRC", accion(1, 2, 0)),
+        rec("cc-014", "ActionBRC", accion(2, 7, 40, 6140)),
+        rec("cc-015", "ActionBRC", accion(0, 3, 40, 4940)),
+        rec("cc-016", "ActionBRC", accion(1, 1, 0)),
         rec("cc-017", "RoundStartBRC", ronda(3, [41, 7, 9, 11])),
-        rec("cc-018", "ActionBRC", accion(1, 2, 0)),
-        rec("cc-019", "ActionBRC", accion(3, 2, 0)),
+        rec("cc-018", "ActionBRC", accion(0, 2, 0)),
+        rec("cc-019", "ActionBRC", accion(2, 2, 0)),
         rec("cc-020", "RoundStartBRC", ronda(4, [41, 7, 9, 11, 13])),
-        rec("cc-021", "ActionBRC", accion(1, 2, 0)),
-        rec("cc-022", "ActionBRC", accion(3, 2, 0)),
+        rec("cc-021", "ActionBRC", accion(0, 2, 0)),
+        rec("cc-022", "ActionBRC", accion(2, 2, 0)),
         rec("cc-023", "WinnerRSP",
-            {"winner": [{"seatid": 1, "uid": 1001, "chips": 140,
+            {"winner": [{"seatid": 0, "uid": 1001, "chips": 140,
                          "type": 0, "poolid": 0}]}),
     ]
 
@@ -311,8 +317,11 @@ class TestTraductorPuro(unittest.TestCase):
             return {"ok": True, "applied": True, "table": 5,
                     "letra": "A", "table_key": 101}
 
+        # Codec explícitamente vacío: el traductor ya trae el mapa
+        # confirmado por defecto, así que "sin mapa" hay que pedirlo.
         translator = CcTranslator(device_id="jugador1",
-                                  apply=falso_apply)
+                                  apply=falso_apply,
+                                  card_codec=PppCardCodec())
         for registro in mano_plo5_legal():
             translator.feed_packet(paquete_cspacket(registro))
         stats = translator.stats()
@@ -541,11 +550,12 @@ class TestMapeoPorContenido(unittest.TestCase):
         self._alimenta(translator, mano_plo5_legal()[:3])
         translator.feed_packet(paquete_cspacket(rec(
             "ante-1", "Ante",
-            {"info": [{"seatid": 1, "ante": 5},
-                      {"seatid": 2, "ante": 5}]})))
+            {"info": [{"seatid": 0, "ante": 5},
+                      {"seatid": 1, "ante": 5}]})))
         stats = translator.stats()
-        # snapshot + hand_start + post del asiento 2; el post del
-        # héroe queda retenido sin hero_cards.
+        # snapshot + hand_start + post del asiento 2 (contrato); el
+        # post del héroe (seatid 0 -> asiento 1) queda retenido sin
+        # hero_cards.
         self.assertEqual(stats["sent"], 3, stats)
         self.assertEqual(
             [(e["seat"], e["action"], e.get("amount"))
@@ -583,14 +593,15 @@ class TestMapeoPorContenido(unittest.TestCase):
         translator.feed_packet(paquete_cspacket(
             rec("x-3", "RoomInfoV2", {"roomid": 9})))
         # Carta mostrada de otro asiento (ShowMyCardBRC con seatid):
-        # no es hero_cards, sigue sin mapeo.
+        # no es hero_cards; tiene motivo explícito (vivo 2026-12-02/03).
         translator.feed_packet(paquete_cspacket(rec(
             "show-1", "ShowMyCardBRC",
             {"seatid": 2, "card1": 12, "card2": 27})))
         self.assertEqual(translator.sent, 0)
         self.assertEqual(len(translator.untranslated), 4)
         motivos = translator.stats()["descartados_por_motivo"]
-        self.assertEqual(motivos.get("packetid_sin_mapeo"), 2, motivos)
+        self.assertEqual(motivos.get("packetid_sin_mapeo"), 1, motivos)
+        self.assertEqual(motivos.get("otro"), 1, motivos)
         self.assertEqual(motivos.get("latido"), 1, motivos)
         self.assertEqual(motivos.get("eco_cliente_servidor"), 1, motivos)
 
@@ -889,6 +900,94 @@ class TestIngestaServidor(unittest.TestCase):
         estado = self._feed.status(int(mesa["id"]))
         self.assertEqual(estado["last_seq"], 21)
         self.assertEqual(estado["phase"], "idle")
+        # El consejo volvió por el CC como SCAction al jugador1.
+        self.assertTrue(self.bridge.sent,
+                        "el consejo debió llegar como SCAction")
+        for device_id, decision in self.bridge.sent:
+            self.assertEqual(device_id, "jugador1")
+            self.assertIn(decision["action"],
+                          ("CHECK", "CALL", "BET", "RAISE", "FOLD"))
+
+    def test_snapshot_por_indicios_vivo_aceptado_por_receptor(self):
+        # Vivo 2026-12-02/03, mesa 15084276, SIN RoomInfo ni
+        # TableStatus (re-entrada: el camino limpio no existe):
+        # la mano 2 se abre por indicios y el receptor real la
+        # acepta — el asiento 0 ya no aparece (contrato 1-based) y
+        # el button sale del DealerInfoRSP completo (dealer=3).
+        # Con el codec confirmado, las hero_cards de la mano 2
+        # (Jc6h6d4c3c) fluyen y, tras los posteos, el cerebro
+        # aconseja al héroe (UTG, asiento 1).
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        gameid = "261202202334-15084276-0000471-1"
+        start_info = [{"seatid": i, "chips": chips,
+                       "isInGame": True}
+                      for i, chips in enumerate(
+                          [560, 134, 5244, 3690, 536, 5154])]
+        secuencia = [
+            rec("e0-rs", "RoundStartBRC",
+                {"stage": "ROUND_PRE_FLOP", "cur_blind": 2}),
+            rec("e0-win", "WinnerRSP",
+                {"winner": [],
+                 "current_profit": [
+                     {"seatid": 0, "uid": 1001,
+                      "current_profit": -7040},
+                     {"seatid": 1, "uid": 1002,
+                      "current_profit": -366},
+                     {"seatid": 2, "uid": 1003,
+                      "current_profit": 3144},
+                     {"seatid": 3, "uid": 1004,
+                      "current_profit": 2690},
+                     {"seatid": 4, "uid": 1005,
+                      "current_profit": -464},
+                     {"seatid": 5, "uid": 1006,
+                      "current_profit": 4154}]}),
+            rec("e1-dealer-parcial", "DealerInfoRSP",
+                {"start_info": [dict(s) for s in start_info],
+                 "gameid": gameid, "is_in_squid_round": False}),
+            rec("e1-dealer", "DealerInfoRSP",
+                {"start_info": [dict(s) for s in start_info],
+                 "gameid": gameid, "is_in_squid_round": False,
+                 "dealer": 3, "small_blind": 4, "big_blind": 5}),
+            rec("e1-hint", "RoundHintMultipleTableRSP",
+                {"roomtype": 24, "blind": 7, "ante": 0,
+                 "roomid": 15084276, "room_name": "PLO5 100BB",
+                 "seat_num": 6, "room_mode": "ROOM_MODE_CLUB",
+                 "room_type": "OMAHA_ROOM",
+                 "game_mode": "GAME_MODE_PLO_5_CARDS"}),
+            rec("e1-rs", "RoundStartBRC",
+                {"stage": "ROUND_PRE_FLOP", "cur_blind": 2}),
+            rec("e1-hc", "HandCardRSP",
+                {"card1": 262, "card2": 774, "card3": 515,
+                 "card4": 516, "card5": 523, "canViewHand": True}),
+            rec("e1-sb", "ActionBRC",
+                {"seatid": 4, "actionType": "ACTION_SB", "chips": 2,
+                 "handChips": 534}),
+            rec("e1-bb", "ActionBRC",
+                {"seatid": 5, "actionType": "ACTION_BB", "chips": 4,
+                 "handChips": 5150}),
+            rec("e1-notify", "ActionNotifyBRC",
+                {"seatid": 0, "call_need_chips": 4,
+                 "min_chipin": 4, "max_chipin": 500}),
+        ]
+        for registro in secuencia:
+            feed_server._cc_ingest_packet(
+                "jugador1", paquete_cspacket(registro))
+        translator = feed_server._CC_TRANSLATORS["jugador1"]
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("snapshot"), 1,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hand_start"), 1,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hero_cards"), 1,
+                         stats)
+        self.assertEqual(stats["letra"], "A")
+        self.assertTrue(stats["mesa_creada"])
+        mesa = self._tabla_por_huella("15084276")
+        self.assertIsNotNone(mesa)
+        self.assertEqual(mesa["variant"], "PLO5")
+        self.assertEqual(mesa["big_blind"], 4.0)
+        self.assertEqual(mesa["num_seats"], 6)
         # El consejo volvió por el CC como SCAction al jugador1.
         self.assertTrue(self.bridge.sent,
                         "el consejo debió llegar como SCAction")
@@ -1212,8 +1311,9 @@ class TestPlegadoCaptura(unittest.TestCase):
         self.assertIsNone(stats["descartados_por_motivo"].get(
             "actiontype_sin_mapeo"), stats)
         acciones = [e for e in aplicados if e["type"] == "action"]
+        # El seatid vivo 1 es 0-based: el asiento del contrato es 2.
         self.assertEqual([(e["seat"], e["action"]) for e in acciones],
-                         [(1, "check")])
+                         [(2, "check")])
         hero = [e for e in aplicados if e["type"] == "hero_cards"]
         self.assertEqual(len(hero), 1)
         self.assertEqual(hero[0]["cards"],
@@ -1396,15 +1496,18 @@ class TestPlegadoCaptura(unittest.TestCase):
         self.assertEqual(tr.snapshot_seats, asientos_antes)
         self.assertEqual(stats["sent"], 2, stats)  # snapshot + hand_start
 
-    def test_showmycard_sigue_sin_muestra(self):
-        # 0 ShowMyCardBRC en la captura: se mantiene el descarte
-        # actual (sin mapeo), sin handler nuevo.
+    def test_showmycard_motivo_explicito(self):
+        # Vivo 2026-12-02/03 (2x en la captura): carta mostrada de
+        # otro asiento — descarte con motivo explícito, sin handler
+        # nuevo y sin entrar en packetid_sin_mapeo.
         tr = self._traductor()
         tr.feed_packet(paquete_cspacket(rec(
             "smc-1", "ShowMyCardBRC", {})))
         stats = tr.stats()
         self.assertEqual(
-            stats["sin_mapeo_por_packetid"].get("ShowMyCardBRC"), 1,
+            stats["descartados_por_motivo"].get("otro"), 1, stats)
+        self.assertIsNone(
+            stats["sin_mapeo_por_packetid"].get("ShowMyCardBRC"),
             stats)
 
     def test_club_req_como_eco(self):
@@ -1529,24 +1632,35 @@ class TestPlegadoMuestras(unittest.TestCase):
                 "PacketId": packet_id, "PacketDirection": direction,
                 "PacketData": "cHBw", "location": "Table", "Json": js}
 
-    def test_hipotesis_codigo_15_enteros(self):
-        # palo*256+rango para los 15 enteros observados (héroe +
-        # showdown). Ningún duplicado dentro de ninguna mano.
-        esperados = {770: (3, 2), 1029: (4, 5), 1034: (4, 10),
-                     1026: (4, 2), 515: (2, 3), 780: (3, 12),
-                     265: (1, 9), 775: (3, 7), 777: (3, 9),
-                     774: (3, 6), 776: (3, 8), 778: (3, 10),
-                     523: (2, 11), 781: (3, 13), 1030: (4, 6)}
-        self.assertEqual(sorted(CODIGO_CARTA_HIPOTESIS),
-                         sorted(esperados))
-        for code, par in esperados.items():
-            self.assertEqual(hipotesis_codigo_carta(code), par, code)
-        # Fuera de la hipótesis: carta nula, rango 0, palo 5.
-        for malo in (0, 1024, 1280, -5, "770"):
-            self.assertIsNone(hipotesis_codigo_carta(malo), malo)
-        # La hipótesis NO es el codec: sin mapa, 770 no se traduce
-        # (el orden de palos y el valor del As siguen abiertos).
+    def test_codec_confirmado_15_enteros(self):
+        # El codec CONFIRMADO en vivo (sesión 2026-12-02 ~23:42-23:47
+        # CST, mesa 15084276, PLO5): entero = palo*256+rango; palo
+        # 1=diamantes, 2=tréboles, 3=corazones, 4=picas; rango =
+        # valor (J=11, Q=12, K=13, A=14). Los 15 enteros de la
+        # muestra (héroe + showdown) decodifican así, 20/20 en 4
+        # manos + flop/turn/river de la mano 6.
+        esperados = {770: "2h", 1029: "5s", 1034: "Ts", 1026: "2s",
+                     515: "3c", 780: "Qh", 265: "9d", 775: "7h",
+                     777: "9h", 774: "6h", 776: "8h", 778: "Th",
+                     523: "Jc", 781: "Kh", 1030: "6s"}
+        for code, carta in esperados.items():
+            self.assertEqual(carta_ppp_desde_codigo(code), carta, code)
+            self.assertEqual(CC_CARD_MAP[code], carta, code)
+        self.assertEqual(len(CC_CARD_MAP), 52)
+        # La aritmética: (palo, rango) de cada entero.
+        self.assertEqual(descomponer_codigo_carta(770), (3, 2))
+        self.assertEqual(descomponer_codigo_carta(1030), (4, 6))
+        self.assertEqual(descomponer_codigo_carta(782), (3, 14))
+        self.assertEqual(carta_ppp_desde_codigo(782), "Ah")
+        # Fuera del codec: carta nula, rango 0/1, palo 0/5.
+        for malo in (0, 2, 256, 1024, 1280, -5, "770"):
+            self.assertIsNone(carta_ppp_desde_codigo(malo), malo)
+            self.assertIsNone(descomponer_codigo_carta(malo), malo)
+        # Sin mapa explícito, 770 no se traduce (PppCardCodec()
+        # vacío = sin codec); con el mapa confirmado, sí.
         self.assertIsNone(PppCardCodec().translate(770))
+        self.assertEqual(PppCardCodec(CC_CARD_MAP).translate(770),
+                         "2h")
 
     def test_roomid_de_gameid(self):
         tr = self._traductor()
@@ -1754,27 +1868,390 @@ class TestPlegadoMuestras(unittest.TestCase):
         asientos = snapshot[0]["seats"]
         self.assertEqual(len(asientos), 6)
         yo = [s for s in asientos if s["kind"] == "yo"]
+        # El héroe es seatid 0 en el tráfico: asiento 1 del contrato.
         self.assertEqual([(s["seat"], s["stack"]) for s in yo],
-                         [(0, 560)])
-        # El snapshot está, pero la mano NO se abre: el button no
-        # tiene fuente en esta vía (DealerInfoRSP no trae dealer y
-        # no hay TableStatus.dIdx). El candidato a hand_id se
-        # conserva para el reintento (no "sin hand_id").
+                         [(1, 560)])
+        # El snapshot está, pero la mano NO se abre: ESTE fixture
+        # (DealerInfoRSP transcrito de la muestra) no trae el campo
+        # dealer, así que el button no tiene fuente aquí. El
+        # tráfico vivo SÍ lo trae (DealerInfoRSP.dealer, 0-based;
+        # ver test_button_de_dealer_info_rsp): el retenido por
+        # "sin button" solo se da cuando el campo falta. El
+        # candidato a hand_id se conserva para el reintento (no
+        # "sin hand_id").
         self.assertFalse(tr.hand_active)
         motivos = [u["reason"] for u in tr.stats()["untranslated"]]
         self.assertTrue(any("sin button" in m for m in motivos),
                         motivos)
         self.assertFalse(any("sin hand_id" in m for m in motivos),
                          motivos)
-        # ShowHandRSP de la mano 2: con snapshot, las cartas se
-        # guardan pendientes del mapa (no se descartan).
+        # ShowHandRSP de la mano 2: con snapshot, pero el codec de
+        # la prueba es MAPA_PRUEBA (no el confirmado) y sus códigos
+        # no están en él: las cartas no se guardan a medias, quedan
+        # pendientes de codec y el registro se descarta con motivo.
         tr.feed_packet(paquete_cspacket(vivo(
             "m2-sh", "ShowHandRSP", dict(self.SHOW_HAND_VIVO))))
-        self.assertEqual(tr._shown_cards,
-                         {1: [780, 265, 775, 777, 774],
-                          4: [776, 778, 523, 781, 1030]})
+        self.assertEqual(tr._shown_cards, {})
         self.assertGreaterEqual(
             tr.stats()["cartas_pendientes_codec"], 1)
+
+
+class TestMapaConfirmadoEnVivo(unittest.TestCase):
+    """El mapa confirmado + el button + la vía por indicios, con
+    datos VIVOS de la sesión 2026-12-02/03 (mesa 15084276, PLO5,
+    blinds 0.07/0.14; captura /tmp/cc-live.pcap en la caja).
+
+    Verificado en el pcap (20.524 paquetes): RoomInfo 0 y
+    TableStatus 0 en toda la captura (incluida la re-entrada
+    completa de jugador2) — el camino limpio no existe. Cada mano
+    trae DOS DealerInfoRSP: el primero parcial (sin dealer) y el
+    segundo completo con dealer/small_blind/big_blind (37/37
+    manos). El button rota +1 por mano (foto de Hugo: mano #476
+    dealer=3, siguiente dealer=4, SB=5, BB=0 héroe).
+    """
+
+    HERO = 14070159  # jugador1, Uuid del juego
+    ROOMID = 15084276
+    GAMEID_471 = "261202202334-15084276-0000471-1"
+
+    START_INFO_VIVO = [
+        {"seatid": 0, "chips": 560, "isInGame": True},
+        {"seatid": 1, "chips": 134, "isInGame": True},
+        {"seatid": 2, "chips": 5244, "isInGame": True},
+        {"seatid": 3, "chips": 3690, "isInGame": True},
+        {"seatid": 4, "chips": 536, "isInGame": True},
+        {"seatid": 5, "chips": 5154, "isInGame": True}]
+
+    ROUND_HINT_VIVO = {
+        "roomtype": 24, "blind": 7, "ante": 0, "roomid": 15084276,
+        "room_name": "PLO5 100BB", "seat_num": 6,
+        "room_mode": "ROOM_MODE_CLUB", "room_type": "OMAHA_ROOM",
+        # En vivo NO lleva el sufijo _CALLTIME de la muestra
+        # transcrita: "GAME_MODE_PLO_5_CARDS" a secas (51x).
+        "game_mode": "GAME_MODE_PLO_5_CARDS"}
+
+    WINNER_VIVO = {
+        "winner": [{"seatid": 2, "poolid": 0, "chips": 138,
+                    "type": "TYPE_TWO_PAIRS", "uid": 9672962}],
+        "current_profit": [
+            {"seatid": 0, "uid": 14070159, "current_profit": -7040},
+            {"seatid": 1, "uid": 13845589, "current_profit": -366},
+            {"seatid": 2, "uid": 9672962, "current_profit": 3144},
+            {"seatid": 3, "uid": 13657947, "current_profit": 2690},
+            {"seatid": 4, "uid": 3847335, "current_profit": -464},
+            {"seatid": 5, "uid": 14030516, "current_profit": 4154}]}
+
+    def _dealer(self, gameid, completo=True, dealer=3):
+        js = {"start_info": [dict(s) for s in self.START_INFO_VIVO],
+              "gameid": gameid, "is_in_squid_round": False}
+        if completo:
+            js["dealer"] = dealer
+            js["small_blind"] = (dealer + 1) % 6
+            js["big_blind"] = (dealer + 2) % 6
+        return js
+
+    def _traductor(self, aplicados=None):
+        def falso_apply(device_id, event):
+            if aplicados is not None:
+                aplicados.append(event)
+            return {"ok": True, "applied": True, "table": 5,
+                    "letra": "A", "table_key": 101}
+
+        # Sin codec explícito: el mapa confirmado en vivo es el
+        # valor por defecto del traductor.
+        return CcTranslator(device_id="jugador1", apply=falso_apply)
+
+    def _rec_vivo(self, pid, packet_id, js, uuid=None):
+        return {"Date": "2026-12-02T23:42:47", "Pid": pid,
+                "Uuid": self.HERO if uuid is None else uuid,
+                "PacketId": packet_id,
+                "PacketDirection": "ServerToClient",
+                "PacketData": "cHBw", "location": "Table", "Json": js}
+
+    def _abre_mano_por_indicios(self, tr, gameid, dealer=3,
+                                hint=None):
+        """Preámbulo vivo de una mano por indicios: la mano anterior
+        deja _sb_hint=2 (PRE_FLOP) y el roster sembrado (WinnerRSP);
+        la mano viva trae DealerInfoRSP parcial + completo y el
+        RoundHint. Al final: snapshot + hand_start con button."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "h0-rs", "RoundStartBRC",
+                {"stage": "ROUND_PRE_FLOP", "cur_blind": 2})))
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "h0-win", "WinnerRSP", dict(self.WINNER_VIVO))))
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "h1-dealer-parcial", "DealerInfoRSP",
+                self._dealer(gameid, completo=False))))
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "h1-dealer", "DealerInfoRSP",
+                self._dealer(gameid, completo=True, dealer=dealer))))
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "h1-hint", "RoundHintMultipleTableRSP",
+                dict(hint if hint is not None
+                     else self.ROUND_HINT_VIVO))))
+
+    def test_manos_vivas_2_a_5_decodifican(self):
+        # 20/20 cartas de las manos 2-5, foto de Hugo contra los
+        # ints del tráfico en el momento.
+        manos = [
+            ([523, 774, 262, 516, 515],
+             ["Jc", "6h", "6d", "4c", "3c"]),
+            ([269, 780, 778, 773, 771],
+             ["Kd", "Qh", "Th", "5h", "3h"]),
+            ([526, 270, 1037, 524, 773],
+             ["Ac", "Ad", "Ks", "Qc", "5h"]),
+            ([526, 265, 1030, 261, 259],
+             ["Ac", "9d", "6s", "5d", "3d"])]
+        for i, (codes, esperadas) in enumerate(manos):
+            aplicados = []
+            tr = self._traductor(aplicados)
+            for registro in mano_plo5_legal()[:3]:
+                tr.feed_packet(paquete_cspacket(registro))
+            tr.feed_packet(paquete_cspacket(rec(
+                "vivo-hc-%d" % i, "HandCardRSP",
+                {"card1": codes[0], "card2": codes[1],
+                 "card3": codes[2], "card4": codes[3],
+                 "card5": codes[4], "canViewHand": True})))
+            hero = [e for e in aplicados if e["type"] == "hero_cards"]
+            self.assertEqual(len(hero), 1, (i, tr.stats()))
+            self.assertEqual(hero[0]["cards"], esperadas, i)
+            self.assertEqual(tr.stats()["codec_missing"], [])
+
+    def test_mano_6_y_su_board(self):
+        aplicados = []
+        tr = self._traductor(aplicados)
+        for registro in mano_plo5_legal()[:3]:
+            tr.feed_packet(paquete_cspacket(registro))
+        tr.feed_packet(paquete_cspacket(rec(
+            "vivo-hc-6", "HandCardRSP",
+            {"card1": 779, "card2": 522, "card3": 1033,
+             "card4": 264, "card5": 770, "canViewHand": True})))
+        hero = [e for e in aplicados if e["type"] == "hero_cards"]
+        self.assertEqual(hero[0]["cards"],
+                         ["Jh", "Tc", "9s", "8d", "2h"])
+        # El board llega por el mismo codec en RoundStartBRC con
+        # stages string; turn/river traen SOLO la carta nueva.
+        for stage, board, _ in (
+                ("ROUND_FLOP", [258, 267, 262], None),
+                ("ROUND_TURN", [775], None),
+                ("ROUND_RIVER", [263], None)):
+            tr.feed_packet(paquete_cspacket(rec(
+                "vivo-rs-" + stage, "RoundStartBRC",
+                {"stage": stage, "board": board, "cur_blind": 2})))
+        boards = [e for e in aplicados if e["type"] == "board"]
+        self.assertEqual([(b["street"], b["cards"]) for b in boards],
+                         [("flop", ["2d", "Jd", "6d"]),
+                          ("turn", ["7h"]), ("river", ["7d"])])
+
+    def test_flop_vivo_mano_453(self):
+        # El flop de la mano 453 (gameid ...-15084276-0000453-1):
+        # [1038, 521, 266] = As 9c Td.
+        aplicados = []
+        tr = self._traductor(aplicados)
+        for registro in mano_plo5_legal()[:3]:
+            tr.feed_packet(paquete_cspacket(registro))
+        tr.feed_packet(paquete_cspacket(rec(
+            "vivo-rs-flop", "RoundStartBRC",
+            {"stage": "ROUND_FLOP", "board": [1038, 521, 266],
+             "cur_blind": 2})))
+        boards = [e for e in aplicados if e["type"] == "board"]
+        self.assertEqual([(b["street"], b["cards"]) for b in boards],
+                         [("flop", ["As", "9c", "Td"])])
+
+    def test_showdown_vivo_decodifica(self):
+        aplicados = []
+        tr = self._traductor(aplicados)
+        self._abre_mano_por_indicios(tr, self.GAMEID_471)
+        self.assertTrue(tr.snapshot_sent)
+        self.assertTrue(tr.hand_active)
+        # ShowHandRSP vivo (muestra transcrita, asientos 1 y 4):
+        # con el mapa confirmado ya no quedan pendientes.
+        tr.feed_packet(paquete_cspacket(self._rec_vivo(
+            "h1-sh", "ShowHandRSP",
+            {"info": [{"seatid": 1, "card1": 780, "card2": 265,
+                      "card3": 775, "card4": 777, "card5": 774},
+                     {"seatid": 4, "card1": 776, "card2": 778,
+                      "card3": 523, "card4": 781, "card5": 1030}],
+             "win_rate_enable": True})))
+        self.assertEqual(tr._shown_cards,
+                         {2: ["Qh", "9d", "7h", "9h", "6h"],
+                          5: ["8h", "Th", "Jc", "Kh", "6s"]})
+        self.assertEqual(tr.stats()["cartas_pendientes_codec"], 0)
+
+    def test_button_dos_dealer_info_rsp(self):
+        # Vía por indicios (sin TableStatus: su dIdx abriría la
+        # mano). El parcial (sin dealer) construye el snapshot pero
+        # retiene el hand_start con "sin button todavía"; el
+        # completo (dealer=3) lo abre con button=4 (contrato
+        # 1-based).
+        aplicados = []
+        tr = self._traductor(aplicados)
+        with contextlib.redirect_stdout(io.StringIO()):
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "h0-rs", "RoundStartBRC",
+                {"stage": "ROUND_PRE_FLOP", "cur_blind": 2})))
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "h0-win", "WinnerRSP", dict(self.WINNER_VIVO))))
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "h1-hint", "RoundHintMultipleTableRSP",
+                dict(self.ROUND_HINT_VIVO))))
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "h1-dealer-parcial", "DealerInfoRSP",
+                self._dealer(self.GAMEID_471, completo=False))))
+        self.assertTrue(tr.snapshot_sent)
+        self.assertFalse(tr.hand_active)
+        motivos = [u["reason"] for u in tr.stats()["untranslated"]]
+        self.assertTrue(any("sin button todavía" in m for m in motivos),
+                        motivos)
+        tr.feed_packet(paquete_cspacket(self._rec_vivo(
+            "h1-dealer", "DealerInfoRSP",
+            self._dealer(self.GAMEID_471, completo=True, dealer=3))))
+        self.assertTrue(tr.hand_active)
+        starts = [e for e in aplicados if e["type"] == "hand_start"]
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0]["button"], 4)
+
+    def test_ciegas_por_posteos_y_cur_blind(self):
+        # PRE_FLOP cur_blind=2 deja _sb_hint=2; los posteos
+        # ACTION_SB/ACTION_BB dejan _sb_post/_bb_post.
+        tr = self._traductor()
+        tr.feed_packet(paquete_cspacket(rec(
+            "vivo-rs-pre", "RoundStartBRC",
+            {"stage": "ROUND_PRE_FLOP", "cur_blind": 2})))
+        self.assertEqual(tr._sb_hint, 2)
+        for registro in mano_plo5_legal():
+            tr.feed_packet(paquete_cspacket(registro))
+        self.assertEqual(tr._sb_post, 10)
+        self.assertEqual(tr._bb_post, 20)
+
+    def test_finish_round_hint_corbora_roomid(self):
+        # Sin RoundHint: la variante llega por un RoundHint de OTRA
+        # mesa (roomid distinto: no corrobora) y el roomid lo
+        # confirma el FinishRoundHintRSP (solo {"roomid": N}).
+        aplicados = []
+        tr = self._traductor(aplicados)
+        hint_otra = dict(self.ROUND_HINT_VIVO, roomid=99999999)
+        self._abre_mano_por_indicios(tr, self.GAMEID_471,
+                                     hint=hint_otra)
+        self.assertFalse(tr.snapshot_sent)
+        tr.feed_packet(paquete_cspacket(self._rec_vivo(
+            "h1-frh", "FinishRoundHintRSP",
+            {"roomid": self.ROOMID})))
+        self.assertTrue(tr.snapshot_sent)
+        snapshot = [e for e in aplicados if e["type"] == "snapshot"]
+        self.assertEqual(len(snapshot), 1)
+        self.assertEqual(snapshot[0]["table_key"], self.ROOMID)
+        self.assertEqual(snapshot[0]["variant"], "PLO5")
+        self.assertTrue(tr.hand_active)
+        starts = [e for e in aplicados if e["type"] == "hand_start"]
+        self.assertEqual(starts[0]["button"], 4)
+
+    def test_historial_corbora_roomid(self):
+        # HandsListV2RSP: game_ids con el roomid en el 2º segmento.
+        aplicados = []
+        tr = self._traductor(aplicados)
+        hint_otra = dict(self.ROUND_HINT_VIVO, roomid=99999999)
+        self._abre_mano_por_indicios(tr, self.GAMEID_471,
+                                     hint=hint_otra)
+        self.assertFalse(tr.snapshot_sent)
+        tr.feed_packet(paquete_cspacket(self._rec_vivo(
+            "h1-hist", "HandsListV2RSP",
+            {"begin": "0",
+             "game_ids": ["261202202334-15084276-0000470-1",
+                          "261202202334-15084276-0000469-1",
+                          "261202202334-15084276-0000468-1"]})))
+        self.assertTrue(tr.snapshot_sent)
+        snapshot = [e for e in aplicados if e["type"] == "snapshot"]
+        self.assertEqual(snapshot[0]["table_key"], self.ROOMID)
+        # El historial también corrobora vía HandsInfoRSP (id).
+        self.assertEqual(tr.stats()["pistas"]["roomid_historial"],
+                         self.ROOMID)
+
+    def test_historial_gameids_mezclados_no_corroboran(self):
+        tr = self._traductor()
+        self.assertIsNone(tr._roomid_de_gameids([]))
+        self.assertIsNone(tr._roomid_de_gameids(
+            ["261202202334-15084276-0000470-1",
+             "261202202334-15081102-0000281-1"]))
+        self.assertEqual(tr._roomid_de_gameids(
+            ["261202202334-15084276-0000470-1",
+             "261202202334-15084276-0000469-1"]), 15084276)
+
+    def test_bomba_marca_la_mano_siguiente(self):
+        # Camino común (desfase documentado): la mano bomba se abre
+        # con kind normal (el BombPotStartBRC llega ~11 ms DESPUÉS
+        # del DealerInfoRSP) y la SIGUIENTE sale marcada bomba.
+        aplicados = []
+        tr = self._traductor(aplicados)
+        for registro in mano_plo5_legal()[:3]:
+            tr.feed_packet(paquete_cspacket(registro))
+        starts = [e for e in aplicados if e["type"] == "hand_start"]
+        # Sin kind explícito el evento va SIN hand_kind (el receptor
+        # lo resuelve): la mano normal no lleva la clave.
+        self.assertIsNone(starts[0].get("hand_kind"))
+        tr.feed_packet(paquete_cspacket(rec(
+            "bomb-1", "BombPotStartBRC",
+            {"bombpotTimes": 2, "handCard": {}, "actions": []})))
+        self.assertEqual(tr.pending_hand_kind, "bomba")
+        for registro in mano_plo5_legal()[3:]:
+            tr.feed_packet(paquete_cspacket(registro))
+        self.assertFalse(tr.hand_active)
+        dealer2 = dict(mano_plo5_legal()[2]["Json"])
+        dealer2["gameid"] = "game-cc-plo5-002"
+        dealer2["dealer"] = 3
+        tr.feed_packet(paquete_cspacket(
+            rec("cc-101", "DealerInfoRSP", dealer2)))
+        starts = [e for e in aplicados if e["type"] == "hand_start"]
+        self.assertEqual(len(starts), 2)
+        self.assertEqual(starts[1]["hand_kind"], "bomba")
+        self.assertEqual(starts[1]["button"], 4)
+
+    def test_bomba_tardia_abre_con_kind_bomba(self):
+        # Si el snapshot se completa DESPUÉS del BombPotStartBRC
+        # (aquí: el RoundHint llega tarde), la mano se abre ya
+        # marcada bomba: el kind cae en la mano correcta.
+        aplicados = []
+        tr = self._traductor(aplicados)
+        with contextlib.redirect_stdout(io.StringIO()):
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "h0-rs", "RoundStartBRC",
+                {"stage": "ROUND_PRE_FLOP", "cur_blind": 2})))
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "h0-win", "WinnerRSP", dict(self.WINNER_VIVO))))
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "h1-dealer-parcial", "DealerInfoRSP",
+                self._dealer(self.GAMEID_471, completo=False))))
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "h1-dealer", "DealerInfoRSP",
+                self._dealer(self.GAMEID_471, completo=True,
+                             dealer=3))))
+            tr.feed_packet(paquete_cspacket(self._rec_vivo(
+                "h1-bomb", "BombPotStartBRC",
+                {"roomid": self.ROOMID, "bombpotTimes": 2,
+                 "handCard": {}, "actions": []})))
+        self.assertFalse(tr.snapshot_sent)
+        self.assertFalse(tr.hand_active)
+        self.assertEqual(tr.pending_hand_kind, "bomba")
+        tr.feed_packet(paquete_cspacket(self._rec_vivo(
+            "h1-hint", "RoundHintMultipleTableRSP",
+            dict(self.ROUND_HINT_VIVO))))
+        starts = [e for e in aplicados if e["type"] == "hand_start"]
+        self.assertEqual(len(starts), 1)
+        self.assertEqual(starts[0]["hand_kind"], "bomba")
+        self.assertEqual(starts[0]["button"], 4)
+
+    def test_variante_strings_vivas(self):
+        # En vivo las dos mesas reportan GAME_MODE_PLO_5_CARDS
+        # (sin _CALLTIME): la bomba no cambia el string.
+        self.assertEqual(_game_mode_variant(
+            "GAME_MODE_PLO_5_CARDS_CALLTIME"), "PLO5")
+        self.assertEqual(_game_mode_variant(
+            "GAME_MODE_PLO_5_CARDS"), "PLO5")
+        self.assertEqual(_game_mode_variant(
+            "GAME_MODE_PLO_6_CARDS_CALLTIME"), "PLO6")
+        self.assertEqual(_game_mode_variant(
+            "GAME_MODE_ALGO_RARO"), "GAME_MODE_ALGO_RARO")
 
 
 if __name__ == "__main__":

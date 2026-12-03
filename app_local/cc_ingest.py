@@ -29,11 +29,15 @@ la propia APK antes de mandarlo (avisa y no lo envía).
 TRADUCCIÓN: portada de la del alimentador del laboratorio
 (``feeder/ppp_translator.py``), con las mismas reglas duras:
 
-  1. El codec int -> 2 caracteres de PPP NO está confirmado y NO se
-     asume el codec .NET (es de SFS, no de PPP). Sin mapa (o con un
-     código sin entrada), hero_cards/board NO se emiten: quedan
-     pendientes con motivo y las acciones del héroe se retienen
-     hasta que lleguen las cartas. Nunca se emite una carta inventada.
+  1. El codec int -> 2 caracteres de PPP está CONFIRMADO en vivo
+     (sesión 2026-12-02 ~23:42-23:47 CST, mesa 15084276, PLO5):
+     entero = palo*256 + rango; palo 1=diamantes, 2=tréboles,
+     3=corazones, 4=picas; rango = valor (J=11, Q=12, K=13, A=14).
+     20/20 cartas en 4 manos + flop/turn/river de la mano 6. Sin
+     mapa (o con un código sin entrada), hero_cards/board NO se
+     emiten: quedan pendientes con motivo y las acciones del héroe
+     se retienen hasta que lleguen las cartas. Nunca se emite una
+     carta inventada.
   2. hand_id candidato, no confirmado: DealerInfoRSP.gameid >
      TableStatus.gameid > HandsInfo.id. Sin ninguno, el hand_start
      NO se emite y los eventos de esa mano quedan pendientes.
@@ -82,9 +86,10 @@ DIFERENCIAS con el alimentador del laboratorio (deliberadas):
 
 LÍMITES CONOCIDOS (no verificados en vivo todavía):
 
-  * El codec real de cartas PPP, el hand_id y la semántica de
-    ActionBRC.chips siguen siendo supuestos documentados del
-    informe PPP-focus: solo se cierran con tráfico real.
+  * El hand_id y la semántica de ActionBRC.chips siguen siendo
+    supuestos documentados del informe PPP-focus: solo se cierran
+    con tráfico real. El codec de cartas SÍ está confirmado en
+    vivo (ver CC_CARD_MAP).
   * El canal CC confía en el deviceId del CSLogin como identidad
     del usuario (el mismo modelo de confianza que ya usa el
     puente para mandar el SCAction): quien se conecte al 19001
@@ -221,6 +226,17 @@ def build_snapshot_event(*, table, session, seq, source_screen, seats,
         for k in ("seat", "kind", "name", "stack"):
             if k not in s:
                 raise IngestError(f"asiento sin campo obligatorio: {k}")
+        # El contrato numera los asientos 1..7: el receptor rechaza
+        # el 0 con SNAPSHOT_INVALIDO (sesión en vivo 2026-12-02).
+        # El seatid PPP 0-based se convierte con _asiento_contrato
+        # antes de emitir; si un 0 llega aquí, es un bug del
+        # traductor y se frena en la construcción, no en el receptor.
+        seat = s["seat"]
+        if isinstance(seat, bool) or not isinstance(seat, int) \
+                or not 1 <= seat <= 7:
+            raise IngestError(
+                f"asiento inválido en el snapshot: {seat!r} (el "
+                "contrato numera 1..7)")
         if s["stack"] == 0:
             raise IngestError(
                 f"ASIENTO_SIN_FICHAS: asiento {s['seat']} con stack "
@@ -473,36 +489,57 @@ def load_card_map_text(text):
     return _codec_from_data(data)
 
 
-# Hipótesis del código de carta (NO CONFIRMADA — muestras líneas
-# 76-143 de la captura de 120 s, 2026-12-02, juego real). Cada
-# entero parece palo*256+rango: los 15 enteros observados encajan
-# con palo 1-4 y rango 2-13 (770=3*256+2, 1029=4*256+5, 515=2*256+3,
-# 781=3*256+13...), sin duplicados dentro de ninguna mano. Lo que
-# NO se sabe: el orden de los palos (qué palo es 1, 2, 3, 4) ni el
-# valor del As (rango 1 o 14 — ningún As se observó). Por eso esto
-# NO es un mapa y NO se cablea al codec: solo se documenta la
-# aritmética con sus fixtures, para que la comprobación en vivo
-# (Hugo sentado a la mesa) la confirme o la tumbe.
-CODIGO_CARTA_HIPOTESIS = (
-    770, 1029, 1034, 1026, 515,      # HandCardRSP del héroe (PLO5)
-    780, 265, 775, 777, 774,         # ShowHandRSP, asiento 1
-    776, 778, 523, 781, 1030,        # ShowHandRSP, asiento 4
-)
+# Codec de cartas PPP CONFIRMADO en vivo (sesión 2026-12-02
+# ~23:42-23:47 CST, mesa roomid 15084276, PLO5, blinds 0.07/0.14;
+# Hugo sentado, fotos de sus cartas contra los ints del tráfico
+# en el momento, captura /tmp/cc-live.pcap en la caja).
+# Cada entero es palo*256+rango: palo 1=diamantes, 2=tréboles,
+# 3=corazones, 4=picas; rango = valor (J=11, Q=12, K=13, A=14).
+# 20/20 cartas en 4 manos: mano 2 Jc6h6d4c3c = {523,774,262,516,
+# 515}; mano 3 KdQhTh5h3h = {269,780,778,773,771}; mano 4 AcAdKsQc5h
+# = {526,270,1037,524,773}; mano 5 Ac9d6s5d3d = {526,265,1030,261,
+# 259}. El As=14 se confirmó también en un ShowHandRSP (782=Ah).
+# La mano 2 no desambiguaba los palos 1 y 3 (tenía 6h y 6d); la
+# mano 3 lo resolvió (1=diamantes, 3=corazones). El board llega
+# por el mismo codec en RoundStartBRC (mano 6: flop [258,267,262]
+# = 2dJd6d; turn [775] = 7h; river [263] = 7d).
+# Antes era CODIGO_CARTA_HIPOTESIS (no cableado); ahora es el mapa
+# por defecto del traductor (CC_CARD_MAP) y de feed_server.py.
+_PALO_A_LETRA = {1: "d", 2: "c", 3: "h", 4: "s"}
+_RANGO_A_LETRA = {10: "T", 11: "J", 12: "Q", 13: "K", 14: "A"}
 
 
-def hipotesis_codigo_carta(code):
-    """(palo, rango) de un entero de carta según la hipótesis
-    palo*256+rango, o None si no encaja (palo fuera de 1-4, rango
-    fuera de 1-14, o código 0 = carta nula). La hipótesis es
-    ARITMÉTICA: qué carta es cada (palo, rango) — orden de palos
-    y valor del As — NO está confirmado y NO se usa para traducir
-    cartas. Solo existe para fijar los 15 enteros observados."""
+def descomponer_codigo_carta(code):
+    """(palo, rango) de un entero de carta PPP, o None si no encaja
+    (palo fuera de 1-4, rango fuera de 2-14, o código 0 = carta
+    nula). Es solo la aritmética; qué carta es cada (palo, rango)
+    lo da ``carta_ppp_desde_codigo``."""
     if not isinstance(code, int) or isinstance(code, bool):
         return None
     palo, rango = divmod(code, 256)
-    if palo < 1 or palo > 4 or rango < 1 or rango > 14:
+    if palo < 1 or palo > 4 or rango < 2 or rango > 14:
         return None
     return (palo, rango)
+
+
+def carta_ppp_desde_codigo(code):
+    """Código int PPP -> carta de 2 caracteres ('Kd'), o None si no
+    encaja (ver ``descomponer_codigo_carta``)."""
+    par = descomponer_codigo_carta(code)
+    if par is None:
+        return None
+    palo, rango = par
+    letra_rango = _RANGO_A_LETRA.get(rango, str(rango))
+    return letra_rango + _PALO_A_LETRA[palo]
+
+
+# Mapa int -> carta completo (52 códigos): el codec por defecto.
+CC_CARD_MAP = {}
+for _palo in (1, 2, 3, 4):
+    for _rango in range(2, 15):
+        CC_CARD_MAP[_palo * 256 + _rango] = (
+            _RANGO_A_LETRA.get(_rango, str(_rango))
+            + _PALO_A_LETRA[_palo])
 
 
 # ---------------------------------------------------------------------
@@ -630,6 +667,11 @@ EXPLICIT_DISCARD = {
     # RebuyNotifyRSP: {"left_time": 60, "seatid": 1} — aviso de
     # recompra; para torneos importará, en cash se descarta.
     "RebuyNotifyRSP": "aviso de recompra, sin evento del contrato",
+    # ShowMyCardBRC: carta(s) mostrada(s) de otro asiento (seatID +
+    # card1/card2) — no es hero_cards y no es evento del contrato.
+    # Vivo 2026-12-02/03: 2x (una con card1+card2, otra solo card2).
+    "ShowMyCardBRC": "carta mostrada de otro asiento, sin evento "
+                      "del contrato",
     # ReportGPS: {"code", "gps_lon", "gps_lat", "ip", "pc",
     # "source": "unity"} — reporte de GPS del dispositivo (del
     # emulador), NO es tráfico de club/lobby: motivo propio.
@@ -698,6 +740,27 @@ def _code_int(value):
         if num.is_integer():
             return int(num)
     return None
+
+
+def _asiento_contrato(seatid):
+    """seatid PPP (0-based) -> asiento del contrato (1-based).
+
+    PPP numera los asientos 0..5: verificado en vivo en
+    DealerInfoRSP.start_info, ActionBRC, SitDownBRC, ShowHandRSP y
+    BombPotStartBRC (sesión 2026-12-02, mesas 15084276 y 15100193).
+    El contrato del cerebro numera 1..7 y el receptor rechaza el
+    asiento 0 con SNAPSHOT_INVALIDO («Asiento inválido en el
+    snapshot: 0», sesión en vivo 2026-12-02 ~23:41 CST: el snapshot
+    por indicios se emitió con el asiento del héroe en 0 y el
+    receptor lo tumbó). None -> None; fuera de 0..6 -> None (no se
+    inventa un asiento). Las claves INTERNAS del traductor (roster,
+    _shown_cards antes de decodificar) siguen en seatid; solo lo
+    que se EMITE al contrato pasa por aquí (snapshot, hand_start,
+    acciones, ganadores, cartas mostradas)."""
+    seatid = _as_int(seatid)
+    if seatid is None or seatid < 0 or seatid > 6:
+        return None
+    return seatid + 1
 
 
 def _as_id(value):
@@ -1014,7 +1077,12 @@ class CcTranslator:
         # sube de 1 en 1 sin saltos, como exige el contrato.
         self.session_id = session or f"cc:{self.device_id}"
         self._apply = apply
-        self.codec = card_codec or PppCardCodec()
+        # Codec por defecto: el mapa PPP confirmado en vivo
+        # (CC_CARD_MAP, 52 códigos). Un codec explícito (p. ej. el
+        # de pruebas o el de CC_CARD_MAP en feed_server.py) manda;
+        # un PppCardCodec() vacío explícito sigue significando «sin
+        # mapa» (las cartas quedan pendientes, sin inventarlas).
+        self.codec = card_codec or PppCardCodec(CC_CARD_MAP)
         # La pantalla firma con su usuario hasta que el primer
         # snapshot le da letra; desde ahí firma con la letra.
         self.source_screen = self.device_id
@@ -1057,8 +1125,24 @@ class CcTranslator:
         self._roomid_gameid = None
         self._roomid_hint = None
         self._roomid_waitlist = None
-        # Ciega chica vista en RoundStartBRC PRE_FLOP (cur_blind).
+        # Más fuentes de corroboración del roomid (vivo 2026-12-02/03):
+        # FinishRoundHintRSP (solo roomid), BombPotStartBRC.roomid y
+        # el historial (HandsListV2RSP/HandsInfoRSP: gameids).
+        self._roomid_finish_hint = None
+        self._roomid_bomba = None
+        self._roomid_historial = None
+        # Ciega chica vista en RoundStartBRC PRE_FLOP (cur_blind):
+        # ES el monto de la ciega chica en fichas de la mesa
+        # (verificado en vivo: jugador1 cur_blind=2 = post SB 2;
+        # jugador2 cur_blind=3 = post SB 3; sesión 2026-12-02).
         self._sb_hint = None
+        # Posteos de ciega vistos en ActionBRC (ACTION_SB/ACTION_BB
+        # chips): el monto de cada ciega en fichas de la mesa, la
+        # fuente de verdad para el descriptor del snapshot. Se
+        # anotan aunque no haya mano activa (el posteo de la mano
+        # 1 es lo que permite el snapshot de la mano 2).
+        self._sb_post = None
+        self._bb_post = None
         # Último pozo visto (RoundOverBRC pool[]) y cartas mostradas
         # en showdown por asiento (ShowHandRSP, pendientes de codec).
         self._last_pool = None
@@ -1250,6 +1334,9 @@ class CcTranslator:
                     "roomid_confirmado": self._roomid_confirmado(),
                     "roomid_gameid": self._roomid_gameid,
                     "roomid_pista": self._roomid_hint,
+                    "roomid_finish": self._roomid_finish_hint,
+                    "roomid_bomba": self._roomid_bomba,
+                    "roomid_historial": self._roomid_historial,
                     "variante_pista": (
                         _game_mode_variant(
                             self._round_hint.get("gameMode"))
@@ -1463,6 +1550,8 @@ class CcTranslator:
             "StandUpBRC": self._on_roster,
             "OtherLeaveRoomBRC": self._on_roster,
             "RoundHintMultipleTableRSP": self._on_round_hint,
+            "FinishRoundHintRSP": self._on_finish_round_hint,
+            "HandsListV2RSP": self._on_hands_list,
             "WaitListInfoBRC": self._on_wait_list,
             "ShowHandRSP": self._on_show_hand,
         }.get(short)
@@ -1595,11 +1684,48 @@ class CcTranslator:
         return None
 
     # ---------------------------------------------------------- snapshot
+    def _ciegas(self, room):
+        """(sb, bb) del descriptor, en fichas de la mesa, o (None,
+        None) si no se saben todavía.
+
+        Fuentes, en orden (verificado en vivo 2026-12-02):
+        1. Los posteos ACTION_SB/ACTION_BB (chips): el monto de
+           cada ciega en fichas (jugador1: 2/4; jugador2: 3/6).
+        2. La ciega chica de PRE_FLOP (cur_blind = monto de la SB;
+           la grande es el doble).
+        3. Solo vía clásica: RoomInfo.blind como ciega grande (la
+           chica es la mitad si es par).
+        NO son fuentes: DealerInfoRSP smallBlind/bigBlind son los
+        ÍNDICES de asiento de las ciegas (sbIdx/bbIdx: rotan con el
+        dealer, 3->4->5->0..., sesión en vivo 2026-12-02), y
+        RoundHint.blind es la ciega chica en céntimos de dólar
+        (7 para la mesa 15084276, cuya SB en fichas es 2), no en
+        fichas de la mesa. Usar cualquiera de los dos como monto
+        crea la mesa con la ciega mal."""
+        sb = self._sb_post
+        if sb is None:
+            sb = self._sb_hint
+        bb = self._bb_post
+        if bb is None and sb is not None:
+            bb = 2 * sb
+        if sb is None and bb is not None and bb % 2 == 0:
+            sb = bb // 2
+        if bb is None:
+            bb = _as_int((room or {}).get("blind"))
+            if bb is not None and sb is None and bb % 2 == 0:
+                sb = bb // 2
+        if sb is None or bb is None or sb <= 0 or sb >= bb:
+            return None, None
+        return sb, bb
+
     def _build_descriptor(self):
         """Descriptor del snapshot desde RoomInfo (+ DealerInfoRSP).
 
         PLANO: variant/boards/format/sb/bb/special_hands en el nivel
-        superior del evento, como lo lee el cerebro."""
+        superior del evento, como lo lee el cerebro. Las ciegas
+        salen de ``_ciegas`` (posteos/cur_blind/RoomInfo.blind):
+        DealerInfoRSP smallBlind/bigBlind son índices de asiento,
+        no montos (ver ``_ciegas``)."""
         desc = {}
         room = self.room_info or {}
         if room.get("gameMode") is not None:
@@ -1614,11 +1740,11 @@ class CcTranslator:
                 boards = 2
         desc["boards"] = boards
         desc["format"] = _format_for_room(room)
-        dealer = self.dealer_info or {}
-        if _as_int(dealer.get("smallBlind")) is not None:
-            desc["sb"] = _as_int(dealer.get("smallBlind"))
-        if _as_int(dealer.get("bigBlind")) is not None:
-            desc["bb"] = _as_int(dealer.get("bigBlind"))
+        sb, bb = self._ciegas(room)
+        if sb is not None:
+            desc["sb"] = sb
+        if bb is not None:
+            desc["bb"] = bb
         special = self._build_special_hands()
         if special:
             desc["special_hands"] = special
@@ -1673,6 +1799,9 @@ class CcTranslator:
             seatid = _as_int(s.get("seatid"))
             if seatid is None:
                 continue
+            seat = _asiento_contrato(seatid)
+            if seat is None:
+                continue
             player = s.get("player") or {}
             uid = player.get("uid")
             stack = s.get("handChips")
@@ -1680,10 +1809,10 @@ class CcTranslator:
                 stack = s.get("destopChips")
             if stack is None:
                 stack = 0
-            seats.append({"seat": seatid,
+            seats.append({"seat": seat,
                           "kind": "yo" if self.hero_uid is not None
                           and uid == self.hero_uid else "rival",
-                          "name": player.get("name") or "seat%s" % seatid,
+                          "name": player.get("name") or "seat%s" % seat,
                           "stack": stack})
         return seats
 
@@ -1869,12 +1998,40 @@ class CcTranslator:
             return None
         return _code_int(partes[1]) if partes[1].isdigit() else None
 
+    def _roomid_de_gameids(self, gameids):
+        """roomid común a una lista de gameids (historial), o None
+        si la lista está vacía o sus gameids no coinciden en un
+        roomid: una lista mezclada no corrobora nada."""
+        roomids = set()
+        for gid in gameids or []:
+            if not isinstance(gid, str):
+                continue
+            rid = self._roomid_de_gameid(gid)
+            if rid is not None:
+                roomids.add(rid)
+        if len(roomids) == 1:
+            return roomids.pop()
+        return None
+
     def _roomid_confirmado(self):
         """roomid de la mesa sentada, solo si dos fuentes coinciden:
-        el gameid de DealerInfoRSP y el RoundHint o el WaitList.
-        RoomInfo.roomid, si está, manda (autoritativo) y no necesita
-        corroboración. Sin coincidencia, None: no se inventa huella
-        (un roomid erróneo crearía la mesa equivocada en el cerebro).
+        el gameid de DealerInfoRSP y otra fuente con el mismo
+        roomid. RoomInfo.roomid, si está, manda (autoritativo) y no
+        necesita corroboración. Sin coincidencia, None: no se
+        inventa huella (un roomid erróneo crearía la mesa
+        equivocada en el cerebro).
+
+        gameid = clave de la MANO, roomid = clave de la MESA: el
+        gameid lleva el roomid en su 2º segmento
+        ("261202202334-15084276-0000471-1" -> 15084276) y el mismo
+        roomid aparece en vivo en RoundHintMultipleTableRSP,
+        FinishRoundHintRSP, BombPotStartBRC y WaitListInfoBRC, y en
+        el historial en HandsListV2RSP/HandsInfoRSP (sus gameids).
+        Las fuentes solo valen si coinciden con el gameid en vivo:
+        un aviso de otra mesa (CallGameBRC, invitación a otra mesa;
+        EnterRoomREQ, eco de la mesa a la que se entra) no confirma
+        nada. Por eso el camino limpio no hace falta: el roomid
+        llega por varias vías por mesa.
         """
         roomid = _code_int((self.room_info or {}).get("roomid"))
         if roomid is not None:
@@ -1882,7 +2039,9 @@ class CcTranslator:
         gid = self._roomid_gameid
         if gid is None:
             return None
-        for otro in (self._roomid_hint, self._roomid_waitlist):
+        for otro in (self._roomid_hint, self._roomid_waitlist,
+                     self._roomid_finish_hint, self._roomid_bomba,
+                     self._roomid_historial):
             if otro is not None and otro == gid:
                 return gid
         return None
@@ -1921,16 +2080,19 @@ class CcTranslator:
             seatid = _as_int(s.get("seatid"))
             if seatid is None:
                 continue
+            seat = _asiento_contrato(seatid)
+            if seat is None:
+                continue
             stack = _as_int(s.get("chips"))
             if stack is None or stack == 0:
                 continue
             entry = self._roster.get(seatid) or {}
             uid = entry.get("uid")
-            seats.append({"seat": seatid,
+            seats.append({"seat": seat,
                           "kind": "yo" if uid is not None
                           and self.hero_uid is not None
                           and uid == self.hero_uid else "rival",
-                          "name": entry.get("name") or "seat%s" % seatid,
+                          "name": entry.get("name") or "seat%s" % seat,
                           "stack": stack})
         return seats
 
@@ -1948,11 +2110,22 @@ class CcTranslator:
         + current_profit de WinnerRSP). El roster solo se completa
         al cerrar una mano (WinnerRSP) o al sentarse alguien: en
         arranque en frío la PRIMERA mano no tiene snapshot; desde
-        la SEGUNDA, sí. El button sigue sin fuente en esta vía
-        (DealerInfoRSP no trae dealer; TableStatus.dIdx es la
-        única conocida): el hand_start queda retenido por "sin
-        button" aunque el snapshot ya esté. La prueba de re-entrar
-        a la mesa sigue siendo la decisora del camino limpio.
+        la SEGUNDA, sí. El camino limpio NO existe: RoomInfo y
+        TableStatus son 0 en TODA la captura en vivo
+        (/tmp/cc-live.pcap, 5424+ paquetes, ~47 min, incluida la
+        prueba de re-entrada completa de jugador2, 2026-12-02/03)
+        — ni al entrar a la mesa llegan. Esta vía por indicios es
+        la ÚNICA vía; no se espera el camino limpio. El button SÍ
+        tiene fuente en esta vía: cada mano trae DOS DealerInfoRSP
+        (vivo 2026-12-02/03, 37/37 manos): el primero parcial (sin
+        dealer) y el segundo completo con dealer (índice 0-based,
+        rota 0..5; small_blind/big_blind son los asientos de las
+        ciegas, que saltan asientos vacíos). TableStatus.dIdx es
+        el respaldo (nunca visto en vivo: TableStatus 0). Si el
+        completo se perdiera, el candidato es inferir el button
+        por los posteos de ciega (el asiento ocupado anterior a la
+        SB en orden circular) — documentado, no implementado: el
+        dealer cubre 37/37 manos.
 
         ``force`` no cambia nada aquí (DealerInfoRSP siempre hace
         falta: trae gameid y startInfo). Si falta una pieza, se
@@ -2033,28 +2206,18 @@ class CcTranslator:
                 {"roomType": _as_int(self._round_hint.get("roomtype"))})
         else:
             descriptor["format"] = "cash"
-        bb = _as_int(dealer.get("bigBlind"))
-        sb = _as_int(dealer.get("smallBlind"))
-        if bb is None and self._round_hint is not None:
-            bb = _as_int(self._round_hint.get("blind"))
-        if sb is None and bb is not None \
-                and self._sb_hint is not None \
-                and bb == 2 * self._sb_hint:
-            # cur_blind de PRE_FLOP es la ciega chica cuando la
-            # grande es el doble (10 == 2*5 en la muestra).
-            sb = self._sb_hint
-        if bb is None or bb <= 0:
+        sb, bb = self._ciegas(room)
+        if bb is None:
             self._log_once(
                 "snapshot_pista_sin_bb",
                 "CC ingest: snapshot por indicios retenido de %s: "
-                "falta ciega grande (ni DealerInfoRSP ni RoundHint)"
+                "falta ciega (ni posteos SB/BB ni cur_blind)"
                 % self.device_id)
             self._warn("snapshot por indicios retenido: falta ciega "
                        "grande")
             return False
         descriptor["bb"] = bb
-        if sb is not None:
-            descriptor["sb"] = sb
+        descriptor["sb"] = sb
         special = self._build_special_hands()
         if special:
             descriptor["special_hands"] = special
@@ -2159,12 +2322,29 @@ class CcTranslator:
         # mano quedaría sin hand_id en el reintento.
         dealer = self.dealer_info or {}
         table = self.table_status or {}
-        button = _as_int(dealer.get("dealer"))
+        # dealer/dIdx son índices de asiento 0-based (verificado en
+        # vivo: DealerInfoRSP.dealer rota 0..5; small_blind y
+        # big_blind son los asientos de las ciegas — normalmente
+        # dealer+1 y dealer+2, pero saltan asientos vacíos;
+        # TableStatus.dIdx es el mismo concepto); el contrato
+        # numera el botón 1..7 como los asientos.
+        button = _asiento_contrato(dealer.get("dealer"))
         if button is None:
-            button = _as_int(table.get("dIdx"))
+            button = _asiento_contrato(table.get("dIdx"))
         if button is None:
-            self._skip(record, "hand_start sin button: ni "
-                       "DealerInfoRSP.dealer ni TableStatus.dIdx")
+            if record.packet_id_short == "DealerInfoRSP" \
+                    and "dealer" not in dealer:
+                # Parcial: cada mano trae DOS DealerInfoRSP (vivo
+                # 2026-12-02/03, 37/37 manos): el primero sin
+                # dealer (solo gameid + start_info) y el segundo
+                # completo justo después. No es un fallo: se
+                # reintenta con el completo (o el RoundStartBRC).
+                self._skip(record, "hand_start sin button todavía: "
+                           "DealerInfoRSP parcial sin campo dealer "
+                           "(el completo llega después)")
+            else:
+                self._skip(record, "hand_start sin button: ni "
+                           "DealerInfoRSP.dealer ni TableStatus.dIdx")
             return
         self.hand_id_candidates.pop("dealer", None)
         kind, _origen = resolve_hand_kind(
@@ -2209,8 +2389,8 @@ class CcTranslator:
         if cards is None:
             self._note_codec_pending("hero_cards")
             self._warn("hero_cards retenidas: codec PPP pendiente "
-                       "(códigos %s sin mapa; usar CC_CARD_MAP con el "
-                       "mapa del emulador)" % (codes,))
+                       "(códigos %s sin entrada en CC_CARD_MAP)"
+                       % (codes,))
             return False
         if not self.hand_active:
             return False
@@ -2254,8 +2434,11 @@ class CcTranslator:
         self._emit_hero_cards(record)
 
     def _on_round_start(self, record, js):
-        # La ciega chica de PRE_FLOP (cur_blind): pista para el
-        # snapshot por indicios (la grande es el doble en la muestra).
+        # La ciega chica de PRE_FLOP (cur_blind): ES el monto de la
+        # ciega chica en fichas de la mesa (verificado en vivo:
+        # jugador1 cur_blind=2 = post SB 2; jugador2 cur_blind=3 =
+        # post SB 3; sesión 2026-12-02). Pista para el snapshot
+        # por indicios (la grande es el doble).
         stage = js.get("stage")
         if stage == 1 or (isinstance(stage, str)
                           and stage.upper().endswith("PRE_FLOP")):
@@ -2357,6 +2540,19 @@ class CcTranslator:
         return None
 
     def _on_action_brc(self, record, js):
+        # Posteos de ciega: se anotan SIEMPRE (haya mano activa o
+        # no): son el monto de cada ciega en fichas de la mesa y la
+        # fuente del descriptor del snapshot (ver _ciegas). El
+        # posteo de la mano 1 es lo que permite el snapshot de la
+        # mano 2 en la vía por indicios.
+        tipo = js.get("actionType")
+        chips = _as_int(js.get("chips"))
+        if chips is not None and chips > 0:
+            num = _as_int(tipo)
+            if tipo == "ACTION_SB" or num == 8:
+                self._sb_post = chips
+            elif tipo == "ACTION_BB" or num == 9:
+                self._bb_post = chips
         self._emit_action(record, js)
 
     def _emit_action(self, record, js):
@@ -2368,7 +2564,7 @@ class CcTranslator:
         if action is None:
             self._skip(record, skip_reason or "ActionType sin mapeo")
             return
-        seat = _as_int(js.get("seatid"))
+        seat = _asiento_contrato(js.get("seatid"))
         if seat is None:
             self._skip(record, "acción sin seatid")
             return
@@ -2450,7 +2646,7 @@ class CcTranslator:
     def _on_action_notify(self, record, js):
         # Notificación de turno (no es una acción): se guarda el
         # callNeedChips por asiento para validar calls, sin emitir.
-        seat = _as_int(js.get("seatid"))
+        seat = _asiento_contrato(js.get("seatid"))
         need = _as_int(js.get("callNeedChips"))
         if seat is not None and need is not None:
             self.call_need[seat] = need
@@ -2482,7 +2678,7 @@ class CcTranslator:
         for w in (js.get("winner") or js.get("winners") or []):
             if not isinstance(w, dict):
                 continue
-            seat = _as_int(w.get("seatid"))
+            seat = _asiento_contrato(w.get("seatid"))
             if seat is not None and seat not in winners:
                 winners.append(seat)
         if not winners:
@@ -2523,14 +2719,51 @@ class CcTranslator:
         return ok
 
     def _on_bomb_pot_start(self, record, js):
-        # Bomba: hand_kind para la SIGUIENTE mano + sus cartas y
-        # posteos retenidos (no hay hand_id todavía para abrirla).
+        # Bomba: el anuncio llega ~11 ms DESPUÉS del DealerInfoRSP
+        # de la misma mano (vivo 2026-12-02, mesa bomba 15100193:
+        # dealer 23:46:11.528, bomb 23:46:11.539), así que cuando
+        # _start_hand ya emitió el hand_start de esta mano,
+        # pending_hand_kind cae en el hand_start SIGUIENTE. En mesa
+        # bomba en todas las manos da igual (todas son bomba desde
+        # la segunda); en bomba periódica, la mano bomba sale sin
+        # kind y la siguiente sale marcada bomba. Afinarlo
+        # exigiría retrasar el hand_start o un evento de enmienda
+        # (fuera de este pase). Sus cartas y posteos quedan
+        # retenidos (no hay hand_id todavía para abrirla).
         self.pending_hand_kind = "bomba"
         handcard = js.get("handCard") or {}
         actions = [a for a in (js.get("actions") or [])
                    if isinstance(a, dict)]
         self.pending_bomb = {"bombpotTimes": js.get("bombpotTimes"),
                              "handcard": handcard, "actions": actions}
+        # El roomid de la mesa bomba: otra fuente de corroboración
+        # del roomid (vivo 2026-12-02/03: 13x 15081102 + 1x
+        # 15100193). Llega ~11 ms después del DealerInfoRSP de la
+        # misma mano.
+        roomid = _code_int(js.get("roomid"))
+        if roomid is not None:
+            self._roomid_bomba = roomid
+        # Si el snapshot se completó con este roomid y la mano ya
+        # tiene button, se abre aquí: la mano bomba queda marcada
+        # bomba desde el principio (no cae en la siguiente). Si no
+        # se puede abrir, no se registra nada: el RoundStartBRC la
+        # reintentará. En el camino común (snapshot ya completo en
+        # el DealerInfoRSP) la mano ya se abrió con kind normal y
+        # este reintento no corre: el desfase de una mano sigue
+        # ahí (ver comentario de arriba).
+        self._ensure_snapshot(force=True)
+        if self.snapshot_sent and not self.hand_active \
+                and self._hand_id() is not None \
+                and self._button_conocido():
+            self._start_hand(record)
+
+    def _button_conocido(self):
+        """True si hay fuente de button (DealerInfoRSP.dealer o
+        TableStatus.dIdx) con un asiento válido del contrato."""
+        dealer = self.dealer_info or {}
+        table = self.table_status or {}
+        return (_asiento_contrato(dealer.get("dealer")) is not None
+                or _asiento_contrato(table.get("dIdx")) is not None)
 
     def _on_hands_info(self, record, js):
         # Historial de manos: registra el candidato a hand_id y, solo
@@ -2540,6 +2773,12 @@ class CcTranslator:
         if hand_id:
             # Sobrescribe: cada HandsInfo describe SU mano.
             self.hand_id_candidates["hands_info"] = hand_id
+            # El id es un gameid: su roomid corrobora la mesa
+            # (ver _roomid_confirmado). El historial es de manos
+            # pasadas, pero es de LA mesa sentada.
+            rid = self._roomid_de_gameid(hand_id)
+            if rid is not None:
+                self._roomid_historial = rid
         if not self.hand_active or hand_id != self.hand_id:
             self._skip(record, "HandsInfo es historial (no en vivo); "
                        "solo registra el candidato a hand_id")
@@ -2567,6 +2806,11 @@ class CcTranslator:
             if hand_id:
                 # Sobrescribe: cada HandsInfo describe SU mano.
                 self.hand_id_candidates["hands_info"] = hand_id
+                # El id es un gameid: su roomid corrobora la mesa
+                # (ver _roomid_confirmado).
+                rid = self._roomid_de_gameid(hand_id)
+                if rid is not None:
+                    self._roomid_historial = rid
         if not self.hand_active:
             self._skip(record, "HandsInfoRSP es historial (no en vivo); "
                        "solo registra el candidato a hand_id")
@@ -2655,7 +2899,7 @@ class CcTranslator:
         for info in js.get("info") or []:
             if not isinstance(info, dict):
                 continue
-            seat = _as_int(info.get("seatid"))
+            seat = _asiento_contrato(info.get("seatid"))
             ante = _as_int(info.get("ante"))
             if seat is None or ante is None:
                 continue
@@ -2755,6 +2999,55 @@ class CcTranslator:
                    "mesa (roomid/variante/ciegas anotados), sin "
                    "evento del contrato")
 
+    def _on_finish_round_hint(self, record, js):
+        """FinishRoundHintRSP: fin de ronda, solo trae el roomid.
+
+        Muestra viva (captura 2026-12-02/03, 73x): {"roomid":
+        15084276} — nada más. Es la segunda fuente más frecuente
+        de roomid tras el RoundHint (48x 15084276 + 25x 15081102
+        en esta captura). No trae variante ni ciegas: solo
+        corrobora el roomid del gameid (ver _roomid_confirmado) y
+        reintenta el snapshot / hand_start, como el RoundHint.
+        """
+        self._roomid_finish_hint = _code_int(js.get("roomid"))
+        self._ensure_snapshot(force=True)
+        if self.snapshot_sent and not self.hand_active \
+                and self._hand_id() is not None:
+            self._start_hand(record)
+        if self.hand_active:
+            return
+        self._skip(record, "FinishRoundHintRSP es pista de mesa "
+                   "(roomid anotado), sin evento del contrato")
+
+    def _on_hands_list(self, record, js):
+        """HandsListV2RSP: el historial de manos de la mesa.
+
+        Muestra viva (captura 2026-12-02/03, 4x: Hugo abrió el
+        historial a mano): {"begin": "0", "game_ids":
+        ["261202202334-15084276-0000466-1", ...]}. Cada gameid
+        lleva el roomid en su 2º segmento (gameid = clave de la
+        mano, roomid = clave de la mesa): si todos los gameids de
+        la lista coinciden en un roomid, es la corroboración del
+        roomid del gameid en vivo (ver _roomid_confirmado). El
+        historial es de manos PASADAS: no da el button de la mano
+        en curso (ese sale del DealerInfoRSP en vivo) ni abre
+        manos por sí solo; solo corrobora la mesa. El historial
+        automático al entrar a la mesa es cambio lado APK (2.0.6);
+        aquí solo se aprovecha cuando llega (clic manual).
+        """
+        roomid = self._roomid_de_gameids(js.get("game_ids")
+                                         or js.get("gameIds") or [])
+        if roomid is not None:
+            self._roomid_historial = roomid
+        self._ensure_snapshot(force=True)
+        if self.snapshot_sent and not self.hand_active \
+                and self._hand_id() is not None:
+            self._start_hand(record)
+        if self.hand_active:
+            return
+        self._skip(record, "HandsListV2RSP es el historial "
+                   "(gameids anotados), sin evento del contrato")
+
     def _on_wait_list(self, record, js):
         """WaitListInfoBRC: lista de espera de la mesa.
 
@@ -2772,11 +3065,14 @@ class CcTranslator:
 
         Muestra viva: {"info": [{"seatid": 1, "card1": 780, ...},
         {"seatid": 4, ...}], "win_rate_enable": true}. Son los 10
-        enteros del showdown (asientos 1 y 4) y la tercera fuente
-        de códigos para la hipótesis palo*256+rango. Sin snapshot
-        no hay mesa a la que colgarlas; con snapshot, se guardan
-        por asiento pendientes del mapa de cartas (como hero_cards:
-        sin codec no se emite nada con cartas inventadas).
+        enteros del showdown (asientos 1 y 4, 0-based) y la tercera
+        fuente de códigos del codec confirmado (780=Qh, 265=9d,
+        775=7h, 777=9h, 774=6h, 776=8h, 778=Th, 523=Jc, 781=Kh,
+        1030=6s). Sin snapshot no hay mesa a la que colgarlas; con
+        snapshot, se guardan por asiento ya decodificadas con el
+        mapa (como hero_cards: sin codec no se emite nada con
+        cartas inventadas). El asiento guardado es el del
+        contrato (seatid+1).
         """
         if not self.snapshot_sent:
             self._skip(record, "ShowHandRSP sin snapshot previo "
@@ -2786,16 +3082,22 @@ class CcTranslator:
         for info in js.get("info") or []:
             if not isinstance(info, dict):
                 continue
-            seat = _as_int(info.get("seatid"))
+            seat = _asiento_contrato(info.get("seatid"))
             codes = [c for c in
                      (_code_int(info.get(k)) for k in CARD_INT_KEYS)
                      if c is not None and c != 0]
             if seat is None or len(codes) < 2:
                 continue
-            self._shown_cards[seat] = codes
+            cards = self.codec.translate_list(codes)
+            if cards is None:
+                # Sin mapa para algún código: se registra como
+                # pendiente de codec (como hero_cards) y no se
+                # guarda a medias.
+                self._note_codec_pending("showdown")
+                continue
+            self._shown_cards[seat] = cards
             guardados += 1
         if guardados == 0:
             self._skip(record, "ShowHandRSP sin cartas mostradas "
-                       "(info vacío)")
+                       "(info vacío o sin codec)")
             return
-        self._note_codec_pending("showdown")
