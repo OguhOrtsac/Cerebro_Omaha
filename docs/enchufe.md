@@ -144,6 +144,17 @@ se reinicia con los stacks registrados de la mesa) o levanta al
 asiento en el programa. Detalle en la sección 5.3 y en la tabla
 de errores (sección 7).
 
+**Sustitución (2026-12-03, vivo, decisión de Hugo).** El
+blindaje v2.2 queda **sustituido**: un asiento ocupado en 0 ya
+**no** bloquea la mano. En vivo se vio que el 0 pasa (el que
+queda sin fichas no recibe cartas y se queda sentado ~30 s para
+recomprar) y que el blindaje paraba TODA la mesa por un asiento
+(mesa roomid 15084276, mano #496). La mano se abre, el asiento
+en 0 simplemente no actúa (la sesión nunca le da el turno) y se
+reevalúa cada mano: el ingestor resincroniza los stacks vivos
+desde DealerInfoRSP.start_info antes de cada mano. El código
+`ASIENTO_SIN_FICHAS` ya no se emite.
+
 **Actualización v2.9 (2026-11-30, pedido del Ingeniero:
 «no pusiste en el enchufe lo de Hold'em»).** El receptor
 sigue también mesas de **Texas Hold'em**: `variant:
@@ -537,17 +548,15 @@ Requiere que no haya otra mano en curso. Los stacks quedan como
 estaban (persisten de mano en mano) y el botón es el que declaras,
 no una rotación supuesta.
 
-**Blindaje (v2.2): nadie abre mano en 0.** Si algún asiento
-ocupado llega a este `hand_start` con el stack vivo en **0
-exacto**, el evento se rechaza con `ASIENTO_SIN_FICHAS` (409):
-un asiento sin fichas no puede actuar ni postear ciegas, así que
-la mano no puede jugarse de verdad. La puerta es solo sobre el
-0 exacto — un stack corto pero mayor que 0 abre normal y puede
-postear su resto como ciega parcial (all-in legal). Si un
-jugador se quedó sin fichas en la mano anterior, tu alimentador
-debe **recargar antes de abrir la siguiente**: resincroniza con
-un `snapshot` (la sesión se reinicia con los stacks registrados
-de la mesa) o pide que lo levanten/recarguen en el programa. El
+**Asiento en 0 (sustituye al blindaje v2.2, 2026-12-03).** Si
+algún asiento ocupado llega a este `hand_start` con el stack
+vivo en **0 exacto**, la mano SE ABRE igual: el asiento en 0 no
+recibe cartas esa mano y la sesión nunca le da el turno; se
+reevalúa en la mano siguiente por si recompró (el ingestor
+resincroniza los stacks desde DealerInfoRSP.start_info antes de
+cada mano). Un stack corto pero mayor que 0 abre normal y puede
+postear su resto como ciega parcial (all-in legal). El código
+`ASIENTO_SIN_FICHAS` (409) ya no se emite.
 `snapshot` mismo nunca se bloquea por esto: es la vía de
 recarga.
 
@@ -1152,7 +1161,7 @@ mismo `seq`.
 | `MANO_DISTINTA` | 409 | El `hand_id` del evento no es el de la mano en curso. | Usa el `hand_id` de la mano abierta o ciérrala y abre la nueva. |
 | `ASIENTO_INVALIDO` | 400 | Asiento fuera de 1..nº de asientos de la mesa (5, 6 o 7) o no ocupado (en una acción o en el botón). | Corrige el asiento según el elenco. |
 | `ASIENTO_FOLDEADO` | 400 | Acción de un asiento que ya se retiró en esta mano. | Revisa tu secuencia de acciones. |
-| `ASIENTO_SIN_FICHAS` | 409 | `hand_start` con algún asiento OCUPADO en stack vivo 0 exacto (blindaje v2.2): ese asiento no puede actuar ni postear ciegas, la mano no puede abrirse. El mensaje nombra los asientos. | Recarga al quebrado (resincroniza con un `snapshot`: la sesión se reinicia con los stacks registrados) o levántalo de la mesa, y reenvía el `hand_start`. Un stack corto pero > 0 no dispara este código. |
+| `ASIENTO_SIN_FICHAS` | 409 | RETIRADO (2026-12-03, sustituye al blindaje v2.2): un asiento OCUPADO en stack vivo 0 ya no bloquea la mano — la mano se abre, el asiento no actúa esa mano y se reevalúa en la siguiente (resync de stacks desde DealerInfoRSP.start_info). El código ya no se emite. | — |
 | `FUERA_DE_TURNO` | 409 | La acción no es del asiento en turno. | Manda las acciones en el orden de la mesa, una por turno (ciegas incluidas). |
 | `CARTAS_INVALIDAS` | 400 | Una carta no se reconoce (formato rango+palo). | Corrige la carta. |
 | `CARTA_DUPLICADA` | 400 | La misma carta aparece dos veces entre héroe, board y cartas conocidas. | Corrige la lectura: en un mazo de 52 cada carta sale una sola vez. |
@@ -1247,11 +1256,10 @@ Checklist exacta; con esto tu alimentador y el programa se entienden:
       calle y solo cuando la acción de la calle anterior cerró.
 - [ ] **`hand_end` con los ganadores** al cerrar cada mano (el bote
       se reparte entre ellos y los stacks resultantes persisten).
-- [ ] **Nadie abre mano en 0 (blindaje v2.2)**: si un asiento
-      ocupado se quedó sin fichas, recarga antes del siguiente
-      `hand_start` (resincroniza con un `snapshot` o recarga/
-      levanta el asiento en el programa); si no, el receptor
-      rechaza la apertura con `ASIENTO_SIN_FICHAS`. Un stack
+- [ ] **Asiento en 0 (sustituye al blindaje v2.2, 2026-12-03)**:
+      un asiento ocupado en 0 NO bloquea la mano — la mano se abre
+      y el asiento no actúa esa mano; se reevalúa en la siguiente
+      (resync de stacks desde DealerInfoRSP.start_info). Un stack
       corto pero mayor que 0 sí puede abrir (postea parcial,
       all-in).
 - [ ] **Doble board (v2.3)**: en una mesa `*_DB`, el evento

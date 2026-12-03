@@ -206,11 +206,15 @@ def build_snapshot_event(*, table, session, seq, source_screen, seats,
     format, sb, bb y, si existen, special_hands): es lo que leen el
     resolutor de mesas dinámicas, el validador y la huella pública.
     ``seats``: lista {seat, kind, name, stack} con exactamente un
-    kind="yo". Ningún asiento ocupado puede llevar stack en 0 exacto.
-    ``table_key``: la huella de la mesa, SOLO el roomid; con ella el
-    cerebro crea la mesa al primer avistamiento y asigna la letra al
-    sentarse. ``tid``: el tid de TableStatus, comprobación en vivo
-    contra el roomid. ``num_seats``: asientos físicos (5, 6 o 7).
+    kind="yo". Un asiento ocupado PUEDE llevar stack en 0 exacto
+    (Hugo, vivo 2026-12-03): está sentado sin fichas, no recibe
+    cartas esa mano y se reevalúa cada mano; el receptor lo salta
+    y no bloquea la mesa. Lo que no se admite es un stack
+    negativo o no numérico. ``table_key``: la huella de la mesa,
+    SOLO el roomid; con ella el cerebro crea la mesa al primer
+    avistamiento y asigna la letra al sentarse. ``tid``: el tid de
+    TableStatus, comprobación en vivo contra el roomid.
+    ``num_seats``: asientos físicos (5, 6 o 7).
     """
     if not isinstance(seats, list) or not seats:
         raise IngestError("snapshot requiere seats (lista no vacía)")
@@ -237,10 +241,15 @@ def build_snapshot_event(*, table, session, seq, source_screen, seats,
             raise IngestError(
                 f"asiento inválido en el snapshot: {seat!r} (el "
                 "contrato numera 1..7)")
-        if s["stack"] == 0:
+        # Un stack en 0 exacto es válido: asiento ocupado sin
+        # fichas (no juega esa mano, se reevalúa en la siguiente).
+        # Lo que no se admite es un stack negativo o no numérico.
+        stack = s["stack"]
+        if isinstance(stack, bool) or not isinstance(stack, (int, float)) \
+                or float(stack) < 0:
             raise IngestError(
-                f"ASIENTO_SIN_FICHAS: asiento {s['seat']} con stack "
-                "en 0 exacto")
+                f"stack inválido en el snapshot: asiento {s['seat']} "
+                f"con stack {stack!r} (debe ser >= 0)")
     if not isinstance(descriptor, dict):
         raise IngestError("snapshot requiere descriptor (dict)")
     variant = descriptor.get("variant")
@@ -639,11 +648,10 @@ EXPLICIT_DISCARD = {
     # Latido: Json {} vacío, sin estado de juego (captura d5).
     "HeartBeatREQ": "latido, sin estado de juego",
     "HeartBeatRSP": "latido, sin estado de juego",
-    # Fichas devueltas al asiento, sin evento del contrato.
-    # Muestra viva: {"seatid": 2, "chips": 150} (§2.3: seatid int,
-    # chips long). No se ajustan los stacks: no se sabe cuándo se
-    # devuelven respecto a las acciones de la mano.
-    "ChipsBackBRC": "fichas devueltas al asiento, sin evento del contrato",
+    # Fichas devueltas al asiento: ya NO van en este mapa — las
+    # atiende _on_chips_back (acredita las fichas en la cuenta
+    # propia y sigue sin evento del contrato, con el mismo motivo
+    # de descarte "chips_devueltas").
     # Muestras líneas 76-143 (captura 120 s): Json ya visto, decidido.
     # ZoomFoldBRC: Json {} y PacketData "" — fold rápido sin datos.
     "ZoomFoldBRC": "zoom fold sin datos (Json {} y PacketData vacíos)",
@@ -1110,6 +1118,11 @@ class CcTranslator:
         self.snapshot_sent = False
         self.snapshot_descriptor = {}
         self.snapshot_seats = []
+        # Mesa del snapshot emitido (roomid confirmado y nº de
+        # asientos): la resincronización por mano solo reemite
+        # para ESTA mesa; si el roomid cambia, no se resincroniza.
+        self.snapshot_roomid = None
+        self.snapshot_num_seats = None
         # --- roster y pistas de mesa (muestras líneas 76-143) ---
         # Roster acumulado: seatid -> {"uid","name","chips"} (de
         # SitDownBRC y del current_profit de WinnerRSP) y su índice
@@ -1537,6 +1550,7 @@ class CcTranslator:
             "ActionBRC": self._on_action_brc,
             "ActionNotifyBRC": self._on_action_notify,
             "WinnerRSP": self._on_winner,
+            "ChipsBackBRC": self._on_chips_back,
             "BombPotStartBRC": self._on_bomb_pot_start,
             "HandsInfo": self._on_hands_info,
             "HandsInfoRSP": self._on_hands_info_rsp,
@@ -1784,10 +1798,12 @@ class CcTranslator:
 
         kind 'yo' = player.uid == hero_uid (el héroe se resuelve por
         uid, no hay campo kind:'yo' en PPP). stack = handChips (si no,
-        destopChips). Los asientos vacíos (isEmpty) no se incluyen: un
-        asiento vacío con stack 0 rompería el snapshot con
-        ASIENTO_SIN_FICHAS. Los valores de SeatStatus.status se
-        conservan solo en el estado interno, sin inventar estados.
+        destopChips). Los asientos vacíos (isEmpty) no se incluyen:
+        no están sentados. Un asiento OCUPADO con stack 0 sí se
+        incluye (Hugo, vivo 2026-12-03: está sentado sin fichas, no
+        juega esa mano y se reevalúa en la siguiente). Los valores
+        de SeatStatus.status se conservan solo en el estado interno,
+        sin inventar estados.
         """
         ts = self.table_status or {}
         seats = []
@@ -1967,6 +1983,8 @@ class CcTranslator:
         self.snapshot_sent = True
         self.snapshot_descriptor = descriptor
         self.snapshot_seats = seats
+        self.snapshot_roomid = roomid
+        self.snapshot_num_seats = num_seats
         self.stacks = {s["seat"]: s["stack"] for s in seats}
         # El board que traiga TableStatus es la línea base para el
         # diff de RoundStartBRC (no se emite como evento de board).
@@ -2071,8 +2089,16 @@ class CcTranslator:
 
         Como _build_seats: kind 'yo' = uid del asiento == hero_uid;
         sin uid, 'rival' con nombre "seatN". Un asiento con 0 fichas
-        exactas no entra (build_snapshot_event lo rechazaría con
-        ASIENTO_SIN_FICHAS, igual que en la vía clásica)."""
+        exactas SÍ entra, con stack 0 (Hugo, vivo 2026-12-03: está
+        sentado sin fichas, no recibe cartas esa mano y se reevalúa
+        en la siguiente; el receptor lo salta sin bloquear la mesa).
+        Solo se salta el asiento con stack DESCONOCIDO (sin campo
+        chips). OJO: un asiento en 0 a veces ni aparece en
+        startInfo (vivo, mano #324 de la mesa doble: el asiento con
+        0 fichas no sale en start_info) — ese caso lo cubre la
+        resincronización por mano (_resync_snapshot), que pone en 0
+        al asiento que falta en start_info pero sigue en el
+        snapshot anterior."""
         seats = []
         for s in start_info or []:
             if not isinstance(s, dict):
@@ -2084,7 +2110,7 @@ class CcTranslator:
             if seat is None:
                 continue
             stack = _as_int(s.get("chips"))
-            if stack is None or stack == 0:
+            if stack is None:
                 continue
             entry = self._roster.get(seatid) or {}
             uid = entry.get("uid")
@@ -2235,6 +2261,8 @@ class CcTranslator:
         self.snapshot_sent = True
         self.snapshot_descriptor = descriptor
         self.snapshot_seats = seats
+        self.snapshot_roomid = roomid
+        self.snapshot_num_seats = num_seats
         self.hero_seat = heroes[0]["seat"]
         self.stacks = {s["seat"]: s["stack"] for s in seats}
         return True
@@ -2277,6 +2305,69 @@ class CcTranslator:
                         self.pending_hero_cards = codes
         self._ensure_snapshot(force=False)
 
+    def _resync_snapshot(self):
+        """Reemite el snapshot con los stacks VIVOS de la mesa.
+
+        Cada mano trae su DealerInfoRSP.startInfo con las fichas
+        registradas de CADA asiento sentado: esos stacks son la
+        verdad, y la cuenta viva del cerebro se desfaza (vivo
+        2026-12-03, mesa roomid 15084276, mano #496: el asiento 6
+        del contrato marcaba 0 vivo mientras la mesa decía 37 — el
+        hand_start se rechazó con ASIENTO_SIN_FICHAS y la mesa se
+        paró). Causa del desfase: ChipsBackBRC se descartaba sin
+        contar las fichas devueltas (ver _on_chips_back), así que
+        un stack que la mesa devolvía quedaba en 0 en el cerebro.
+
+        Solo entre manos (sin mano activa) y solo para la mesa del
+        snapshot emitido. Se reemite solo si algo cambió (stacks,
+        asientos o nombres): un snapshot idéntico no se reemite.
+
+        Un asiento que estaba en el snapshot anterior y NO aparece
+        en start_info queda en 0 (vivo, mesa doble, mano #324: el
+        asiento con 0 fichas no sale en start_info): no recibe
+        cartas esa mano, se salta en el orden de turnos y se
+        reevalúa en la mano siguiente por si recompró (Hugo,
+        2026-12-03). Un asiento nuevo en start_info entra con sus
+        fichas y su roster.
+        """
+        if not self.snapshot_sent or self.hand_active:
+            return False
+        dealer = self.dealer_info or {}
+        start_info = dealer.get("startInfo")
+        if not isinstance(start_info, list) or not start_info:
+            return False
+        roomid = self._roomid_confirmado()
+        if roomid is None or roomid != self.snapshot_roomid:
+            return False
+        fresh = self._build_seats_pista(start_info)
+        fresh_by_seat = {s["seat"]: s for s in fresh}
+        seats = list(fresh)
+        for prev in self.snapshot_seats:
+            if prev["seat"] not in fresh_by_seat:
+                seats.append({**prev, "stack": 0})
+        seats.sort(key=lambda s: s["seat"])
+        heroes = [s for s in seats if s["kind"] == "yo"]
+        if len(heroes) != 1:
+            return False
+
+        def _clave(s):
+            return (s["seat"], s["kind"], s["name"], s["stack"])
+
+        if [_clave(s) for s in seats] == \
+                [_clave(s) for s in self.snapshot_seats]:
+            return False
+        tid = _code_int((self.table_status or {}).get("tid"))
+        ok = self._emit(build_snapshot_event, seats=seats,
+                        descriptor=self.snapshot_descriptor, hand=None,
+                        table_key=roomid, tid=tid,
+                        num_seats=self.snapshot_num_seats)
+        if not ok:
+            return False
+        self.snapshot_seats = seats
+        self.hero_seat = heroes[0]["seat"]
+        self.stacks = {s["seat"]: s["stack"] for s in seats}
+        return True
+
     def _on_dealer_info(self, record, js):
         self.dealer_info = js
         gameid = _as_id(js.get("gameid"))
@@ -2289,6 +2380,12 @@ class CcTranslator:
             # RoundHint o WaitList (ver _roomid_confirmado).
             self._roomid_gameid = self._roomid_de_gameid(gameid)
         self._ensure_snapshot(force=True)
+        # Resync por mano: los stacks registrados de la mesa son
+        # la verdad; si cambiaron (rebuy, fichas devueltas, asiento
+        # que quedó en 0), la sesión se reconstruye con ellos ANTES
+        # de abrir la mano. Sin esto, la cuenta viva desfazada
+        # bloqueaba la mesa (vivo 2026-12-03, ASIENTO_SIN_FICHAS).
+        self._resync_snapshot()
         self._start_hand(record)
 
     def _hand_id(self):
@@ -2652,6 +2749,29 @@ class CcTranslator:
             self.call_need[seat] = need
         self._skip(record, "ActionNotifyBRC es notificación de turno "
                    "(callNeedChips/minChipin/maxChipin), no una acción")
+
+    def _on_chips_back(self, record, js):
+        """Fichas devueltas al asiento (ChipsBackBRC).
+
+        Muestra viva: {"seatid": 2, "chips": 150} (§2.3: seatid
+        int, chips long). No hay evento del contrato para esto, así
+        que el registro se descarta con el motivo de siempre
+        ("chips_devueltas"), pero las fichas SÍ se acreditan en la
+        cuenta propia del traductor (self.stacks): antes se
+        descartaba sin contarlas y la cuenta se desfazaba — el
+        desfase que paró la mesa roomid 15084276 en vivo
+        (2026-12-03, mano #496: un asiento marcaba 0 vivo mientras
+        la mesa decía 37). La cuenta propia solo alimenta los
+        avisos de _check_hand_chips; los stacks del receptor se
+        resincronizan cada mano desde DealerInfoRSP.start_info
+        (_resync_snapshot), que es la verdad de la mesa.
+        """
+        seat = _asiento_contrato(_as_int(js.get("seatid")))
+        chips = _as_int(js.get("chips"))
+        if seat is not None and chips:
+            self.stacks[seat] = self.stacks.get(seat, 0) + chips
+        self._skip(record, "ChipsBackBRC: fichas devueltas al "
+                   "asiento, sin evento del contrato")
 
     def _on_winner(self, record, js):
         # El roster se siembra SIEMPRE de este registro, haya mano
