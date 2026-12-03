@@ -10,8 +10,8 @@
 # falla su import); reinicio del servicio (con un segundo reinicio si
 # el puerto 19001 no levanta, máximo 2 reinicios en total);
 # verificación de servicio activo, puertos 8765+19001 en el mismo
-# proceso python3, /salud ok, handshake CC en vivo, marcadores de la
-# tarjeta en el panel servido, tablas 1/2/3 en "externa" y fila de
+# proceso python3, /salud ok, handshake CC en vivo, marcadores del
+# Super Panel en el panel servido, tablas 1/2/3 en "externa" y fila de
 # anuncio sin cambios. No toca código, base de datos, claves, contenido
 # del panel ni UFW más allá de pull + restart + lecturas.
 # Sin preguntas interactivas; no usa sudo (la consola ya es root).
@@ -86,12 +86,17 @@ verificar_handshake() {
     grep -q "1000000" /tmp/handshake.log || { echo "   ERROR: el Fuel no es 1000000" >&2; return 1; }
 }
 
+# Marcadores del panel servido: el título y una tarjeta viva. La tarjeta
+# del Puente CC salió del panel por orden de Hugo (2026-12-03), así que
+# "cc-estado" ya no existe en panel.html y "Puente" solo sobrevive en el
+# comentario que explica su salida: buscarlos marcaba FALLO paso=panel
+# en falso en cada despliegue aunque todo estuviera bien.
 verificar_panel() {
-    paso "panel" "Comprobando que el panel servido contiene la tarjeta Puente CC"
+    paso "panel" "Comprobando que el panel servido es el Super Panel actual"
     PANEL="$(curl -sk https://127.0.0.1:8765/panel)"
-    echo "$PANEL" | grep -q "Puente" || { echo "   ERROR: el panel no contiene 'Puente'" >&2; return 1; }
-    echo "$PANEL" | grep -q "cc-estado" || { echo "   ERROR: el panel no contiene 'cc-estado'" >&2; return 1; }
-    echo "   panel servido contiene la tarjeta (Puente, cc-estado)"
+    echo "$PANEL" | grep -q "Super Panel" || { echo "   ERROR: el panel no contiene 'Super Panel'" >&2; return 1; }
+    echo "$PANEL" | grep -q "Mesas activas" || { echo "   ERROR: el panel no contiene 'Mesas activas'" >&2; return 1; }
+    echo "   panel servido contiene el Super Panel (título, tarjeta Mesas activas)"
 }
 
 verificar_config_y_anuncio() {
