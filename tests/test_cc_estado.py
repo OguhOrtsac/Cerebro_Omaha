@@ -1488,10 +1488,17 @@ class TestMensajePantallaPuntaAPunta(TestMultisesionCc):
         # Preflop completo (bote 60 en fichas) + flop: el héroe
         # tiene turno con el bote en 60. Se espera a que el flop
         # esté aplicado (el puente procesa en otro hilo).
+        # OJO: esperar solo a `available` no basta — el consejo ya
+        # está disponible en el turno preflop del héroe (bote 50,
+        # display_pot 1.75) antes de que se aplique su call de 10
+        # y llegue el flop (carrera: en la caja fallaba 6/6 solo,
+        # en local 2/8). La espera es al flop (calle + turno del
+        # héroe), no a la primera disponibilidad.
         self._alimentar(a, mano_plo5_legal()[6:11])
         self.assertTrue(_esperar_hasta(
-            lambda: feed_server._FEED.advice(table_id).get(
-                "available"), 10.0))
+            lambda: feed_server._FEED.cards_view(table_id).get(
+                "calle") == "flop" and feed_server._FEED.advice(
+                    table_id).get("available"), 10.0))
         consejo = feed_server._FEED.advice(table_id)
         self.assertTrue(consejo.get("available"), consejo)
         self.assertAlmostEqual(consejo.get("display_pot"), 2.1)
