@@ -576,12 +576,14 @@ class TestContadoresIngesta(unittest.TestCase):
         stats = translator.stats()
         # HeartBeatRSP ya no es "sin mapeo": es latido explícito
         # (plegado de la captura 120 s), así que no entra en la lista.
+        # ShowMyCardBRC tampoco: tiene motivo explícito (vivo
+        # 2026-12-02/03, carta mostrada de otro asiento).
         self.assertEqual(stats["sin_mapeo_por_packetid"],
-                         {"RoomInfoV2": 1,
-                          "ShowMyCardBRC": 1, "UserLoginREQ": 1},
+                         {"RoomInfoV2": 1, "UserLoginREQ": 1},
                          stats)
         self.assertEqual(stats["descartados_por_motivo"],
-                         {"packetid_sin_mapeo": 3, "latido": 2}, stats)
+                         {"packetid_sin_mapeo": 2, "latido": 2,
+                          "otro": 1}, stats)
         self.assertEqual(aplicados, [])
 
     def test_sin_mapeo_vacio_cuando_todo_esta_mapeado(self):
@@ -621,12 +623,14 @@ class TestContadoresIngesta(unittest.TestCase):
                 rec("j-4", "ActionNotifyBRC", {"seatid": 1},
                     direction="ClientToServer")))
         salida = buf.getvalue()
-        # Latido y sin-mapeo son motivos distintos: cada uno imprime
-        # una sola línea aunque se repita el descarte. (La línea de
-        # latido trae la palabra dos veces — motivo y motivo en el
-        # texto — así que se cuenta "descarte latido".)
+        # Latido, otro (ShowMyCardBRC, motivo explícito) y eco son
+        # motivos distintos: cada uno imprime una sola línea aunque
+        # se repita el descarte. (La línea de latido trae la palabra
+        # dos veces — motivo y motivo en el texto — así que se cuenta
+        # "descarte latido".)
         self.assertEqual(salida.count("descarte latido"), 1, salida)
-        self.assertEqual(salida.count("packetid_sin_mapeo"), 1, salida)
+        self.assertEqual(salida.count("descarte otro"), 1, salida)
+        self.assertEqual(salida.count("packetid_sin_mapeo"), 0, salida)
         self.assertEqual(salida.count("eco_cliente_servidor"), 1, salida)
         self.assertIn("HeartBeatRSP", salida)
 
