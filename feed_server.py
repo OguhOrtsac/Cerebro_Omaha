@@ -1012,6 +1012,8 @@ def _cc_estado():
                 "descartados_por_motivo": tr.get(
                     "descartados_por_motivo", {}),
                 "ultimos_descartes": (tr.get("untranslated") or [])[-5:],
+                "sin_mapeo_por_packetid": tr.get(
+                    "sin_mapeo_por_packetid", {}),
                 "cartas_pendientes_codec": tr.get(
                     "cartas_pendientes_codec", 0),
                 "cartas_pendientes_ahora": tr.get(

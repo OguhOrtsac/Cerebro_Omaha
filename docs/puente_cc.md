@@ -105,6 +105,40 @@ y cuando el receptor rechaza un evento con su código
 detalle de cada rechazo queda en `stats()` (`untranslated`,
 `warnings`, `last_uuid`).
 
+**Mapeo por contenido (alias de PacketId).** El traductor
+clasifica por `PacketId` con el mapa de §4.1 del informe
+PPP-focus (18 entradas: `RoomInfo`/`ClubRoomInfo`,
+`TableStatus`/`TableStatusBroadcast`, `DealerInfoRSP`,
+`HandCardRSP`, `RoundStartBRC`, `ActionBRC`,
+`ActionNotifyBRC`, `WinnerRSP`, `BombPotStartBRC`,
+`HandsInfo`, `RoundOverBRC`, `RoundVpipBRC`, `GameDataRSP`,
+`AnteBRC`, `AddonBRC`, `BlindStatusBRC`). Además mapea
+directamente `HandsInfoRSP` (la respuesta que trae la lista
+de manos, `HandsInfoRSP.info`, verificado §4.2): cada
+`HandsInfo` de la lista registra su `id` como candidato a
+`hand_id` y solo la mano activa emite sus boards desde
+`kRound`, igual que `HandsInfo`. Y cuando un `PacketId` no
+está en el mapa, el traductor lo encamina **por el contenido
+de su `Json`** antes de descartarlo: `roomid`+`seatNum`+
+`gameMode` -> RoomInfo; lista `seat` de asientos (o bajo
+`info`) -> TableStatus; `bigBlind`+(`dealer` o
+`smallBlind`) -> DealerInfo; `card1`..`card6` del héroe sin
+`seatid` ni `uid` -> HandCard; `stage`+`board` (o `card`,
+como `CRoundRD`) -> RoundStart; `seatid`+(`actionType` o
+`type`, como `ActionRD`)+`chips`, sin `player` ->
+Action; lista `winner`/`winners` -> Winner;
+`bombpotTimes`+`handCard` -> BombPotStart; `id`+`kRound` ->
+HandsInfo; `info` lista de manos -> HandsInfoRSP, `info`
+lista con `ante` -> Ante. El ruido sigue descartado por
+diseño con su motivo: los latidos (`HeartBeatRSP`/`REQ`) y
+las cartas mostradas de otro asiento (`ShowMyCardBRC`) no
+tienen campos de mesa y quedan en `packetid_sin_mapeo`; los
+ecos `ClientToServer` se descartan antes de intentar el
+encaminamiento. Lo que el contenido no identifica (p. ej.
+`data` solo-`PacketData` sin `Json`, o el `PacketData` de
+los PacketId con «PokerBros») sigue pendiente de la captura
+en vivo; ver «Límites declarados».
+
 El cableado (`feed_server.py`, `_cc_ingest_packet` y
 `_cc_apply_event`) mete cada evento ingerido por el MISMO
 camino interno que usa el handler de `POST /api/feed/event`:
@@ -426,6 +460,19 @@ de cartas ni datos del juego** (sin apuestas, bote ni stacks):
 solo contadores, motivos y tiempos, igual que el endpoint, que ya
 los garantiza sin cartas.
 
+Bajo los descartes por motivo, la tarjeta muestra además la **lista
+de PacketIds sin mapeo** (`sin_mapeo_por_packetid` por dispositivo
+en el endpoint): cada `PacketId` que el traductor no reconoce, con
+su conteo, agregado sobre los últimos 50 descartes de esa pantalla
+— por ejemplo `HeartBeatRSP: 868`. Es la lista que decide el
+arreglo del traductor: si `RoomInfo`, `TableStatus` o
+`DealerInfoRSP` llegan con otro nombre, aparecen aquí y se mapean
+en el siguiente cambio; si no aparecen, es que nunca llegan y el
+problema está aguas arriba (la app o el proxy no los mandan). El
+journal también deja una línea por motivo de descarte (una vez por
+motivo y dispositivo, en `_register_untranslated`), así que cada
+motivo queda visible sin ensuciar el journal por paquete.
+
 La vista «Mesas activas» cambió en la misma línea (solo
 presentación, ninguna mesa se borra): ahora separa arriba **«En
 vivo ahora»** (mano en curso, punto verde parpadeando) y debajo
@@ -433,3 +480,263 @@ vivo ahora»** (mano en curso, punto verde parpadeando) y debajo
 «prueba» en las mesas cuyo nombre dice «Mesa de prueba» — el
 servidor no trae otra marca de prueba. Así las mesas creadas sin
 mano no se mezclan con las que están jugando.
+
+### Robustez de la ingesta
+
+Cuando el snapshot no sale, el journal dice **qué pieza falta**:
+`snapshot retenido de <usuario>: falta RoomInfo (aún no llega)`,
+`falta TableStatus` o `falta DealerInfoRSP (aún no llega; el
+snapshot espera sb/bb)` — una línea por pieza y dispositivo
+(`_log_once`), y la misma advertencia queda en `warnings[]` de
+`cc-estado`. Sin esas piezas ni siquiera hay una línea: ese era
+el silencio que dejaba el diagnóstico a ciegas.
+
+Un registro sin `Json` (solo `PacketData`) deja además la **forma
+del PacketData** en el journal, una línea por `PacketId`:
+`PacketData string len=N inicio='…'` (primeros 80 caracteres si
+son imprimibles), `PacketData bytes len=N inicio=<hex>` o
+`sin PacketData`. El motivo de descarte sigue siendo `sin_json`;
+el `PacketData` no se decodifica (eso exige el esquema PPP).
+
+Los **códigos de carta/board, `tid`, `num_seats`, `roomid` y
+`gameid` se aceptan como strings**: el JSON de protobuf renderiza
+los int64 como texto, así que un `"12"`, un `tid: "101"` o un
+`gameid: 12345` ya no se pierden (helpers `_code_int` y `_as_id`,
+junto a `_as_int`, que ya aceptaba strings desde la lista de
+sin mapeo).
+
+**Contenido de mesa gana sobre la dirección**: un registro de
+mesa con `Json` se procesa aunque venga como `ClientToServer`.
+Los PacketIds de mesa son `RoomInfo`, `ClubRoomInfo`,
+`TableStatus`, `TableStatusBroadcast`, `DealerInfoRSP`,
+`HandCardRSP`, `RoundStartBRC`, `ActionBRC`, `WinnerRSP`,
+`BombPotStartBRC`, `HandsInfo` y `AnteBRC`. Las notificaciones
+y estadísticas (`ActionNotifyBRC`, `RoundVpipBRC`, `GameDataRSP`,
+`RoundOverBRC`, `AddonBRC`, `BlindStatusBRC`) y los PacketIds
+sin mapeo siguen descartándose como eco cuando vienen como
+`ClientToServer`.
+## Despliegue en un solo comando (`desplegar.sh`)
+
+El despliegue ya no se hace pegando comandos uno por uno en la consola.
+El script `desplegar.sh` hace todo el procedimiento probado de
+las PR #4–#13 y se queda en un solo veredicto.
+
+### Cómo correrlo
+
+Desde la consola noVNC de cerebro-omaha, como root, en `/opt/cerebro`,
+pegar una sola línea (el guion bajo no se escribe directo en noVNC:
+pegar con el portapapeles, que lo transmite bien):
+
+```console
+cd /opt/cerebro && bash desplegar.sh <SHA-de-main-tras-el-merge>
+```
+
+El SHA es el head de `main` tras fusionar la PR (el commit de merge
+que devuelve GitHub). Sin ese dato el script no arranca.
+
+### Qué comprueba, en orden
+
+1. `git pull` y que el HEAD resultante sea exactamente el SHA dado;
+   si no coincide, falla sin seguir.
+2. Suite completa (`python3 -m unittest discover -s tests`); reinstala
+   `treys` solo si falla su import. Imprime la línea `Ran … OK` y
+   falla si hay un solo fallo.
+3. `systemctl restart cerebro`.
+4. Servicio activo y puertos 8765 + 19001 en el mismo proceso python3.
+5. `GET /salud` dice ok.
+6. Handshake CC en vivo con `/tmp/cc_test.py` (SCLogin + SCSettings +
+   Fuel 1,000,000). Si el archivo no existe, avisa y sigue.
+7. El panel servido contiene la tarjeta (`Puente`, `cc-estado`).
+8. `data/feed_config.json` con las tablas 1, 2 y 3 en `externa`.
+9. La fila de anuncio (`actualizacion`, id=1) sin cambios: se lee
+   antes del pull y se compara después del reinicio.
+
+Al final imprime una sola línea:
+
+```text
+VEREDICTO: DESPLIEGUE OK head=<sha> pid=<pid>
+```
+
+o, si algo falla:
+
+```text
+VEREDICTO: FALLO paso=<paso>
+```
+
+### La regla del segundo reinicio
+
+El puente CC a veces no levanta al primer reinicio (`[Errno 98]
+Address already in use`, visto tras la PR #10). El script ya lo
+contempla: si el puerto 19001 no está tras el primer reinicio,
+reinicia una segunda vez y vuelve a comprobar. Máximo 2 reinicios
+en total; si tras el segundo sigue sin 19001, el veredicto es FALLO
+y no se toca código.
+
+### Si falla
+
+Parar ahí. Anotar el paso del veredicto y lo que imprimió ese paso.
+No reintentar a ciegas: un segundo `bash desplegar.sh …`
+repite el pull (que ya estará al día) y la suite, pero si el fallo
+fue el reinicio o una verificación, mirar primero el journal
+(`journalctl -u cerebro -n 100`) y `/tmp/suite.log` o
+`/tmp/handshake.log` según el paso.
+
+### Solo verificar, sin desplegar
+
+```console
+cd /opt/cerebro && bash desplegar.sh --verificar-solo
+```
+
+Corre solo las comprobaciones (servicio, puertos, /salud, handshake,
+panel, config y anuncio), sin pull, sin suite y sin reinicio. Sirve
+para mirar el estado del servidor en cualquier momento.
+
+### Qué NO hace el script
+
+No toca código, base de datos, claves, contenido del panel ni UFW
+más allá de pull + restart + lecturas. No instala nada salvo `treys`
+cuando su import falla. No pide nada interactivo ni usa sudo (la
+consola ya es root).
+
+## Decodificador protobuf de PacketData (`app_local/ppp_protobuf.py`)
+
+Algunos registros PPPoker llegan por el puente CC con `data` = solo
+el `PacketData` (base64 del cuerpo protobuf, sin envoltura toLogString
+con `Json`). El mecanismo de decodificación existe solo en el APK
+(clase `shell.ppp.<PacketId>` + `parseFrom`); este módulo lo
+reimplementa con el formato de cable protobuf y las tablas de campos
+del informe PPP-focus §2. Solo stdlib, sin runtime protobuf ni clases
+generadas.
+
+### Uso
+
+```python
+from app_local.ppp_protobuf import decode_packet_data
+
+d = decode_packet_data("RoomInfo", "<base64>")
+# {'roomid': 9, 'roomName': 'Mesa', 'seatNum': 6, 'gameMode': 10, ...}
+# o None si el PacketId no tiene tabla, el base64 es inválido o los
+# bytes no parsean.
+```
+
+Devuelve un dict campo→valor (anidados como dicts, repetidos como
+listas). Los códigos de carta quedan como INT: el codec int→carta es
+un mapa aparte (`CC_CARD_MAP`), este módulo nunca inventa letras.
+Los números de campo fuera de la tabla se saltan por tipo de cable.
+Un mensaje anidado sin tabla (p. ej. `SeatStatus`) se devuelve como
+bytes crudos, para no perder el dato.
+
+### PacketIds con tabla
+
+`RoomInfo`, `TableStatus`, `HandsInfo` (+ `PlayerHands` anidado),
+`ActionBRC`, `ActionREQ`, `RoundStartBRC`, `RoundOverBRC`,
+`HandCardRSP`, `BombPotStartBRC`, `WinnerRSP` (solo campo `winner`).
+
+### Sin tabla todavía
+
+`DealerInfoRSP`, `ClubRoomInfo`, `SeatStatus`, `UserBrief`,
+`CRoundRD`, `ActionRD`, `ActionNotifyBRC`, `MultiBoard`,
+`WinningInfo`, `AnteBRC`, `AddonBRC`, `BlindStatusBRC`,
+`RoundVpipBRC`, `GameDataRSP`, las envolturas `TableStatusBroadcast`
+/ `HandsInfoRSP`, `ShowMyCardBRC` (sin forma en el material) y
+`TableGameOverRSP`. Sus números de campo se pueden extraer de los
+decompilados en `output/analysis/ppp/shell/` (lectura plana); la
+captura en vivo decide cuáles urgen.
+
+### Plegado pendiente (no hecho en esta rama)
+
+Cablear en `cc_ingest.py` la ruta `json_invalido` / `sin_json` hacia
+`decode_packet_data`: cuando un CSPacket traiga solo PacketData y su
+`type` (PacketId) tenga tabla, decodificarlo y pasarlo por
+`translate_record` como si trajera `Json`. Ese plegado es un paso
+aparte, con sus tests.
+
+## Plegado de la captura de 120 s (2026-12-02, juego real)
+
+Captura en el 19001 mientras Hugo jugaba: 970 paquetes TCP, 453
+tramas — 293 CSPacket (todos IN, app→puente), 80 CSPing, 80
+SCFuelBalance. 0 CSLogin / 0 SCAction (conexión ya establecida).
+33 PacketIds distintos. Archivos en la caja: `/tmp/cc-capture2.pcap`
++ `/tmp/captura_analisis.txt`. Veredictos del checklist (14 ítems,
+`report_datos_tratamiento.md` §f) en
+`~/workspace/apk_lab/output/report_plegado_captura.md`.
+
+### El Json vivo viene en snake_case
+
+El hallazgo grande: el Json de toLogString trae los nombres de
+campo del proto (snake_case: `action_type`, `hand_chips`,
+`seat_num`, `game_mode`, `room_name`, `big_blind`...), y el
+traductor leía camelCase (nombres Java del informe §2). Probado
+antes del plegado: un ActionBRC vivo se descartaba con
+`actionType sin valor numérico`. El mock del laboratorio y el
+fixture usan camelCase, así que el desajuste no se veía en las
+pruebas. `_Record` normaliza ahora las claves del Json a camelCase
+(recursivo, `_normalize_keys` / `_to_camel`); los valores no se
+tocan y las claves de una palabra no cambian. Si ya existe la
+forma camelCase, esa manda.
+
+### RoomInfo y TableStatus: 0 en 120 s de juego
+
+No llegó ningún `RoomInfo` ni `TableStatus` en toda la ventana,
+pero sí `DealerInfoRSP` 4x, `HandCardRSP` 2x, `RoundStartBRC` 5x
+y `ActionBRC` 22x: los eventos de mano fluyen, los descriptores
+de mesa no se re-emiten durante el juego. **No se puede construir
+un snapshot de esta ventana**: sin `RoomInfo` no hay roomid
+(huella), variante ni seatNum; sin `TableStatus` no hay asientos
+con uid (el `startInfo` de DealerInfoRSP no trae uid/name). La
+lista de salas de `ClubRoomRSP.info[]` es el lobby, no la mesa
+sentada: no se usa como mesa. No se inventa snapshot.
+**Prueba que lo decide (en vivo)**: el jugador sale de la mesa y
+vuelve a entrar mirando la tarjeta del panel — si al entrar llegan
+`RoomInfo`/`TableStatus`, el snapshot se construye desde ahí
+(llegan al entrar, no durante el juego).
+
+Otros datos de la captura: 0/293 registros sin Json (todos JSON
+completo, números JSON, nunca strings); Uuid solo 14070159 y
+14070811, nunca 0 (dos pantallas); `HeartBeatREQ`/`RSP` con Json
+`{}` vacío (160/293, puro latido); `ChipsBackBRC` top-level 1x
+(`{"seatid": 2, "chips": 150}`); `ShowMyCardBRC` 0 (sigue sin
+muestra); `SeatStatus` top-level 0 (solo anidado, cerrado);
+`TableGameOverRSP` y `JackPotMultiBoardBRC` 0 (siguen pendientes).
+
+### Descartes explícitos (ya no tapan `packetid_sin_mapeo`)
+
+`EXPLICIT_DISCARD` en `cc_ingest.py` + motivos nuevos en
+`_motivo_descarte` (`club_lobby`, `latido`, `chips_devueltas`,
+`pendiente_muestra`, `roster_sin_snapshot`, `roster_sin_evento`):
+
+- Club/lobby: `ClubRoomREQ/RSP`, `ClubActivityInfoREQ/RSP`,
+  `ClubStormInfoREQ/RSP`, `CheckUserRoomREQ/RSP`, `ReportGPS`.
+- Latido: `HeartBeatREQ/RSP`.
+- `ChipsBackBRC`: fichas devueltas, sin evento del contrato (no
+  se ajustan los stacks: no se sabe cuándo se devuelven).
+- PENDING-SAMPLE (Json no visto, sin handler): `ZoomFoldBRC`,
+  `MultipleTableHoldCardRSP`, `SquidMarkInfoBRC`,
+  `RoundHintMultipleTableRSP`, `ShowHandRSP`, `ShowStraddleRSP`,
+  `RiskNotifyBRC`, `RunItMultiTimesAcceptRSP`, `RiskEndBRC`,
+  `RebuyNotifyRSP`, `WaitListInfoBRC`.
+- Roster (`SitDownBRC` / `StandUpBRC` / `OtherLeaveRoomBRC`):
+  sin snapshot → `roster_sin_snapshot`; con snapshot → se
+  registra sin aplicar (`roster_sin_evento`): su Json no está en
+  el material ni en la captura, así que no se sabe qué campo
+  identifica el asiento. En cuanto llegue la muestra, ahí se
+  actualiza la caché de asientos.
+
+Dos correcciones del encaminamiento que trajo la captura:
+
+- `ClubRoomRSP` se encaminaba mal a `_on_ante` (su `info[]` trae
+  `"ante"` de sala): el descarte explícito va antes del fallback,
+  y la regla de Ante del fallback exige ahora `"seatid"` en la
+  entrada de `info[]` (un Ante real trae `{seatid, ante}`).
+- Los REQ de club que llegan como `ClientToServer` siguen siendo
+  eco (`eco_cliente_servidor`); el descarte explícito es para
+  los RSP.
+
+### El decodificador protobuf NO se cablea (decisión)
+
+La captura tuvo 0/293 registros sin Json: no hay nada que
+decodificar en este tráfico. `app_local/ppp_protobuf.py` queda
+como módulo probado (10 PacketIds con tabla, 11 tests) sin usar
+por `cc_ingest.py`. El cableado de la ruta `json_invalido` /
+`sin_json` hacia `decode_packet_data` espera a que un registro
+PacketData-solo aparezca en vivo.

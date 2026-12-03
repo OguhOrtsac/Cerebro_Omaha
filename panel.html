@@ -803,6 +803,10 @@ async function cargarCcEstado() {
       if (motivos.length)
         fila += `<div class="detalle">Descartes por motivo: ` + motivos.map(([m, n]) =>
           `<span class="chip">${esc(m)}: ${fmt(n)}</span>`).join(" ") + `</div>`;
+      const sinMapeo = Object.entries(g.sin_mapeo_por_packetid || {});
+      if (sinMapeo.length)
+        fila += `<div class="detalle">PacketIds sin mapeo (últimos 50 descartes): ` + sinMapeo.map(([p, n]) =>
+          `<span class="chip">${esc(p)}: ${fmt(n)}</span>`).join(" ") + `</div>`;
       const tipos = Object.entries(g.sent_by_type || {});
       if (tipos.length)
         fila += `<div class="detalle">Aplicados por tipo: ` + tipos.map(([t, n]) =>
