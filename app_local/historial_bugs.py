@@ -44,6 +44,7 @@ CODIGOS_HISTORIAL = frozenset({
     "ACCION_NO_COINCIDE",
     "CALLE_INCORRECTA",
     "MONTO_NO_COINCIDE",
+    "MONTO_INVALIDO",
     "SNAPSHOT_RETENIDO",
     # Cierre forzado (PR #18, fusión historial-bugs): una mano
     # atorada se cerró a la fuerza (nueva mano sin hand_end, o

@@ -357,22 +357,24 @@ class TestHistorialReceptor(unittest.TestCase):
             "table": self.tid, "session": "cc:jugador1", "seq": 2,
             "type": "hand_start", "hand_id": GAMEID_497, "button": 1})
         self.assertEqual(status, 200, payload)
-        # La ciega chica (asiento 2) es la primera en actuar: una
-        # acción del asiento 3 llega fuera de turno. (Un «post»
-        # fuera de turno ya no sirve: es un FORCE_BB legítimo y se
-        # acepta; se usa un «call», que sigue siendo FUERA_DE_TURNO.)
+        # Un «post» con monto 0 se rechaza (MONTO_INVALIDO) y queda
+        # en el historial. (Antes se usaba un «call» fuera de turno
+        # del asiento 3, pero desde el arreglo del turno vivo
+        # 2026-12-04, mesa 20, el tráfico vivo manda: una acción
+        # fuera de turno resincroniza el turno y se acepta, así que
+        # ya no es FUERA_DE_TURNO.)
         status, payload = hub1.apply_event({
             "table": self.tid, "session": "cc:jugador1", "seq": 3,
             "type": "action", "hand_id": GAMEID_497, "seat": 3,
-            "action": "call", "amount": 20.0})
-        self.assertEqual(status, 409, payload)
-        self.assertEqual(payload["error"]["code"], "FUERA_DE_TURNO")
+            "action": "post", "amount": 0})
+        self.assertEqual(status, 400, payload)
+        self.assertEqual(payload["error"]["code"], "MONTO_INVALIDO")
         # El reintento del mismo rechazo no duplica la línea.
         status, payload = hub1.apply_event({
             "table": self.tid, "session": "cc:jugador1", "seq": 3,
             "type": "action", "hand_id": GAMEID_497, "seat": 3,
-            "action": "call", "amount": 20.0})
-        self.assertEqual(status, 409, payload)
+            "action": "post", "amount": 0})
+        self.assertEqual(status, 400, payload)
         self.assertEqual(len(leer_historial(self.historial_path)), 1)
         # Reinicio simulado: una instancia NUEVA sobre el mismo
         # archivo (el proceso arranca, el archivo sigue ahí).
@@ -388,17 +390,16 @@ class TestHistorialReceptor(unittest.TestCase):
             "table": self.tid, "session": "cc:jugador1-b", "seq": 2,
             "type": "hand_start", "hand_id": GAMEID_498, "button": 1})
         self.assertEqual(status, 200, payload)
-        # La ciega chica (asiento 2) es la primera en actuar: una
-        # acción del asiento 3 llega fuera de turno.
+        # Mismo rechazo en la segunda sesión (otro proceso).
         status, payload = hub2.apply_event({
             "table": self.tid, "session": "cc:jugador1-b", "seq": 3,
             "type": "action", "hand_id": GAMEID_498, "seat": 3,
-            "action": "call", "amount": 20.0})
-        self.assertEqual(status, 409, payload)
-        self.assertEqual(payload["error"]["code"], "FUERA_DE_TURNO")
+            "action": "post", "amount": 0})
+        self.assertEqual(status, 400, payload)
+        self.assertEqual(payload["error"]["code"], "MONTO_INVALIDO")
         entries = leer_historial(self.historial_path)
         self.assertEqual([e["tipo"] for e in entries],
-                         ["FUERA_DE_TURNO", "FUERA_DE_TURNO"])
+                         ["MONTO_INVALIDO", "MONTO_INVALIDO"])
         self.assertEqual([e["mano"] for e in entries], [497, 498])
         # La segunda sesión es otra pantalla (cc:jugador1-b): el
         # usuario que registra es el de esa sesión.

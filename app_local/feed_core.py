@@ -3603,28 +3603,32 @@ class FeedHub:
                 # perdió) y la acción del héroe se rechaza en
                 # cadena como FUERA_DE_TURNO, así que el cerebro
                 # deja de aconsejar aunque tenga cartas y board.
-                # La acción del héroe ES la verdad: en el juego
-                # real solo puede actuar en su turno, así que si
-                # el héroe pasa es que no hay nada que igualar
-                # (la apuesta vigente del cerebro está rancia) y
-                # si iguala es que sí hay algo que igualar (la
-                # apuesta vigente está corta). Se resincroniza la
-                # apuesta vigente a lo que la acción del héroe
-                # prueba y se acepta, en vez de quedarse atorado.
-                # Un rival fuera de turno sigue rechazándose como
-                # siempre: su acción no es autoridad de turno.
-                if seat == hero and action == "check":
+                # La acción ES la verdad: en el juego real solo
+                # se puede actuar en su turno, así que si alguien
+                # pasa es que no hay nada que igualar (la apuesta
+                # vigente del cerebro está rancia) y si iguala es
+                # que sí hay algo que igualar (la apuesta vigente
+                # está corta). Se resincroniza la apuesta vigente
+                # a lo que la acción prueba y se acepta, en vez de
+                # quedarse atorado.
+                # (vivo 2026-12-04, mesa 20: lo mismo le pasa a un
+                # RIVAL fuera de turno — el turno se queda atorado
+                # en el asiento 1, las acciones del 3 se rechazan
+                # en cadena como FUERA_DE_TURNO y el consejo deja
+                # de fluir para todos. El tráfico vivo manda para
+                # cualquier asiento, no solo para el héroe.)
+                if action == "check":
                     turno_antes = session.turn_seat
                     resync = True
                     session.current_bet = _money(
                         snap_seat["street_bet"])
                     session.turn_seat = seat
-                    feed.note("turno_resincronizado_heroe",
+                    feed.note("turno_resincronizado",
                               {"seat": seat, "action": action,
                                "turno_antes": turno_antes,
                                "to_call_antes":
                                    limits_ahora["to_call"]})
-                elif seat == hero and action == "call" \
+                elif action == "call" \
                         and _es_numero(event.get("amount")) \
                         and float(event.get("amount")) > 0:
                     turno_antes = session.turn_seat
@@ -3633,19 +3637,23 @@ class FeedHub:
                         snap_seat["street_bet"]
                         + float(event.get("amount")))
                     session.turn_seat = seat
-                    feed.note("turno_resincronizado_heroe",
+                    feed.note("turno_resincronizado",
                               {"seat": seat, "action": action,
                                "turno_antes": turno_antes,
                                "to_call_antes":
                                    limits_ahora["to_call"]})
                 else:
-                    raise FeedError(
-                        "FUERA_DE_TURNO",
-                        f"Actúa el asiento {session.turn_seat} y el evento "
-                        f"trae al {seat}: las acciones llegan en el orden de "
-                        "la mesa, una por turno (las ciegas también, en su "
-                        "turno de posteo).",
-                        status=409)
+                    # «call» sin monto: no se puede recomponer la
+                    # apuesta vigente, pero el turno sí avanza al
+                    # asiento del evento (el tráfico vivo manda).
+                    turno_antes = session.turn_seat
+                    resync = True
+                    session.turn_seat = seat
+                    feed.note("turno_resincronizado",
+                              {"seat": seat, "action": action,
+                               "turno_antes": turno_antes,
+                               "to_call_antes":
+                                   limits_ahora["to_call"]})
             else:
                 resync = True
                 session.turn_seat = seat
