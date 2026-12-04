@@ -683,11 +683,69 @@ def _panel_assignment_view(table, assignment):
 # Cartas en vivo (vista «Mesas activas» del Super Panel)
 # ---------------------------------------------------------------------
 
+def _mesa_tiene_equipo_conectado(table_id, vista):
+    """True si hay al menos un jugador nuestro (héroe del equipo)
+    sentado en esta mesa AHORA con su dispositivo conectado por
+    CC (socket vivo en el puente). Regla estricta de Hugo
+    (2026-12-04): una mesa solo aparece en «Mesas activas» si
+    hay un jugador nuestro jugando en ella en este momento
+    (mano en curso o héroe sentado con pantalla conectada); una
+    mesa que estuvo activa hoy pero donde ya no hay nadie
+    nuestro NO aparece, aunque haya tenido actividad. Sin
+    puente CC (_CC es None) no se puede verificar la conexión
+    viva y la mesa no cuenta como con equipo conectado."""
+    if vista is None or _CC is None:
+        return False
+    jugadores = vista.get("jugadores") or []
+    equipo_seats = {int(j["seat"]) for j in jugadores
+                    if j.get("kind") in ("yo", "compañero")
+                    and j.get("seat") is not None}
+    if not equipo_seats:
+        return False
+    # Asiento -> pantalla (la unión) y pantalla -> dispositivo.
+    asientos = {}
+    try:
+        for screen, seat in _screen_seats(table_id).items():
+            asientos[int(seat)] = str(screen)
+    except Exception:
+        asientos = {}
+    for seat in equipo_seats:
+        screen = asientos.get(seat)
+        dispositivo = None
+        if screen:
+            if _es_letra_pantalla(screen) and _PANEL is not None:
+                try:
+                    asign = _PANEL.assignment_for_letter(
+                        int(table_id), str(screen))
+                except Exception:
+                    asign = None
+                if asign is not None:
+                    dispositivo = asign.get("dispositivo") \
+                        or asign.get("usuario")
+            else:
+                dispositivo = screen
+        if dispositivo:
+            try:
+                if _CC.is_connected(dispositivo):
+                    return True
+            except Exception:
+                continue
+    return False
+
+
 def _mesas_activas():
-    """Mesas con sus conteos de cartas en vivo, activas primero:
-    una mesa está activa cuando tiene mano en curso. Los conteos
-    salen de ``FeedHub.cards_view`` (lo que el cerebro YA tiene
-    del feed); una mesa sin seguimiento cuenta como inactiva."""
+    """Mesas con sus conteos de cartas en vivo, activas primero.
+
+    SOLO aparecen las mesas con un jugador nuestro jugando
+    AHORA (ver _mesa_tiene_equipo_conectado): un héroe del
+    equipo sentado con su dispositivo conectado por CC (mano en
+    curso o héroe sentado con pantalla conectada). Las mesas
+    que estuvieron activas hoy pero donde ya no hay nadie
+    nuestro NO van en la lista (regla estricta de Hugo,
+    2026-12-04). Dentro de la lista, «activa» es mano en
+    curso. Los conteos salen de ``FeedHub.cards_view`` (lo que
+    el cerebro YA tiene del feed); una mesa sin seguimiento
+    cuenta como inactiva (y sin equipo, fuera de la lista)."""
     store = _open_store()
     try:
         tables = store.list_tables()
@@ -714,6 +772,14 @@ def _mesas_activas():
             activa = vista["fase"] == "hand"
             fase = vista["fase"]
             hand_id = vista["hand_id"]
+        # Regla estricta: sin héroe nuestro conectado y sentado
+        # ahora, la mesa no va en la lista aunque haya tenido
+        # actividad hoy. (Conciliar al fusionar con la rama
+        # panel-mesas-en-vivo (96a92e7): su _mesa_en_vivo() es
+        # más laxa — admite updated_at últimos 10 min — y este
+        # filtro estricto manda.)
+        if not _mesa_tiene_equipo_conectado(table_id, vista):
+            continue
         out.append({"id": table_id, "name": t["name"],
                     "variant": t["variant"],
                     "big_blind": t["big_blind"],
@@ -770,47 +836,6 @@ def _panel_assignment_view(table, assignment):
 # ---------------------------------------------------------------------
 # Cartas en vivo (vista «Mesas activas» del Super Panel)
 # ---------------------------------------------------------------------
-
-def _mesas_activas():
-    """Mesas con sus conteos de cartas en vivo, activas primero:
-    una mesa está activa cuando tiene mano en curso. Los conteos
-    salen de ``FeedHub.cards_view`` (lo que el cerebro YA tiene
-    del feed); una mesa sin seguimiento cuenta como inactiva."""
-    store = _open_store()
-    try:
-        tables = store.list_tables()
-    finally:
-        store.close()
-    out = []
-    for t in tables:
-        table_id = int(t["id"])
-        vista = None
-        if _FEED is not None:
-            try:
-                vista = _FEED.cards_view(table_id)
-            except Exception:
-                vista = None
-        if vista is None:
-            activa, fase, hand_id = False, "idle", None
-            jugadores = rivales = con_cartas = 0
-        else:
-            jugadores = len(vista["jugadores"])
-            rivales = sum(1 for j in vista["jugadores"]
-                          if j["kind"] == "rival")
-            con_cartas = sum(1 for j in vista["jugadores"]
-                             if j["cartas"])
-            activa = vista["fase"] == "hand"
-            fase = vista["fase"]
-            hand_id = vista["hand_id"]
-        out.append({"id": table_id, "name": t["name"],
-                    "variant": t["variant"],
-                    "big_blind": t["big_blind"],
-                    "activa": activa, "fase": fase,
-                    "hand_id": hand_id, "jugadores": jugadores,
-                    "rivales": rivales, "con_cartas": con_cartas})
-    out.sort(key=lambda m: (not m["activa"], m["id"]))
-    return out
-
 
 def _mesa_en_vivo_view(table_id, vista):
     """La vista de cartas en vivo con las etiquetas del panel.
@@ -1228,6 +1253,28 @@ def _cc_send_advice(table_id, screen, advice):
         if factor is not None:
             decision = dict(decision)
             decision["display_factor"] = factor
+    # Autodiagnóstico (2026-12-04, mesa 17: «CALL 40.0» en tráfico):
+    # si el consejo va sin factor, el mensaje cae a las fichas del
+    # tráfico y el jugador ve «CALL 40» en vez de «CALL 1.2». Que se
+    # vea en el log AL MOMENTO (mesa/variante), no en silencio: es
+    # un bug de estado declarado (snapshot sin formato/factor), no
+    # un redondeo. El envío no se rompe por esto.
+    if decision.get("display_factor") is None \
+            and decision.get("display_amount") is None \
+            and float(decision.get("amount") or 0.0) > 0:
+        try:
+            _v = None
+            _t = _get_table(int(table_id)) if table_id is not None else None
+            if _t is not None:
+                _v = _t.get("variant")
+        except Exception:
+            _v = None
+        print(f"AVISO consejo en tráfico mesa {table_id} "
+              f"variante {_v}: {decision.get('action')} "
+              f"{decision.get('amount')} sin display_factor "
+              f"(el snapshot no declaró formato/factor; el mensaje "
+              f"saldrá en fichas, no en pantalla)",
+              flush=True)
     try:
         screen_seat = _screen_seats(table_id)
         hero_seat = advice.get("seat")
@@ -1244,10 +1291,31 @@ def _cc_send_advice(table_id, screen, advice):
         if not dispositivo:
             return
         sent = _CC.send_decision(dispositivo, decision)
+        # El vigilante usa este sello: si el consejo se envió,
+        # la mesa no está atorada.
+        if sent:
+            try:
+                _ULTIMO_CONSEJO[int(table_id)] = time.monotonic()
+            except Exception:
+                pass
+        # «enviado» = los bytes entraron al buffer del socket
+        # (sendall sin error). «SIN CONEXIÓN CC» = el dispositivo
+        # no tiene conexión CC viva. «ERROR envío» = estaba
+        # conectado y el socket se rompió al escribir (el error
+        # con el motivo ya lo imprimió send_action; aquí se deja
+        # constancia de mesa/letra/dispositivo y de que la
+        # pantalla debe reconectarse). Que un fallo de escritura
+        # no se lea como «enviado» (2026-12-04, mesa 18).
+        if sent:
+            estado = "enviado"
+        elif _CC.is_connected(dispositivo):
+            estado = ("ERROR envío (socket roto al escribir, "
+                      "conexión cerrada)")
+        else:
+            estado = "SIN CONEXIÓN CC"
         print(f"CC: consejo {decision.get('action')} "
               f"{decision.get('amount')} mesa {table_id} letra "
-              f"{screen} dispositivo {dispositivo} -> "
-              f"{'enviado' if sent else 'SIN CONEXIÓN CC'}")
+              f"{screen} dispositivo {dispositivo} -> {estado}")
     except Exception:
         pass
 
@@ -1407,6 +1475,96 @@ def _cc_apply_event(device_key, event):
                           "message": f"{type(exc).__name__}: {exc}"}}
 
 
+# Vigilante (2026-12-04, Hugo: «que se dé cuenta al momento
+# que truena»): si una mesa tiene mano activa y el consejo está
+# disponible (es turno del héroe y el cerebro lo puede calcular)
+# pero no se ha enviado consejo en N segundos, registra el
+# diagnóstico (qué falta, desde cuándo) y dispara una
+# re-sincronización de esa mesa (reintentar el snapshot del
+# traductor), sin reiniciar el servicio. Corre en el finally de
+# _cc_ingest_packet (con cada paquete, fuera de _LOCK) con
+# throttle: el trabajo real solo se hace cada 15 s. LÍMITES: la
+# re-sincronización del traductor solo reemite el snapshot si
+# no se ha enviado o si no hay mano activa; con mano activa en
+# curso es no-op y el vigilante solo deja el diagnóstico (la
+# recuperación real es que llegue el siguiente evento de la
+# mesa). El vigilante no toca el loop de ingesta ni añade hilos.
+_VIGILANTE_UMBRAL_S = 25.0
+_VIGILANTE_CADA_S = 15.0
+_ULTIMO_CONSEJO: dict = {}
+_ULTIMA_VIGILANCIA = 0.0
+_VIGILANTE_LOCK = threading.Lock()
+
+
+def _vigilante():
+    """Revisa las mesas con mano activa: consejo disponible pero
+    sin enviar en _VIGILANTE_UMBRAL_S. Registra el diagnóstico
+    y dispara una re-sincronización por mesa atorada. Devuelve
+    la lista de mesas atoradas (para /salud y tests). Nunca
+    lanza: un fallo aquí no debe tumbar la ingesta."""
+    global _ULTIMA_VIGILANCIA
+    ahora = time.monotonic()
+    with _VIGILANTE_LOCK:
+        if ahora - _ULTIMA_VIGILANCIA < _VIGILANTE_CADA_S:
+            return []
+        _ULTIMA_VIGILANCIA = ahora
+    if _FEED is None:
+        return []
+    atoradas = []
+    # Mesas con pantalla conectada y mano activa (el traductor
+    # de cada dispositivo sabe su mesa y si hay mano).
+    mesas = {}
+    try:
+        traductores = list(_CC_TRANSLATORS.values())
+    except Exception:
+        return []
+    for tr in traductores:
+        try:
+            if tr is not None and getattr(tr, "hand_active", False) \
+                    and getattr(tr, "table", None) is not None:
+                mesas[int(tr.table)] = tr
+        except Exception:
+            continue
+    for table_id, tr in mesas.items():
+        # Si se envió consejo hace poco, no hay nada que
+        # revisar (y no se paga el cálculo del consejo).
+        ultimo = _ULTIMO_CONSEJO.get(int(table_id))
+        if ultimo is not None \
+                and ahora - ultimo < _VIGILANTE_UMBRAL_S:
+            continue
+        try:
+            consejo = _FEED.advice(int(table_id))
+        except Exception:
+            continue
+        if not consejo.get("available"):
+            continue
+        hace = (ahora - ultimo) if ultimo is not None else None
+        resync = False
+        try:
+            resync = bool(tr._resync_snapshot())
+        except Exception:
+            resync = False
+        try:
+            resync = bool(tr._ensure_snapshot(force=True)) or resync
+        except Exception:
+            pass
+        decision = consejo.get("decision") or {}
+        print(f"VIGILANTE mesa {table_id} ATORADA: consejo "
+              f"disponible ({decision.get('action')}) pero sin "
+              f"enviar desde hace "
+              f"{('%.0f s' % hace) if hace is not None else 'nunca'}; "
+              f"nota: {consejo.get('note') or ''}; resync: "
+              f"{'sí' if resync else 'no (mano activa)'}",
+              flush=True)
+        atoradas.append({
+            "table_id": int(table_id),
+            "hace_s": hace,
+            "note": consejo.get("note"),
+            "resync": resync,
+        })
+    return atoradas
+
+
 def _cc_ingest_packet(device_key, packet):
     """Un CSPacket del APK (tipo 6): tráfico de mesa hacia el feed.
 
@@ -1452,6 +1610,13 @@ def _cc_ingest_packet(device_key, packet):
         # produjo (aunque el paquete fallara a mitad, los eventos
         # ya aplicados sí dejan su consejo).
         _drain_pending_advice()
+        # Vigilante (throttle interno de 15 s): si una mesa con
+        # mano activa lleva sin consejo aunque esté disponible,
+        # lo registra y re-sincroniza. Nunca lanza.
+        try:
+            _vigilante()
+        except Exception:
+            pass
 
 
 def _hace_s(iso):
@@ -2067,11 +2232,21 @@ class Handler(BaseHTTPRequestHandler):
                     str(body.get("letra") or ""),
                     body.get("modelo"),
                     variant=table["variant"])
-                applied = _panel_sync_gears(table_id)
+                # Sin sincronización inmediata de marchas (2026-12-04,
+                # cambio de modelo en el panel): _PANEL.assign ya deja
+                # el modelo guardado, y el camino de eventos aplica
+                # la marcha ( _panel_apply_pending_models +
+                # _panel_sync_gears) antes y después de CADA evento,
+                # así que el modelo nuevo entra en el siguiente
+                # evento/consejo sin tocar nada aquí. La sincronización
+                # inmediata era redundante (re-escribía la marcha
+                # vigente) y hacía E/S de disco (GearStore) y lectura
+                # del estado del feed dentro de la petición HTTP del
+                # panel. Por eso la respuesta ya no trae «aplicadas»:
+                # ningún cliente la lee (panel.html no la usa).
                 view = _panel_assignment_view(table, asign)
                 self._send_json(200, {"ok": True,
-                                      "asignacion": view,
-                                      "aplicadas": applied})
+                                      "asignacion": view})
                 return
             if path == "/panel/api/admin/desasignar":
                 table_id = int(body.get("table") or 0)

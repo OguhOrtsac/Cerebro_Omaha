@@ -966,6 +966,17 @@ def _game_mode_variant(game_mode):
                         "NLH": "HOLDEM", "HOLD": "HOLDEM"}[key]
         if "ALLIN_FOLD" in name or "AOF" in name:
             return "allin_fold"
+        # Torneo Mystery Bounty (vivo 2026-12-04, mesa 15164050,
+        # roomid 15164050): «GAME_MODE_MYSTERY_BOUNTY» es un torneo
+        # de Hold'em, pero el nombre no trae NLH ni HOLD. Sin marca
+        # de Omaha no es Omaha (en PPP solo hay Hold'em y Omaha), así
+        # que es Hold'em. Sin este mapeo, tras un reinicio el
+        # snapshot por indicios falla con «variante no conocida»
+        # cuando el RoundHint/MttInfoRSP con roomType aún no llegó
+        # y el respaldo por room_type no dispara.
+        if "MYSTERY_BOUNTY" in name and "OMAHA" not in name \
+                and "PLO" not in name:
+            return "HOLDEM"
         # Variantes de torneo/caza con N cartas sin «PLO_N» en el
         # nombre (vivo 2026-12-03, torneo MTT PLO5 PKO, mesa
         # 15104247): «GAME_MODE_SNOWBALL_HUNTER_5_CARDS» -> PLO5.
@@ -1311,6 +1322,15 @@ class CcTranslator:
         # la pisa (vivo 2026-12-03: la invitación CallGameBRC a
         # otra mesa envenenaba room_info y retenía el snapshot).
         self._roomid_entrada = None
+        # Cambio de mesa DIFERIDO (2026-12-04, mesas 17/18): si el
+        # jugador entra a otra mesa con una mano en curso, el
+        # cambio no se puede ejecutar todavía (se seguiría la mano
+        # vieja); el roomid nuevo queda aquí pendiente y se
+        # ejecuta al cerrarse la mano (ver
+        # _ejecutar_cambio_mesa_pendiente). Sin este pendiente el
+        # reseteo diferido nunca se ejecutaba y el traductor
+        # seguía con la variante de la mesa vieja para la nueva.
+        self._cambio_mesa_pendiente = None
         self.table_status = None
         self.dealer_info = None
         self.snapshot_sent = False
@@ -2303,6 +2323,33 @@ class CcTranslator:
         special = self._build_special_hands()
         if special:
             desc["special_hands"] = special
+        # Estado declarado restaurado (2026-12-04, mesa 17 PLO6_DB):
+        # si el RoomInfo/RoundHint aún no llegó tras el reinicio, el
+        # descriptor nuevo nacería sin formato, factor ni bomba y el
+        # feed declararía la mesa incompleta (mensaje en tráfico,
+        # guarda de bomba sin disparar). El restaurado (misma mesa,
+        # mismo roomid) los aporta hasta que lo vivo los reemplace.
+        return self._completar_con_restaurado(desc)
+
+    def _completar_con_restaurado(self, desc):
+        """Rellena un descriptor nuevo con lo restaurado de disco.
+
+        Solo completa lo que FALTA (nunca pisa lo que lo vivo ya
+        declaró): variante, formato, factor de pantalla y manos
+        especiales (bomba). Las ciegas NO se restauran (cambian de
+        nivel en torneo; las dan los posteos/RoomInfo en vivo).
+        El restaurado solo vale para ESTA mesa: el descriptor se
+        limpia al cambiar de roomid y el restaurado solo se aplica
+        si el roomid en vivo coincide con el guardado.
+        """
+        restaurado = self.snapshot_descriptor or {}
+        if not isinstance(restaurado, dict) or not restaurado:
+            return desc
+        for clave in ("variant", "format", "display_factor",
+                      "special_hands"):
+            if desc.get(clave) is None \
+                    and restaurado.get(clave) is not None:
+                desc[clave] = restaurado[clave]
         return desc
 
     def _build_special_hands(self):
@@ -2312,10 +2359,25 @@ class CcTranslator:
         (1 o "todas" si es 1); 2=SECONDS -> every=cycleBombpotSeconds.
         multiplier SOLO si minBombTimes == maxBombTimes (un valor fijo):
         si es un rango, no se inventa.
+
+        Respaldo tras reinicio (2026-12-04, mesa 17 PLO6_DB, mano
+        124): si el RoomInfo aún no llegó (bombpotType None), la
+        marca de bomba restaurada en el descriptor sobrevive — el
+        snapshot nuevo la vuelve a declarar aunque el RoomInfo no
+        haya llegado. Sin esto, el primer snapshot tras el reinicio
+        pierde la bomba, hand_kind deja de ser «bomba», la guarda
+        preflop no dispara y el ante se ve como apuesta a igualar
+        (CALL 40 preflop). La marca restaurada solo vale para ESTA
+        mesa (el descriptor se limpia al cambiar de roomid y el
+        restaurado solo se aplica si el roomid en vivo coincide).
         """
         room = self.room_info or {}
         btype = _as_int(room.get("bombpotType"))
         if btype in (None, 0):
+            restaurado = (self.snapshot_descriptor or {}).get(
+                "special_hands")
+            if isinstance(restaurado, dict) and restaurado:
+                return dict(restaurado)
             return {}
         if btype == 1:
             every = _as_int(room.get("cycleBombpotHands"))
@@ -2667,6 +2729,29 @@ class CcTranslator:
             "cerrada (se reabre con el próximo DealerInfoRSP)"
             % (self.device_id, roomid, guardado["variante"]))
 
+    def _reset_si_cambio_mesa(self):
+        """Resetea el estado de mesa si el roomid de la mano en
+        curso ya no es el del snapshot (cambio de mesa sin
+        EnterRoomRSP ni DealerInfoRSP que lo disparara). Solo sin
+        mano activa: con una mano en curso en la mesa anterior se
+        sigue ella. Devuelve True si reseteó. Defensa en
+        profundidad del arreglo 2026-12-04 (mesas 17/18): el
+        camino principal es _on_dealer_info (gameid). Se usa el
+        roomid del gameid (la mano que se reparte) antes que el
+        confirmado: el confirmado prioriza el RoomInfo, que es
+        el de la mesa VIEJA hasta que llegue el nuevo."""
+        if not self.snapshot_sent or self.snapshot_roomid is None:
+            return False
+        if self.hand_active:
+            return False
+        roomid = self._roomid_gameid
+        if roomid is None:
+            roomid = self._roomid_confirmado()
+        if roomid is None or roomid == self.snapshot_roomid:
+            return False
+        self._reset_mesa(roomid)
+        return True
+
     def _ensure_snapshot(self, force=False):
         """Emite el snapshot (una sola vez) si ya hay RoomInfo +
         TableStatus.
@@ -2686,6 +2771,17 @@ class CcTranslator:
         DealerInfoRSP + roster. La vía clásica no cambia: si ambos
         descriptores están, manda ella.
         """
+        # Cambio de mesa sin DealerInfoRSP previo: si el roomid
+        # confirmado difiere del snapshot en curso y no hay mano
+        # activa, se resetea para re-detectar la mesa nueva en
+        # vez de seguir con la variante vieja (ver
+        # _reset_si_cambio_mesa). Antes, el cambio de mesa
+        # DIFERIDO (pendiente de _on_enter_room): si el jugador
+        # entró a otra mesa con una mano en curso y la mano ya se
+        # cerró, el reset se ejecuta aquí (red de seguridad del
+        # gancho de hand_end).
+        self._ejecutar_cambio_mesa_pendiente()
+        self._reset_si_cambio_mesa()
         if self.snapshot_sent:
             return False
         # Persistencia: si hay estado restaurado pendiente y la
@@ -3003,6 +3099,16 @@ class CcTranslator:
         falta: trae gameid y startInfo). Si falta una pieza, se
         registra cuál y se reintenta en el siguiente registro.
         """
+        # Cambio de mesa sin DealerInfoRSP previo (ver
+        # _reset_si_cambio_mesa): si el roomid confirmado difiere
+        # del snapshot en curso y no hay mano activa, se resetea
+        # para re-detectar la mesa nueva. Antes, el cambio de mesa
+        # DIFERIDO (pendiente de _on_enter_room): si el jugador
+        # entró a otra mesa con una mano en curso y la mano ya se
+        # cerró, el reset se ejecuta aquí (red de seguridad del
+        # gancho de hand_end).
+        self._ejecutar_cambio_mesa_pendiente()
+        self._reset_si_cambio_mesa()
         if self.snapshot_sent:
             return False
         roomid = self._roomid_confirmado()
@@ -3159,6 +3265,13 @@ class CcTranslator:
         special = self._build_special_hands()
         if special:
             descriptor["special_hands"] = special
+        # Estado declarado restaurado (2026-12-04, mesa 17): sin
+        # RoundHint aún no hay factor; el restaurado lo aporta (y
+        # el formato, la variante y la bomba) hasta que lo vivo
+        # llegue. Sin esto, feed.declared nace sin formato y el
+        # mensaje cae a tráfico aunque el descriptor guardado sí
+        # trajera factor/formato.
+        descriptor = self._completar_con_restaurado(descriptor)
         num_seats = _code_int(room.get("seatNum"))
         if num_seats is None and hint is not None:
             num_seats = _code_int(hint.get("seatNum"))
@@ -3259,6 +3372,14 @@ class CcTranslator:
         self._roomid_finish_hint = None
         self._roomid_bomba = None
         self._roomid_historial = None
+        # La mesa sentada y el cambio pendiente son DE ESTA mesa:
+        # al resetear se descartan (el llamador fija la entrada
+        # nueva; un pendiente viejo no debe sobrevivir al reset).
+        # Sin limpiar _roomid_entrada, el RoomInfo de la mesa
+        # nueva se descartaba como «de otra mesa» (el sentado
+        # seguía siendo el viejo) y la variante vieja se quedaba.
+        self._roomid_entrada = None
+        self._cambio_mesa_pendiente = None
         self._sb_hint = None
         self._sb_post = None
         self._bb_post = None
@@ -3303,6 +3424,43 @@ class CcTranslator:
             "nuevo para la mesa nueva"
             % (anterior, roomid))
 
+    def _ejecutar_cambio_mesa_pendiente(self):
+        """Ejecuta el cambio de mesa diferido (ver _on_enter_room).
+
+        Cuando el jugador entró a otra mesa con una mano en curso
+        en la anterior, el cambio quedó pendiente (roomid guardado
+        en _cambio_mesa_pendiente). Al cerrarse la mano (hand_end)
+        o al llegar el siguiente snapshot sin mano activa, si hay
+        cambio pendiente se ejecuta _reset_mesa con el roomid
+        pendiente y se limpia el pendiente. Sin esto, el reseteo
+        diferido NUNCA se ejecutaba: el único llamador de
+        _reset_mesa era _on_enter_room y solo sin mano activa, así
+        que el traductor seguía con la variante de la mesa vieja
+        para la nueva (vivo 2026-12-04, mesas 17/18, roomid
+        15176997: PLO6_DB para una mesa PLO5; los eventos se
+        rechazaban con NUMERO_CARTAS y la mano se partía en dos
+        mesas). Devuelve True si ejecutó el reset.
+
+        El pendiente siempre es el roomid en vivo: _on_enter_room
+        lo actualiza en cada entrada nueva y lo limpia si el
+        jugador vuelve a la mesa del snapshot, así que al
+        ejecutarlo no hace falta re-verificarlo contra otra
+        fuente (el gameid de la mano que se cierra es el de la
+        mesa vieja).
+        """
+        pendiente = self._cambio_mesa_pendiente
+        if pendiente is None or self.hand_active:
+            return False
+        self._log_once(
+            "cambio_mesa_pendiente_%s" % pendiente,
+            "CC ingest: cambio de mesa diferido a %s ejecutado al "
+            "cerrarse la mano (el snapshot era de %s): estado de "
+            "mesa reseteado, se emitirá un snapshot nuevo para la "
+            "mesa nueva" % (pendiente, self.snapshot_roomid))
+        self._reset_mesa(pendiente)
+        self._roomid_entrada = pendiente
+        return True
+
     # ---------------------------------------------------------- handlers
     def _on_enter_room(self, record, js):
         """EnterRoomRSP: la respuesta al entrar a una mesa.
@@ -3336,19 +3494,38 @@ class CcTranslator:
                 and roomid != self.snapshot_roomid:
             if self.hand_active:
                 # Con una mano en curso en la mesa anterior, se
-                # sigue ella hasta que la mano se cierre (el cambio
-                # se hará efectivo en la próxima entrada sin mano).
+                # sigue ella hasta que la mano se cierre; el cambio
+                # queda PENDIENTE (roomid guardado) y se ejecuta al
+                # cerrarse la mano (ver
+                # _ejecutar_cambio_mesa_pendiente). Antes NO se
+                # guardaba nada (solo un warning) y el reseteo
+                # diferido nunca se ejecutaba: el traductor seguía
+                # con la variante de la mesa vieja para la nueva
+                # (mesa partida 17/18). Agravante que se corrige
+                # aquí: _roomid_entrada NO se actualiza al roomid
+                # nuevo mientras el snapshot siga viejo (estado
+                # mezclado: el sentado era el nuevo y la mesa la
+                # vieja); tampoco se procesa el RoomInfo nuevo (se
+                # re-adquiere tras el reset, por indicios o por
+                # la próxima entrada).
+                self._cambio_mesa_pendiente = roomid
                 self._warn("EnterRoomRSP de otra mesa en mitad de "
                            "sesión (roomid %s, snapshot de %s) con "
-                           "una mano activa: la sesión sigue la mesa "
-                           "anterior hasta que la mano se cierre"
-                           % (roomid, self.snapshot_roomid))
+                           "una mano activa: cambio diferido hasta "
+                           "que la mano se cierre (pendiente %s)"
+                           % (roomid, self.snapshot_roomid, roomid))
+                return
             else:
                 # Cambio de mesa sin mano activa (2026-12-03, mesa
                 # 7: 15123201 -> 15106763): se resetea el estado de
                 # mesa y el RoomInfo/TableStatus/DealerInfo de la
                 # mesa nueva emiten un snapshot nuevo.
                 self._reset_mesa(roomid)
+        elif self._cambio_mesa_pendiente is not None \
+                and roomid == self.snapshot_roomid:
+            # El jugador volvió a la mesa del snapshot: el cambio
+            # pendiente quedó obsoleto (se descarta, no se ejecuta).
+            self._cambio_mesa_pendiente = None
         self._roomid_entrada = roomid
         self._on_room_info(record, room)
 
@@ -3602,6 +3779,29 @@ class CcTranslator:
                     and gameid != self.hand_id:
                 self._force_close_local_hand(
                     "DealerInfoRSP de mano nueva sin WinnerRSP previo")
+            # Cambio de mesa por gameid (vivo 2026-12-04, mesas
+            # 17/18, roomid 15176997): el jugador cambió de mesa
+            # sin EnterRoomRSP y el traductor seguía con la
+            # variante de la mesa vieja (PLO6_DB) para la mesa
+            # nueva (PLO5): sus eventos se rechazaban con
+            # NUMERO_CARTAS y la mano se partía en dos mesas (la
+            # misma hand_id en mesa 17 y mesa 18). El roomid del
+            # gameid es la mesa donde se reparte ESTA mano; si
+            # difiere del snapshot en curso y no hay mano activa
+            # (la anterior ya se cerró arriba), se resetea el
+            # estado de mesa (variante, RoomInfo, descriptor) para
+            # re-detectar la mesa nueva. _reset_mesa limpia
+            # dealer_info, _roomid_gameid y hand_id_candidates,
+            # así que se restauran después (son de ESTA mano).
+            nuevo = self._roomid_gameid
+            if nuevo is not None and self.snapshot_sent \
+                    and self.snapshot_roomid is not None \
+                    and nuevo != self.snapshot_roomid \
+                    and not self.hand_active:
+                self._reset_mesa(nuevo)
+                self.dealer_info = js
+                self.hand_id_candidates["dealer"] = gameid
+                self._roomid_gameid = nuevo
         self._ensure_snapshot(force=True)
         # Resync por mano: los stacks registrados de la mesa son
         # la verdad; si cambiaron (rebuy, fichas devueltas, asiento
@@ -4542,6 +4742,12 @@ class CcTranslator:
         # Persistencia: la mano ya está cerrada; se guarda ya (sin
         # mano activa guardada).
         self._guardar_estado(forzar=True)
+        # Cambio de mesa diferido (2026-12-04, mesas 17/18): si el
+        # jugador entró a otra mesa con esta mano en curso, el
+        # cambio pendiente se ejecuta AHORA que la mano se cerró
+        # (el reset limpia la variante vieja; el snapshot nuevo
+        # de la mesa nueva se emite con el tráfico que sigue).
+        self._ejecutar_cambio_mesa_pendiente()
         return ok
 
     def _on_bomb_pot_start(self, record, js):

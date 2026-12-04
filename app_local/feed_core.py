@@ -876,16 +876,17 @@ class FeedHub:
                     continue
                 seat = int(row["seat"])
                 cartas = feed.known_cards.get(seat)
-                # Interruptor de vista de compañeros (prueba de
-                # Hugo, 2026-12-03): APAGADO, el panel no muestra
-                # las cartas del equipo (ni «yo» ni «compañero»).
-                # El board (público) y los rivales no cambian; las
-                # cartas siguen en el feed (para la validación de
-                # duplicados y para cuando se vuelva a prender),
-                # solo no se muestran ni se usan en el consejo.
-                if not self.vista_companeros() \
-                        and row.get("kind") in ("yo", "compañero"):
-                    cartas = None
+                # Las cartas del equipo SÍ se muestran en el panel
+                # (2026-12-04, Hugo: necesita ver las cartas de
+                # cada jugador para verificar que el cerebro leyó
+                # las correctas). El interruptor «vista_companeros»
+                # solo gobierna el CONSEJO (advice(): con la vista
+                # apagada, las cartas de los compañeros no se usan
+                # en la decisión), no la vista del superadmin: el
+                # panel es autenticado y las cartas ya están en el
+                # feed (para validación de duplicados). Sin cartas
+                # aún para la mano en curso, cartas es None («sin
+                # cartas», no un valor inventado).
                 jugadores.append({
                     "seat": seat,
                     "name": row.get("name") or "",

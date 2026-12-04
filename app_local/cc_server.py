@@ -132,7 +132,7 @@ DEFAULT_FUEL_COINS = 1_000_000  # Alto a propósito: sin etiqueta «LB».
 # Pausa de meditación antes de ejecutar el SCAction (ms):
 # aleatoria POR DECISIÓN, para que el overlay se vea antes
 # de ejecutar y la jugada no salga instantánea. Un solo
-# rango, 2000-6000 ms, para TODAS las decisiones (sin
+# rango, 2000-5000 ms, para TODAS las decisiones (sin
 # distinción por acción): el retraso VARIABLE enmascara el
 # motivo ante los rivales (no saben si se tarda por duda o
 # por buena mano); la decisión en sí no cambia, solo el
@@ -140,15 +140,12 @@ DEFAULT_FUEL_COINS = 1_000_000  # Alto a propósito: sin etiqueta «LB».
 # cuando la decisión está tomada — el texto llega rápido —
 # y el campo delay retrasa solo el CLIC en semi/automático;
 # en MANUAL el consejo llega sin retraso y Hugo decide si
-# lo sigue. Tope 6000 ms: no se pudo confirmar el
-# temporizador de turno del juego en el código — CALLTIME es
-# solo el tipo 28 del protocolo CC y ``calltimeMinutes`` la
-# duración configurada de la mesa, no una cuenta atrás en
-# vivo del turno en curso — así que el tope queda en 6000 ms
-# y no en 8000. El viejo ``DEFAULT_ACTION_DELAY_MS = 800``
-# fijo se eliminó: ya no hay un retardo único por defecto.
+# lo sigue. Tope 5000 ms (antes 6000 ms; cambio de Hugo
+# 2026-12-04: el rango pasa de 2-6 s a 2-5 s). El viejo
+# ``DEFAULT_ACTION_DELAY_MS = 800`` fijo se eliminó: ya no
+# hay un retardo único por defecto.
 ACTION_DELAY_MIN_MS = 2000
-ACTION_DELAY_MAX_MS = 6000
+ACTION_DELAY_MAX_MS = 5000
 
 
 def screen_amount(amount: float, decision: dict) -> float | None:
@@ -201,13 +198,13 @@ def decision_delay_ms(action: str,
                       rng: random.Random | None = None) -> int:
     """Pausa aleatoria (ms) antes de ejecutar una decisión.
 
-    Un solo rango, 2000-6000 ms, para TODAS las acciones;
-    nunca por encima del tope de 6000 ms. ``rng`` solo
-    existe para semillar la prueba; sin él se usa el
-    generador global de ``random``. Un retardo explícito del
-    llamador (parámetro ``delay_ms`` de
-    ``send_decision``/``send_action``) no pasa por aquí: se
-    usa tal cual, sin aleatoriedad ni tope.
+    Un solo rango, 2000-5000 ms, para TODAS las acciones;
+    nunca por encima del tope de 5000 ms (cambio de Hugo
+    2026-12-04: de 2-6 s a 2-5 s). ``rng`` solo existe para
+    semillar la prueba; sin él se usa el generador global de
+    ``random``. Un retardo explícito del llamador (parámetro
+    ``delay_ms`` de ``send_decision``/``send_action``) no pasa
+    por aquí: se usa tal cual, sin aleatoriedad ni tope.
     """
     rand = rng if rng is not None else random
     return rand.randint(ACTION_DELAY_MIN_MS, ACTION_DELAY_MAX_MS)
@@ -374,8 +371,19 @@ DEFAULT_SETTINGS = {
     "code": "SETTINGS",
     "gameTypes": {
         "options": {
-            "ALL": ["plo5", "plo6", "holdem", "manual",
-                    "semiautomatic", "automatic"],
+            # Solo los tres MODOS (corrección de Hugo 2026-12-04):
+            # el overlay muestra únicamente manual / semiautomático
+            # / automático. Los tipos de juego (plo5, plo6, nlh)
+            # NO van en ALL: el usuario no elige el tipo de juego
+            # en el overlay — la variante la trae el tráfico de la
+            # mesa. Esto además elimina la causa del NPE de
+            # enableModes: «holdem» no tenía caso en
+            # Overlay.getResIdByString (devolvía -1, findViewById
+            # null) y parseModes abortaba antes de encender los
+            # modos. «selectedGameType» se sigue mandando aparte
+            # (la APK lo lee para saber la variante), pero ningún
+            # botón de tipo de juego se habilita ni aparece.
+            "ALL": ["manual", "semiautomatic", "automatic"],
             "selectedGameType": "plo5",
             "selectedMode": "semiautomatic",
         },
@@ -884,9 +892,29 @@ class CCBridge:
                 stat["scactions"] += 1
                 stat["last_scaction"] = now
             return True
-        except (OSError, ConnectionError):
+        except (OSError, ConnectionError) as exc:
+            # El envío falló (socket roto o cliente que dejó de
+            # leer: SO_SNDTIMEO 5 s): se da de baja la conexión
+            # (se cierra y se libera la letra) y se devuelve
+            # False. Que se VEA en el log como error (2026-12-04,
+            # mesa 18: el log decía «enviado» y nada llegaba a
+            # pantalla): un fallo de escritura no es «SIN
+            # CONEXIÓN», es un socket muerto que se cierra.
+            print(f"ERROR envío SCAction a {device_key} "
+                  f"({action} {amount:g}): {type(exc).__name__}: "
+                  f"{exc} — conexión cerrada, la pantalla debe "
+                  f"reconectarse", flush=True)
             self._drop(str(device_key), conn)
             return False
+
+    def is_connected(self, device_key: str) -> bool:
+        """True si el dispositivo tiene una conexión CC viva
+        (socket abierto en _clients). Sirve para distinguir, al
+        mandar un consejo, «sin conexión» (nunca estuvo o ya se
+        cayó) de «escritura fallida» (estaba conectado y el
+        socket se rompió al escribir)."""
+        with self._lock:
+            return str(device_key) in self._clients
 
     def _drop(self, device_key: str, conn) -> None:
         removed = False

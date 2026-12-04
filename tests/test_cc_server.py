@@ -137,9 +137,31 @@ class TestCCBridge(unittest.TestCase):
             settings = apk.last_settings
             self.assertEqual(settings.get("code"), "SETTINGS")
             options = settings["gameTypes"]["options"]
-            for name in ("plo5", "plo6", "holdem", "manual",
-                         "semiautomatic", "automatic"):
-                self.assertIn(name, options["ALL"])
+            # Corrección de Hugo 2026-12-04: ALL trae SOLO los
+            # tres modos (manual/semiautomático/automático). Los
+            # tipos de juego NO se muestran en el overlay: la
+            # variante la trae el tráfico de la mesa, no la elige
+            # el usuario. selectedGameType se sigue mandando aparte
+            # para que la APK sepa la variante.
+            self.assertEqual(options["ALL"],
+                             ["manual", "semiautomatic", "automatic"])
+            for name in ("plo5", "plo6", "nlh", "holdem"):
+                self.assertNotIn(name, options["ALL"])
+            self.assertEqual(options["selectedGameType"], "plo5")
+            # Regresión 2026-12-04 (foto jugador3: solo PLO5/PLO6):
+            # cada nombre de ALL debe resolver en la APK
+            # (Overlay.getResIdByString, Overlay.java: «holdem» no
+            # tiene caso -> -1 -> NPE en enableModes y los modos
+            # manual/semi/auto nunca aparecen). Si se agrega un
+            # nombre nuevo, primero debe existir en ese switch.
+            resolubles_apk = {
+                "manual", "all", "mix", "mtt", "nlh", "nlp", "nlr",
+                "ofc", "plo", "spn", "nlhs", "plo5", "plo6", "pusoy",
+                "semiautomatic", "automatic"}
+            for name in options["ALL"]:
+                self.assertIn(str(name).lower(), resolubles_apk,
+                              "ALL trae %r, sin caso en "
+                              "Overlay.getResIdByString" % (name,))
             self.assertEqual(options["selectedMode"],
                              "semiautomatic")
         finally:
@@ -151,7 +173,10 @@ class TestCCBridge(unittest.TestCase):
     def test_cs_settings_guarda_el_modo_y_devuelve_eco(self):
         # El usuario toca un modo en el overlay: el APK manda
         # CSSettings; el puente lo guarda y le devuelve un
-        # SCSettings con esa selección.
+        # SCSettings con esa selección. El MODO sí se ecoa; el
+        # tipo de juego NO (corrección de Hugo 2026-12-04: la
+        # variante la trae el tráfico de la mesa, no se elige en
+        # el overlay): selectedGameType se queda en «plo5».
         apk = MockApk(self.port)
         try:
             apk.login("jugador1")
@@ -164,7 +189,7 @@ class TestCCBridge(unittest.TestCase):
             echo = parse_settings_json(data)
             options = echo["gameTypes"]["options"]
             self.assertEqual(options["selectedMode"], "manual")
-            self.assertEqual(options["selectedGameType"], "plo6")
+            self.assertEqual(options["selectedGameType"], "plo5")
             devices = self.bridge.connected_devices()
             self.assertEqual(devices["jugador1"]["working_mode"],
                              "manual")
@@ -173,25 +198,32 @@ class TestCCBridge(unittest.TestCase):
         finally:
             apk.close()
 
-    def test_cs_settings_con_holdem_devuelve_eco(self):
-        # Hold'em aparece en la lista del SCSettings: si el
-        # usuario lo toca en el overlay, el eco lo marca.
+    def test_cs_settings_con_nlh_no_cambia_el_tipo_de_juego(self):
+        # Corrección de Hugo 2026-12-04: el tipo de juego NO se
+        # elige en el overlay (la variante la trae el tráfico de
+        # la mesa), así que un game_type que mande el APK ya no se
+        # refleja como selectedGameType en el eco: se queda en el
+        # valor por defecto («plo5»). El MODO sí se refleja. El
+        # game_type que mandó el APK se sigue guardando por
+        # dispositivo (referencia), pero no se ecoa como selección.
         apk = MockApk(self.port)
         try:
             apk.login("jugador1")
             apk.send(CS_SETTINGS, encode_scsettings(json.dumps({
                 "code": "SETTINGS",
-                "settings": {"game_type": "holdem",
-                             "working_mode": "semiautomatic"}})))
+                "settings": {"game_type": "nlh",
+                             "working_mode": "manual"}})))
             pkg_type, data = apk.recv()
             self.assertEqual(pkg_type, SC_SETTINGS)
             echo = parse_settings_json(data)
             options = echo["gameTypes"]["options"]
-            self.assertEqual(options["selectedGameType"], "holdem")
-            self.assertEqual(options["selectedMode"], "semiautomatic")
+            self.assertEqual(options["selectedGameType"], "plo5")
+            self.assertEqual(options["selectedMode"], "manual")
             devices = self.bridge.connected_devices()
+            self.assertEqual(devices["jugador1"]["working_mode"],
+                             "manual")
             self.assertEqual(devices["jugador1"]["game_type"],
-                             "holdem")
+                             "nlh")
         finally:
             apk.close()
 

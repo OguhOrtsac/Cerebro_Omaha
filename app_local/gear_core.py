@@ -341,13 +341,22 @@ class GearStore:
         seat = int(seat)
         with self._lock:
             table_sel = self._selections.setdefault(table_id, {})
+            old = table_sel.get(seat)
             if gear_id is None:
                 table_sel.pop(seat, None)
             else:
                 table_sel[seat] = gear_id
             if not table_sel:
                 self._selections.pop(table_id, None)
-            self._save()
+            # Solo persistir si algo cambió (2026-12-04, parones):
+            # _panel_sync_gears corre antes y después de CADA evento
+            # y llamaba a _save() siempre — reescribir
+            # gear_config.json en cada evento es E/S de disco bajo
+            # _LOCK en el camino caliente. Sin cambio no se toca el
+            # disco; la memoria ya tiene el valor vigente.
+            new = self._selections.get(table_id, {}).get(seat)
+            if new != old:
+                self._save()
 
     def _save(self) -> None:
         if self._config_path is None:
