@@ -319,7 +319,7 @@ descriptor (sección 5.1), tal como viajan en la foto de estado
   «ciegas grandes»**: si la ciega es 0.2 fichas y alguien sube a 1.4
   fichas, el evento dice `1.4`, no `7`.
 - **Asientos**: enteros del 1 al nº de asientos de la mesa
-  (5, 6 o 7; cada mesa lleva el suyo — ver «Mesas dinámicas»
+  (de 5 a 9; cada mesa lleva el suyo — ver «Mesas dinámicas»
   abajo). El elenco (quién es «yo», quién compañero, quién
   rival) lo declara el `snapshot`; debe coincidir con la mesa
   creada en el programa.
@@ -412,7 +412,7 @@ es** con su descriptor completo:
 | `bb` | número | La ciega GRANDE de la mesa, **en fichas** (p. ej. `0.2`, `0.8`, `1`). (`big_blind` de la v1 sigue aceptado como alias; si mandas los dos, deben coincidir.) |
 | `table_key` | entero, texto u objeto | La huella de la mesa de la sala (v2.13): SOLO el `roomid` — `101`, `"101"` o `{"roomid": 101}`. Alias: `huella`; también vale el campo suelto `roomid`. Un `clubid` que venga en el objeto se ignora (dos jugadores pueden entrar a la misma mesa desde clubes distintos). Sin huella, la mesa debe existir creada a mano. |
 | `tid` | entero | Opcional: el `tid` de `TableStatus`, comprobación en vivo del roomid. Si difiere, la respuesta lleva el aviso `TID_NO_COINCIDE` (sin tumbar el evento). |
-| `num_seats` | entero | Opcional: nº de asientos físicos de la mesa (5, 6 o 7). Si no viene, se infiere del asiento ocupado más alto, con suelo 5. Solo importa al CREAR la mesa (primer avistamiento). |
+| `num_seats` | entero | Opcional: nº de asientos físicos de la mesa (de 5 a 9). Si no viene, se infiere del asiento ocupado más alto, con suelo 5. Solo importa al CREAR la mesa (primer avistamiento). |
 
 **Nada de valor en pesos**: el descriptor — y todo el contrato —
 trabaja en fichas/ciegas. Una ciega es una ciega en una mesa de 2
@@ -1224,7 +1224,7 @@ mismo `seq`.
 | `MANO_ACTIVA` | 409 | RETIRADO como bloqueo (2026-12-03, rama `mano-atorada`): un `hand_start` de una mano NUEVA (`hand_id` distinto) cierra a la fuerza la anterior — se anota `mano_cerrada_a_la_fuerza` y `CIERRE_FORZADO` en la bitácora, no se otorga bote, los stacks se corrigen con el siguiente snapshot/resync — y abre la nueva; el mismo `hand_id` es idempotente (devuelve la mano ya abierta). Solo queda como red de seguridad si `begin_hand` falla por sí mismo. | — |
 | `SIN_MANO` | 409 | El evento necesita una mano en curso y no la hay. | Manda antes `hand_start` (o un `snapshot` con la mano). |
 | `MANO_DISTINTA` | 409 | El `hand_id` del evento no es el de la mano en curso. | Usa el `hand_id` de la mano abierta o ciérrala y abre la nueva. |
-| `ASIENTO_INVALIDO` | 400 | Asiento fuera de 1..nº de asientos de la mesa (5, 6 o 7) o no ocupado (en una acción o en el botón). | Corrige el asiento según el elenco. |
+| `ASIENTO_INVALIDO` | 400 | Asiento fuera de 1..nº de asientos de la mesa (de 5 a 9) o no ocupado (en una acción o en el botón). | Corrige el asiento según el elenco. |
 | `ASIENTO_FOLDEADO` | 400 | Acción de un asiento que ya se retiró en esta mano. | Revisa tu secuencia de acciones. |
 | `ASIENTO_SIN_FICHAS` | 409 | RETIRADO (2026-12-03, sustituye al blindaje v2.2): un asiento OCUPADO en stack vivo 0 ya no bloquea la mano — la mano se abre, el asiento no actúa esa mano y se reevalúa en la siguiente (resync de stacks desde DealerInfoRSP.start_info). El código ya no se emite. | — |
 | `FUERA_DE_TURNO` | 409 | La acción no es del asiento en turno. | Manda las acciones en el orden de la mesa, una por turno (ciegas incluidas). |

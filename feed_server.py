@@ -210,6 +210,22 @@ def _set_stacks(table_id, stacks):
         store.close()
 
 
+def _seat_one(table_id, seat, kind, name, stack):
+    """Sienta UN asiento nuevo corroborado (vivo 2026-12-04, mesa
+    13/14): el jugador se sentó en un asiento vacío y ya está
+    jugando la mano, pero el roster no lo trae. La acción (o el
+    cierre) lo corrobora y el receptor lo admite sin resetear la
+    sesión; aquí queda sentado en el almacén como rival, con el
+    stack mínimo que la acción prueba (el próximo snapshot/resync
+    desde start_info lo corrige)."""
+    store = _open_store()
+    try:
+        store.seat_player(int(table_id), int(seat), kind, name,
+                          stack_bb=float(stack))
+    finally:
+        store.close()
+
+
 def _set_big_blind(table_id, big_blind):
     store = _open_store()
     try:
@@ -278,6 +294,7 @@ _FEED = FeedHub(
     reseat=_reseat,
     set_stacks=_set_stacks,
     set_big_blind=_set_big_blind,
+    seat_one=_seat_one,
     config_path=os.environ.get("PLO6_FEED_CONFIG")
     or (DATA_DIR / "feed_config.json"),
     log_path=os.environ.get("PLO6_FEED_LOG")
@@ -1285,6 +1302,34 @@ def _cc_card_codec():
     return _CC_CARD_CODEC
 
 
+# Consejos pendientes de enviar, por hilo (2026-12-04, cuelgue al
+# ver mesa en el panel): _cc_apply_event calcula el consejo bajo
+# _LOCK pero NO lo manda ahí; lo acumula aquí y _cc_ingest_packet
+# lo manda DESPUÉS de soltar _LOCK, para que un envío atascado no
+# congele la ingesta, /salud ni el panel. Un hilo = una pantalla,
+# así que el orden por dispositivo se mantiene.
+_HILO = threading.local()
+
+
+def _pending_advice():
+    lst = getattr(_HILO, "pending_advice", None)
+    if lst is None:
+        lst = []
+        _HILO.pending_advice = lst
+    return lst
+
+
+def _drain_pending_advice():
+    """Manda los consejos acumulados por este hilo (fuera de _LOCK)."""
+    lst = _pending_advice()
+    while lst:
+        table_id, screen, advice = lst.pop(0)
+        try:
+            _cc_send_advice(table_id, screen, advice)
+        except Exception:
+            pass
+
+
 def _cc_apply_event(device_key, event):
     """Aplica UN evento de la ingesta CC por el mismo camino interno
     que el POST /api/feed/event: resolutor de mesas dinámicas (con
@@ -1298,7 +1343,16 @@ def _cc_apply_event(device_key, event):
     Devuelve el payload de aplicar el evento, con letra/table_key/
     mesa_creada/avisos del resolutor cuando intervino. Nunca lanza:
     un fallo aquí se devuelve como payload de error y el traductor
-    lo registra (el CC no se rompe por un evento malo)."""
+    lo registra (el CC no se rompe por un evento malo).
+
+    El consejo NO se envía aquí (2026-12-04, cuelgue al ver mesa
+    en el panel): se calcula bajo _LOCK y se acumula en
+    ``_pending_advice``; lo manda ``_cc_ingest_packet`` DESPUÉS de
+    soltar _LOCK, para que un envío atascado por el socket CC no
+    congele _LOCK (ni la ingesta, ni /salud, ni el panel). El orden
+    por dispositivo se mantiene (la ingesta de una pantalla es
+    secuencial en su propio hilo de conexión)."""
+    to_send = None
     try:
         with _LOCK:
             try:
@@ -1331,7 +1385,7 @@ def _cc_apply_event(device_key, event):
                     _panel_attribute(table_id)
                 screen = _panel_screen_of({}, event, table_id)
                 payload = _panel_block_advice(payload, table_id, screen)
-                _cc_send_advice(table_id, screen, payload.get("advice"))
+                to_send = (table_id, screen, payload.get("advice"))
             if resuelto is not None:
                 payload = dict(payload)
                 payload["letra"] = resuelto[3]
@@ -1341,7 +1395,12 @@ def _cc_apply_event(device_key, event):
                     payload["mesa_creada"] = True
                 if resuelto[4]:
                     payload["avisos"] = list(resuelto[4])
-            return payload
+            result = payload
+        # No se manda aquí: se acumula para mandarlo fuera de _LOCK
+        # (lo hace _cc_ingest_packet al terminar el paquete).
+        if to_send is not None:
+            _pending_advice().append(to_send)
+        return result
     except Exception as exc:
         return {"ok": False,
                 "error": {"code": "INGESTA_CC",
@@ -1353,8 +1412,12 @@ def _cc_ingest_packet(device_key, packet):
 
     Es el callback que el puente CC llama en el hilo de la conexión
     de ese dispositivo, con su CLAVE DE DISPOSITIVO (``usuario`` o
-    ``usuario-AndroidID``). Todo corre bajo _LOCK (el mismo que el
-    POST del feed), así que la ingesta y el HTTP no se pisan. Nunca
+    ``usuario-AndroidID``). La traducción y la aplicación corren
+    bajo _LOCK (el mismo que el POST del feed), así que la ingesta
+    y el HTTP no se pisan. Los consejos que el paquete produce se
+    mandan DESPUÉS de soltar _LOCK (ver _drain_pending_advice):
+    un envío atascado no debe congelar la ingesta, /salud ni el
+    panel (2026-12-04, cuelgue al ver mesa en el panel). Nunca
     lanza: un paquete malo se registra en el traductor y se
     descarta.
     """
@@ -1384,6 +1447,11 @@ def _cc_ingest_packet(device_key, packet):
             _CC_INGEST_STATS["excepciones"] += 1
         print(f"CC ingest: paquete de {device_key} descartado: "
               f"{type(exc).__name__}: {exc}")
+    finally:
+        # Fuera de _LOCK: mandar los consejos que este paquete
+        # produjo (aunque el paquete fallara a mitad, los eventos
+        # ya aplicados sí dejan su consejo).
+        _drain_pending_advice()
 
 
 def _hace_s(iso):
@@ -1399,6 +1467,30 @@ def _hace_s(iso):
     return max(0, int(time.time() - stamp.timestamp()))
 
 
+def _cc_ingest_snapshot():
+    """Foto best-effort de la ingesta SIN _LOCK (2026-12-04,
+    cuelgue al ver mesa en el panel): /salud y cc-estado tienen
+    que responder aunque la ingesta esté colgada con _LOCK tomado.
+    Los contadores son lecturas tolerantes a quedarse un instante
+    desactualizadas; ``stats()`` es puro (solo lee contadores).
+    Devuelve ({device_id: stats}, ingest_stats)."""
+    try:
+        pares = list(_CC_TRANSLATORS.items())
+    except RuntimeError:
+        pares = []
+    try:
+        ingest = dict(_CC_INGEST_STATS)
+    except RuntimeError:
+        ingest = {}
+    translators = {}
+    for device_id, tr in pares:
+        try:
+            translators[device_id] = tr.stats()
+        except Exception:
+            translators[device_id] = {}
+    return translators, ingest
+
+
 def _cc_estado():
     """Snapshot del puente CC y la ingesta, para el Super Panel.
 
@@ -1406,10 +1498,7 @@ def _cc_estado():
     de juego. Lo lee GET /panel/api/admin/cc-estado (sesión de
     admin) y lo reutiliza /salud en agregado, sin identificadores
     (ver _cc_salud)."""
-    with _LOCK:
-        translators = {d: t.stats()
-                       for d, t in _CC_TRANSLATORS.items()}
-        ingest = dict(_CC_INGEST_STATS)
+    translators, ingest = _cc_ingest_snapshot()
     puente = _CC.stats() if _CC is not None else None
     codec = _cc_card_codec()
 
@@ -1504,9 +1593,8 @@ def _cc_salud():
     ni mesas, ni cartas, ni datos de juego. Es lo que Nena puede
     consultar por HTTPS desde fuera, sin sesión, cada pocos
     segundos, para decir si llegan los datos."""
-    with _LOCK:
-        translators = [t.stats() for t in _CC_TRANSLATORS.values()]
-        ingest = dict(_CC_INGEST_STATS)
+    translators, ingest = _cc_ingest_snapshot()
+    translators = list(translators.values())
     puente = _CC.stats() if _CC is not None else None
     codec = _cc_card_codec()
     if puente is not None:
@@ -2172,6 +2260,10 @@ class Handler(BaseHTTPRequestHandler):
                 table_id = int(table_raw) if table_raw else None
             except (TypeError, ValueError):
                 table_id = None
+            # El consejo se manda FUERA de _LOCK (2026-12-04,
+            # cuelgue al ver mesa en el panel): el envío por el
+            # socket CC puede atascarse y no debe congelar _LOCK.
+            to_send = None
             with _LOCK:
                 if _PANEL is not None and table_id is not None:
                     # La letra ya se asignó en el primer
@@ -2194,8 +2286,8 @@ class Handler(BaseHTTPRequestHandler):
                         self.headers, body, table_id)
                     payload = _panel_block_advice(
                         payload, table_id, screen)
-                    _cc_send_advice(table_id, screen,
-                                    payload.get("advice"))
+                    to_send = (table_id, screen,
+                               payload.get("advice"))
                     user = _panel_token_user(self.headers, body)
                     if user is not None:
                         try:
@@ -2221,6 +2313,9 @@ class Handler(BaseHTTPRequestHandler):
                         payload["mesa_creada"] = True
                     if resuelto[4]:
                         payload["avisos"] = list(resuelto[4])
+            # Fuera de _LOCK: el envío del consejo.
+            if to_send is not None:
+                _cc_send_advice(*to_send)
             self._send_json(status, payload)
         else:
             from feed_core import FeedError

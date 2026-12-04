@@ -240,7 +240,7 @@ def build_snapshot_event(*, table, session, seq, source_screen, seats,
     SOLO el roomid; con ella el cerebro crea la mesa al primer
     avistamiento y asigna la letra al sentarse. ``tid``: el tid de
     TableStatus, comprobación en vivo contra el roomid.
-    ``num_seats``: asientos físicos (5, 6 o 7).
+    ``num_seats``: asientos físicos (5..9).
     """
     if not isinstance(seats, list) or not seats:
         raise IngestError("snapshot requiere seats (lista no vacía)")
@@ -256,17 +256,17 @@ def build_snapshot_event(*, table, session, seq, source_screen, seats,
         for k in ("seat", "kind", "name", "stack"):
             if k not in s:
                 raise IngestError(f"asiento sin campo obligatorio: {k}")
-        # El contrato numera los asientos 1..7: el receptor rechaza
+        # El contrato numera los asientos 1..9: el receptor rechaza
         # el 0 con SNAPSHOT_INVALIDO (sesión en vivo 2026-12-02).
         # El seatid PPP 0-based se convierte con _asiento_contrato
         # antes de emitir; si un 0 llega aquí, es un bug del
         # traductor y se frena en la construcción, no en el receptor.
         seat = s["seat"]
         if isinstance(seat, bool) or not isinstance(seat, int) \
-                or not 1 <= seat <= 7:
+                or not 1 <= seat <= 9:
             raise IngestError(
                 f"asiento inválido en el snapshot: {seat!r} (el "
-                "contrato numera 1..7)")
+                "contrato numera 1..9)")
         # Un stack en 0 exacto es válido: asiento ocupado sin
         # fichas (no juega esa mano, se reevalúa en la siguiente).
         # Lo que no se admite es un stack negativo o no numérico.
@@ -306,9 +306,9 @@ def build_snapshot_event(*, table, session, seq, source_screen, seats,
         ev["tid"] = tid
     if num_seats is not None:
         num_seats = _code_int(num_seats)
-        if num_seats not in (5, 6, 7):
+        if num_seats not in (5, 6, 7, 8, 9):
             raise IngestError(
-                f"num_seats debe ser 5, 6 o 7: {num_seats!r}")
+                f"num_seats debe ser 5..9: {num_seats!r}")
         ev["num_seats"] = num_seats
     return ev
 
@@ -425,11 +425,11 @@ def build_seat_left_event(*, table, session, seq, hand_id,
     rechazaría FUERA_DE_TURNO justo cuando el que se fue NO era
     el siguiente en actuar, que es el atorón que esto arregla
     (vivo 2026-12-03, mano #554). ``seat`` es el asiento del
-    contrato (1..7)."""
+    contrato (1..9)."""
     if isinstance(seat, bool) or not isinstance(seat, int) \
-            or not 1 <= seat <= 7:
+            or not 1 <= seat <= 9:
         raise IngestError(
-            f"seat_left requiere asiento del contrato 1..7: {seat!r}")
+            f"seat_left requiere asiento del contrato 1..9: {seat!r}")
     ev = common_fields(table, session, seq, "seat_left", hand_id,
                        source_screen)
     ev["seat"] = seat
@@ -856,20 +856,22 @@ def _code_int(value):
 def _asiento_contrato(seatid):
     """seatid PPP (0-based) -> asiento del contrato (1-based).
 
-    PPP numera los asientos 0..5: verificado en vivo en
+    PPP numera los asientos 0-based: verificado en vivo en
     DealerInfoRSP.start_info, ActionBRC, SitDownBRC, ShowHandRSP y
-    BombPotStartBRC (sesión 2026-12-02, mesas 15084276 y 15100193).
-    El contrato del cerebro numera 1..7 y el receptor rechaza el
-    asiento 0 con SNAPSHOT_INVALIDO («Asiento inválido en el
-    snapshot: 0», sesión en vivo 2026-12-02 ~23:41 CST: el snapshot
-    por indicios se emitió con el asiento del héroe en 0 y el
-    receptor lo tumbó). None -> None; fuera de 0..6 -> None (no se
-    inventa un asiento). Las claves INTERNAS del traductor (roster,
-    _shown_cards antes de decodificar) siguen en seatid; solo lo
-    que se EMITE al contrato pasa por aquí (snapshot, hand_start,
-    acciones, ganadores, cartas mostradas)."""
+    BombPotStartBRC (sesión 2026-12-02, mesas 15084276 y 15100193;
+    las mesas PLO observadas usan 0..5, las de Hold'em de 9
+    asientos 0..8). El contrato del cerebro numera 1..9 y el
+    receptor rechaza el asiento 0 con SNAPSHOT_INVALIDO
+    («Asiento inválido en el snapshot: 0», sesión en vivo
+    2026-12-02 ~23:41 CST: el snapshot por indicios se emitió con
+    el asiento del héroe en 0 y el receptor lo tumbó). None ->
+    None; fuera de 0..8 -> None (no se inventa un asiento). Las
+    claves INTERNAS del traductor (roster, _shown_cards antes de
+    decodificar) siguen en seatid; solo lo que se EMITE al contrato
+    pasa por aquí (snapshot, hand_start, acciones, ganadores,
+    cartas mostradas)."""
     seatid = _as_int(seatid)
-    if seatid is None or seatid < 0 or seatid > 6:
+    if seatid is None or seatid < 0 or seatid > 8:
         return None
     return seatid + 1
 
@@ -1326,7 +1328,7 @@ class CcTranslator:
         # permite el snapshot por indicios desde la segunda mano.
         self._roster = {}
         self._roster_by_uid = {}
-        # Asientos que SE LEVANTARON de la mesa (contrato 1..7):
+        # Asientos que SE LEVANTARON de la mesa (contrato 1..9):
         # StandUpBRC / OtherLeaveRoomBRC los sacan del roster, pero
         # el roster se vuelve a sembrar con TODOS los asientos en
         # cada WinnerRSP (current_profit) — así que el roster solo
@@ -2766,12 +2768,12 @@ class CcTranslator:
         self.hero_seat = heroes[0]["seat"]
         # Mesas dinámicas (cerebro v2.13): la huella es SOLO el roomid
         # (RoomInfo.roomid); el tid de TableStatus es la comprobación
-        # en vivo y seatNum los asientos físicos de la mesa (5/6/7).
+        # en vivo y seatNum los asientos físicos de la mesa (5..9).
         # El clubid NO forma parte de la huella.
         roomid = _code_int((self.room_info or {}).get("roomid"))
         tid = _code_int((self.table_status or {}).get("tid"))
         num_seats = _code_int((self.room_info or {}).get("seatNum"))
-        if num_seats not in (5, 6, 7):
+        if num_seats not in (5, 6, 7, 8, 9):
             num_seats = None
         ok = self._emit(build_snapshot_event, seats=seats,
                         descriptor=descriptor, hand=None,
@@ -3036,6 +3038,28 @@ class CcTranslator:
                 self._mtt_info.get("gameMode"))
         else:
             variant = None
+        if variant not in ("PLO5", "PLO6", "PLO5_DB", "PLO6_DB",
+                           "HOLDEM"):
+            # Torneo genérico (GAME_MODE_MTT_ENTITY, numérico 17):
+            # el game_mode no dice el juego. Lo que lo distingue
+            # es el room_type: «MTT_ROOM» / «SNG_ROOM» sin OMAHA
+            # es un torneo de Hold'em (en PPP solo hay Hold'em y
+            # Omaha; un torneo que no es de Omaha es de Hold'em).
+            # «OMAHA_MTT_ROOM» / «OMAHA_SNG_ROOM» NO infieren
+            # nada: la variante de Omaha sale del game_mode
+            # (5_CARDS / 6_CARDS). Solo el string, no el roomtype
+            # numérico (su mapa Omaha/Hold'em no está verificado).
+            room_type = None
+            if hint is not None and hint.get("roomType") is not None:
+                room_type = hint.get("roomType")
+            elif self._mtt_info is not None \
+                    and self._mtt_info.get("roomType") is not None:
+                room_type = self._mtt_info.get("roomType")
+            if isinstance(room_type, str):
+                nombre = room_type.upper()
+                if ("MTT" in nombre or "SNG" in nombre) \
+                        and "OMAHA" not in nombre:
+                    variant = "HOLDEM"
         # Doble board: la variante del snapshot ya es la doble
         # (PLO6 siempre; PLO5 con additionalBoard, TableStatus o
         # doble board confirmado en juego); el receptor no acepta
@@ -3631,7 +3655,7 @@ class CcTranslator:
         # big_blind son los asientos de las ciegas — normalmente
         # dealer+1 y dealer+2, pero saltan asientos vacíos;
         # TableStatus.dIdx es el mismo concepto); el contrato
-        # numera el botón 1..7 como los asientos. El botón y las
+        # numera el botón 1..9 como los asientos. El botón y las
         # ciegas se toman SIEMPRE de aquí (DealerInfoRSP explícito),
         # NUNCA se calculan contando asientos en orden: un jugador
         # en espera del botón (Hugo, vivo 2026-12-03, mano #361)

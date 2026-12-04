@@ -127,13 +127,19 @@ class TestHuella(unittest.TestCase):
         self.assertEqual(
             num_seats_for_snapshot({"num_seats": 7}), 7)
         self.assertEqual(
+            num_seats_for_snapshot({"num_seats": 9}), 9)
+        self.assertEqual(
+            num_seats_for_snapshot({"num_seats": 8}), 8)
+        self.assertEqual(
             num_seats_for_snapshot({"asientos": 5}), 5)
         # Sin declarar: el asiento ocupado más alto, con suelo 5.
         self.assertEqual(
             num_seats_for_snapshot({"seats": asientos(2)}), 5)
         self.assertEqual(
             num_seats_for_snapshot({"seats": asientos(7)}), 7)
-        for malo in (4, 8, "7", True):
+        self.assertEqual(
+            num_seats_for_snapshot({"seats": asientos(9)}), 9)
+        for malo in (4, 10, "9", True):
             with self.assertRaises(TableResolutionError) as ctx:
                 num_seats_for_snapshot({"num_seats": malo})
             self.assertEqual(ctx.exception.code,
@@ -466,7 +472,7 @@ class TestPromocionDobleBoard(unittest.TestCase):
 
 class TestMesasDinamicasServidor(unittest.TestCase):
     """El flujo completo por HTTP: login, primer avistamiento,
-    letras A/B/C, creación de mesa y asientos 5/6/7."""
+    letras A/B/C, creación de mesa y asientos 5..9."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -766,7 +772,7 @@ class TestMesasDinamicasServidor(unittest.TestCase):
         self.assertNotIn("table_key", payload)
         self.assertNotIn("mesa_creada", payload)
 
-    # -- asientos 5/6/7 -------------------------------------------
+    # -- asientos 5..9 -------------------------------------------
 
     def test_mano_completa_en_mesa_de_7_asientos_con_consejo(self):
         status, snap = self._post(
@@ -1254,15 +1260,23 @@ class TestMesasDinamicasServidor(unittest.TestCase):
                     if s["kind"] != "empty"]
         self.assertEqual(len(ocupados), 4)
 
-    def test_asiento_8_se_rechaza(self):
-        seats = asientos(7) + [{"seat": 8, "kind": "rival",
-                                "name": "J8", "stack": 2000.0}]
+    def test_asiento_10_se_rechaza(self):
+        seats = asientos(9) + [{"seat": 10, "kind": "rival",
+                                "name": "J10", "stack": 2000.0}]
         status, payload = self._post(
             snapshot(table=self.mesa_prueba, seats=seats,
-                     session="ses-8"), "jugador1")
+                     session="ses-10"), "jugador1")
         self.assertEqual(status, 400, payload)
         self.assertEqual(payload.get("error", {}).get("code"),
                          "SNAPSHOT_INVALIDO", payload)
+
+    def test_asiento_9_se_acepta_y_la_mesa_crece_a_9(self):
+        status, payload = self._post(
+            snapshot(table_key=559, num_seats=9, seats=asientos(9),
+                     session="ses-9"), "jugador1")
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("applied"), payload)
+        self.assertEqual(self._tabla(payload["table"])["num_seats"], 9)
 
     # -- avisos y errores de resolución ---------------------------
 

@@ -357,7 +357,7 @@ protobuf campo 1):
 
 ```json
 {"code": "SETTINGS", "gameTypes": {"options": {
-  "ALL": ["plo5", "plo6", "manual", "semiautomatic", "automatic"],
+  "ALL": ["plo5", "plo6", "holdem", "manual", "semiautomatic", "automatic"],
   "selectedGameType": "plo5",
   "selectedMode": "semiautomatic"}}}
 ```
@@ -381,17 +381,49 @@ sobrevive a la reconexión del mismo dispositivo.
 El `workMode=2` del `SCLogin` NO tiene nada que ver con
 esto: nadie en la APK lo conecta con el selector de modo.
 
+## Hold'em por el CC
+
+El camino de datos por CSPacket ya sirve mesas Hold'em, sin
+tocar la APK:
+
+- El traductor (`cc_ingest.py`) mapea `gameMode` 0/200 a la
+  variante `HOLDEM` (ver arriba): el héroe recibe 2 cartas
+  propias (`HandCardRSP` con `card1`/`card2`) y el consejo
+  sale del cerebro de Hold'em (`holdem_brain.py`), no del de
+  Omaha. El perfil de la marcha se traduce con
+  `HOLDEM_PROFILE_BY_GEAR` (BASE_C1/BASE → EQUILIBRADO,
+  SUELTO/MUY_SUELTO → AGRESIVO).
+- La fila de variantes del overlay es solo de muestra (la
+  variante la define la mesa en la que se sienta el jugador);
+  `"holdem"` está en el arreglo `ALL` del `SCSettings` para
+  que aparezca junto a `plo5`/`plo6`.
+- Las mesas Hold'em de PPPoker son de 6 o de 9 asientos: el
+  modelo de mesa acepta de 5 a 9 asientos (antes 5..7) en
+  todo el camino (tablas, sesión, snapshot, traductor CC).
+- Sin bote ni cantidad por igualar no hay decisión que
+  tomar: al inicio de la mano, si el héroe es la ciega
+  chica, el consejo devuelve no disponible («la ciega es un
+  posteo forzado, no una decisión») en lugar de pedirle al
+  motor Hold'em que decida — ese motor rechaza
+  `pot + to_call <= 0`. El posteo lo hace el juego, no el
+  cerebro; el primer consejo real llega cuando el turno
+  vuelve al héroe con bote.
+
 ## Pruebas
 
-`tests/test_cc_server.py` (13 pruebas, cliente simulado haciendo
+`tests/test_cc_server.py` (14 pruebas, cliente simulado haciendo
 de APK: handshake, ping, SCAction, reconexión, rechazo de
-codec, SCSettings tras el login, CSSettings y su eco) y
-`tests/test_cc_ingest.py` (11 pruebas: CSPacket encode -> parse
+codec, SCSettings tras el login, CSSettings y su eco — incluido
+`holdem`) y
+`tests/test_cc_ingest.py` (15 pruebas: CSPacket encode -> parse
 -> traducido -> aplicado; el mock del laboratorio da 11 eventos
 con seq 1..11; una mano PLO5 completa por el camino interno
 crea la mesa con huella «101», asigna la letra A a jugador1 y
-produce SCAction; paquete malformado y JSON desconocido no
-tumban nada; sin mapa de cartas, `hero_cards`/`board` quedan
+produce SCAction; **una mano Hold'em completa (21 eventos) por
+el mismo camino, con consejo del motor Hold'em, y el arranque
+de una mano Hold'em en mesa de 9 asientos (huella «103») con
+consejo al volver el turno al héroe**; paquete malformado y JSON
+desconocido no tumban nada; sin mapa de cartas, `hero_cards`/`board` quedan
 pendientes y el resto aplica; un CSPacket malformado no cierra
 la conexión CC del puente real) y
 `tests/test_cc_wiring.py` (4 pruebas del enganche
@@ -401,7 +433,7 @@ feed -> CC con dobles falsos). Correr:
 python3 -m unittest discover -s tests
 ```
 
-La suite completa está en 95 pruebas en verde.
+La suite completa está en 101 pruebas en verde.
 
 ## Límites declarados
 

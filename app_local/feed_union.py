@@ -250,7 +250,7 @@ def snapshot_is_roster_growth(old_fingerprint: str, event: dict) -> bool:
     pública ya aplicada: un cambio de elenco, no una mala lectura
     (regla v2.13, decisión del Ingeniero 2026-12-01).
 
-    La mesa se define por su nº de ASIENTOS físicos (5/6/7), no por
+    La mesa se define por su nº de ASIENTOS físicos (5..9), no por
     cuántos jugadores hay sentados: un jugador puede llegar el
     primero y esperar a que lleguen más, y los demás se sientan
     después. Cuando el snapshot posterior trae más asientos, la
@@ -570,7 +570,13 @@ class UnionTableState:
         self.streams: dict[str, StreamState] = {}
         #: Sesión y héroe de la PRIMERA pantalla: la sesión canónica
         #: con la que la unión habla con el receptor de siempre.
+        #: La pantalla primaria es sesión + source_screen: dos
+        #: pantallas del equipo pueden compartir la sesión (la
+        #: misma mesa, dos héroes), así que la sesión sola no
+        #: identifica a la primaria (un cambio de asiento solo lo
+        #: declara la pantalla primaria misma).
         self.primary_session: str | None = None
+        self.primary_source_screen: str | None = None
         self.primary_hero_seat: int | None = None
         #: Cartas privadas fusionadas, por asiento (la unión de lo
         #: que cada pantalla declaró de SU héroe).
@@ -604,6 +610,7 @@ class UnionTableState:
             self.streams[key] = found
             if self.primary_session is None:
                 self.primary_session = session
+                self.primary_source_screen = source_screen
         return found
 
     def team_seats(self) -> list[int]:
@@ -635,6 +642,7 @@ class UnionTableState:
         return {
             "active": self.active,
             "primary_session": self.primary_session,
+            "primary_source_screen": self.primary_source_screen,
             "primary_hero_seat": self.primary_hero_seat,
             "streams": [s.status() for s in self.streams.values()],
             "team_seats": self.team_seats(),

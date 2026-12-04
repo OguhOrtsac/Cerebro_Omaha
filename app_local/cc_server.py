@@ -162,7 +162,14 @@ def screen_amount(amount: float, decision: dict) -> float | None:
     decimales (sin redondeo, el float deja «0.28000000000000002»).
     SOLO presentación: el ``amount`` de ejecución no se toca.
     Sin factor ni cantidad de pantalla, o con amount 0, None:
-    el mensaje cae a las fichas del tráfico (o a la acción sola)."""
+    el mensaje cae a las fichas del tráfico (o a la acción sola).
+
+    El redondeo es DECIMAL exacto (no float): 15 fichas x 0.035
+    son 0.525 y la pantalla muestra 0.52 (redondeo mitad-par
+    sobre el decimal exacto); con float, 15*0.035 da
+    0.52500000000000002 y redondea a 0.53, que NO es lo que
+    muestra la pantalla (vivo 2026-12-04, mesa 14: CALL 15 ->
+    «CALL 0.52», CALL 22 -> «CALL 0.77»)."""
     if not isinstance(decision, dict):
         return None
     shown = decision.get("display_amount")
@@ -181,7 +188,13 @@ def screen_amount(amount: float, decision: dict) -> float | None:
         return None
     if factor <= 0 or not amount:
         return None
-    return round(float(amount) * factor, 2)
+    try:
+        from decimal import Decimal, ROUND_HALF_EVEN
+        shown = (Decimal(str(amount)) * Decimal(str(factor))).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_EVEN)
+        return float(shown)
+    except Exception:
+        return round(float(amount) * factor, 2)
 
 
 def decision_delay_ms(action: str,
@@ -361,8 +374,8 @@ DEFAULT_SETTINGS = {
     "code": "SETTINGS",
     "gameTypes": {
         "options": {
-            "ALL": ["plo5", "plo6", "manual", "semiautomatic",
-                    "automatic"],
+            "ALL": ["plo5", "plo6", "holdem", "manual",
+                    "semiautomatic", "automatic"],
             "selectedGameType": "plo5",
             "selectedMode": "semiautomatic",
         },
@@ -818,16 +831,24 @@ class CCBridge:
                         else decision_delay_ms(action))
         return self.send_action(
             device_key, action, amount,
-            delay_ms=delay_ms, subtype=subtype, message=message)
+            delay_ms=delay_ms, subtype=subtype, message=message,
+            display_factor=decision.get("display_factor"),
+            display_amount=decision.get("display_amount"))
 
     def send_action(self, device_key: str, action: str,
                     amount: float, *, delay_ms: int = 0,
                     subtype: int = 0, message: str = "",
-                    arguments: str = "") -> bool:
+                    arguments: str = "",
+                    display_factor: float | None = None,
+                    display_amount: float | None = None) -> bool:
         """SCAction crudo a un APK conectado. False si ese
         dispositivo no tiene conexión CC viva. El campo
         deviceId del mensaje sigue siendo el usuario del panel
-        (es el deviceId de la config de la APK)."""
+        (es el deviceId de la config de la APK). El ``message``
+        que se ve en pantalla: si no viene, se construye en
+        unidad de pantalla cuando hay factor (o cantidad ya
+        convertida); sin factor, en fichas del tráfico (el
+        ``amount`` de ejecución no cambia nunca)."""
         with self._lock:
             info = self._clients.get(str(device_key))
             if info is None:
@@ -835,9 +856,19 @@ class CCBridge:
             conn = info["conn"]
             clock = info["lock"]
             usuario = info.get("usuario") or str(device_key)
+        if not message:
+            shown = screen_amount(
+                amount, {"display_factor": display_factor,
+                         "display_amount": display_amount})
+            if shown is not None:
+                message = f"{action} {shown:g}"
+            elif amount:
+                message = f"{action} {amount:g}"
+            else:
+                message = action
         data = encode_scaction(
             action=action, amount=amount, delay_ms=delay_ms,
-            subtype=subtype, message=message or f"{action} {amount:g}",
+            subtype=subtype, message=message,
             arguments=arguments, device_id=str(usuario))
         try:
             with clock:
@@ -896,6 +927,20 @@ class CCBridge:
         clave = ""
         usuario = ""
         lock = threading.Lock()
+        # Timeout de envío (2026-12-04, cuelgue al ver mesa en el
+        # panel): el socket CC es bloqueante y sin timeout; un
+        # cliente que deja de leer atasca ``sendall`` para siempre
+        # y ese hilo deja colgado _LOCK (y con él, la ingesta, el
+        # consejo y /salud). Con SO_SNDTIMEO el envío a un cliente
+        # parado falla en segundos y se le da de baja (send_action
+        # lo recoge como OSError). Solo el envío: la lectura sigue
+        # bloqueante (el hilo espera el siguiente paquete).
+        try:
+            conn.setsockopt(
+                socket.SOL_SOCKET, socket.SO_SNDTIMEO,
+                struct.pack("ll", 5, 0))
+        except OSError:
+            pass
         try:
             while True:
                 pkg_type, data = read_package(conn)

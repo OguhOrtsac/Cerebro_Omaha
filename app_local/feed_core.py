@@ -212,6 +212,8 @@ _POSITION_TABLE = {
     5: ("BTN", "SB", "BB", "UTG", "CO"),
     6: ("BTN", "SB", "BB", "UTG", "MP", "CO"),
     7: ("BTN", "SB", "BB", "UTG", "MP", "HJ", "CO"),
+    8: ("BTN", "SB", "BB", "UTG", "UTG+1", "MP", "HJ", "CO"),
+    9: ("BTN", "SB", "BB", "UTG", "UTG+1", "MP", "MP+1", "HJ", "CO"),
 }
 
 
@@ -406,6 +408,23 @@ class _TableFeed:
         #: etiqueta declarada contra el patrón observado (alarma,
         #: nunca bloqueo — petición de tipos, punto 6).
         self.pattern_check: dict | None = None
+        #: Último consejo calculado y disponible para el héroe
+        #: (mano 20, mesa 14, 2026-12-04): {hand_id, street, seat,
+        #: action, amount} — la referencia contra la que se
+        #: detecta si el héroe jugó distinto al consejo
+        #: (desviación). Se actualiza en ``_advice_if_hero_turn``
+        #: y ``_advice_for_stream`` cada vez que hay consejo
+        #: disponible; son los valores ya recortados (los que
+        #: viajan a la APK).
+        self.last_advice: dict | None = None
+        #: Desviaciones del héroe respecto al consejo en la sesión
+        #: (mano 20, mesa 14, 2026-12-04): lista de {hand_id,
+        #: street, seat, consejo, real} — el héroe jugó distinto
+        #: a lo aconsejado («este era el consejo y tú hiciste
+        #: esto», como la APK vieja). Se anota en la bitácora
+        #: (note "desviacion") y se expone en status() para el
+        #: panel; no bloquea nada, es solo un registro.
+        self.deviations: list[dict] = []
         self.accepted = 0
         self.rejected = 0
         self.duplicates = 0
@@ -476,6 +495,9 @@ class _TableFeed:
             "tournament": self.tournament,
             "players": {str(s): dict(p) for s, p in self.players.items()},
             "pattern_check": self.pattern_check,
+            "last_advice": dict(self.last_advice)
+            if self.last_advice else None,
+            "deviations": [dict(d) for d in self.deviations],
             "hero_cards_known": bool(self.hero_cards),
             "board": list(self.board),
             "boards": boards,
@@ -607,7 +629,7 @@ class FeedHub:
 
     def __init__(self, *, get_table, get_session, reset_session, get_photo,
                  bump=None, reseat=None, set_stacks=None,
-                 set_big_blind=None, grow_table=None,
+                 set_big_blind=None, grow_table=None, seat_one=None,
                  config_path=None, advice_sims: int = 300,
                  log_path=None, historial_path=None, hand_recorder=None,
                  gear_store=None, set_variant=None) -> None:
@@ -627,9 +649,16 @@ class FeedHub:
         self._set_big_blind_cb = set_big_blind
         # Crecimiento de mesa (v2.13): sin este cable, un snapshot
         # con un asiento más alto que los de la mesa se rechaza;
-        # con él, la mesa CRECE hasta ese asiento (5..7) antes de
+        # con él, la mesa CRECE hasta ese asiento (5..9) antes de
         # aplicar el snapshot.
         self._grow_table_cb = grow_table
+        # Sentar UN asiento nuevo corroborado (vivo 2026-12-04, mesa
+        # 13/14): sin este cable, la admisión es solo en memoria (la
+        # sesión): la mano sigue, y el próximo snapshot fija el
+        # roster del almacén. Con él, el asiento queda sentado en el
+        # almacén como rival, con el stack mínimo que la acción
+        # prueba (ver _admitir_asiento_nuevo).
+        self._seat_one_cb = seat_one
         # Promoción a doble board (v2.14): sin este cable, un
         # snapshot que declara la variante _DB de una mesa sencilla
         # se rechaza como siempre (SNAPSHOT_INVALIDO); con él, la
@@ -917,12 +946,41 @@ class FeedHub:
             return None
         if feed is None:
             return None
+        return self._factor_pantalla(feed)
+
+    @staticmethod
+    def _factor_pantalla(feed) -> float | None:
+        """Factor de presentación de la mesa (unidad de pantalla
+        por ficha del tráfico).
+
+        Primero el declarado por el snapshot/eventos; si la mesa
+        no lo declaró (vivo 2026-12-04, mesa 14 PLO6_DB: el
+        snapshot por indicios nació antes del primer RoundHint y
+        el factor quedó en None, así que el overlay mostraba
+        «CALL 15» en fichas de tráfico), el de su formato y
+        variante: torneo 0.01; cash sencillo (PLO5/PLO6) 0.035;
+        cash doble board (PLO6_DB) 0.03 — el factor del doble
+        board es (blind/100)/sb = (3/100)/1 = 0.03, y Hugo lo
+        confirmó en vivo 2026-12-04: el consejo de 96 tiene que
+        decir 2.88, no 3.36. Sin formato conocido, None: el
+        mensaje cae a las fichas del tráfico, nunca se rompe
+        el envío."""
         factor = feed.declared.get("display_factor")
         if isinstance(factor, bool) \
                 or not isinstance(factor, (int, float)) \
                 or float(factor) <= 0:
-            return None
-        return float(factor)
+            factor = None
+        else:
+            return float(factor)
+        if feed.declared.get("tournament") is not None \
+                or feed.declared.get("format") == "torneo":
+            return 0.01
+        if feed.declared.get("format") == "cash":
+            variant = str(feed.declared.get("variant") or "").upper()
+            if "_DB" in variant:
+                return 0.03
+            return 0.035
+        return None
 
     def _anotar_factor_pantalla(self, table_id: int,
                                 event: dict) -> None:
@@ -942,15 +1000,30 @@ class FeedHub:
         if feed.declared.get("display_factor") is None:
             feed.declared["display_factor"] = float(factor)
 
+    @staticmethod
+    def _redondeo_pantalla(amount, factor) -> float:
+        """Cantidad en unidad de pantalla, redondeada a 2 decimales
+        con aritmética DECIMAL exacta (mitad-par): 15 x 0.035 son
+        0.525 y la pantalla muestra 0.52; con float, 15*0.035 da
+        0.52500000000000002 y redondea a 0.53 (vivo 2026-12-04,
+        mesa 14). El mismo redondeo que ``cc_server.screen_amount``."""
+        try:
+            from decimal import Decimal, ROUND_HALF_EVEN
+            return float(
+                (Decimal(str(amount)) * Decimal(str(factor))).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_EVEN))
+        except Exception:
+            return round(float(amount) * float(factor), 2)
+
     def _display_pot(self, feed, snap) -> float | None:
         """Pozo en unidad de pantalla (2.1, no 60), si la mesa
         tiene el factor. El pozo interno sigue en fichas del
         tráfico; hacia afuera va convertido."""
-        factor = feed.declared.get("display_factor")
+        factor = self._factor_pantalla(feed)
         if factor is None:
             return None
         try:
-            return round(float(snap["pot_total"]) * float(factor), 2)
+            return self._redondeo_pantalla(snap["pot_total"], factor)
         except (TypeError, ValueError):
             return None
 
@@ -961,7 +1034,7 @@ class FeedHub:
         la mesa tiene el factor: el puente CC muestra la cantidad
         en pantalla y ejecuta en fichas del tráfico. Sin factor,
         el dict sale tal cual (el mensaje cae a las fichas)."""
-        factor = feed.declared.get("display_factor")
+        factor = FeedHub._factor_pantalla(feed)
         if factor is None:
             return decision
         out = dict(decision)
@@ -969,8 +1042,8 @@ class FeedHub:
         amount = out.get("amount")
         if isinstance(amount, (int, float)) \
                 and not isinstance(amount, bool) and amount:
-            out["display_amount"] = round(
-                float(amount) * float(factor), 2)
+            out["display_amount"] = FeedHub._redondeo_pantalla(
+                amount, factor)
         return out
 
     def _feed(self, table_id: int) -> _TableFeed:
@@ -1616,6 +1689,35 @@ class FeedHub:
         stream.hero_seat = heroes[0]
         if union.primary_hero_seat is None:
             union.primary_hero_seat = stream.hero_seat
+        # Cambio de asiento del héroe (2026-12-04, torneo mesa 12,
+        # jugador1): el héroe pasa del asiento 2 al 6 (balanceo del
+        # torneo / cambio de mesa con el mismo roomid) y el cerebro
+        # se quedaba sin sus cartas mano tras mano
+        # (CARTAS_HEROE_AUSENTES): el ``primary_hero_seat`` se fijaba
+        # una sola vez y nunca se actualizaba, así que las cartas
+        # del asiento nuevo no entraban en ``feed.hero_cards``
+        # (``_merge_cards_into_feed`` solo las pone si el asiento
+        # es el primario) y el snapshot con el elenco nuevo se
+        # rechazaba como discrepancia (el reemplazo exige mayoría
+        # y aquí solo se movió el héroe). La pantalla primaria es
+        # la autoridad de SU asiento: si su «yo» cambió de asiento,
+        # es un cambio de asiento, no una discrepancia.
+        old_hero_seat = union.primary_hero_seat
+        hero_moved = (
+            old_hero_seat is not None
+            and stream.session == union.primary_session
+            and stream.source_screen == union.primary_source_screen
+            and stream.hero_seat != old_hero_seat)
+        if hero_moved:
+            # El héroe primario se movió: el asiento nuevo es el
+            # primario desde ahora, para que sus cartas (del
+            # snapshot o del hero_cards que sigue) entren en
+            # ``feed.hero_cards`` y el consejo vuelva en esta mano
+            # o en la siguiente, sin reinicio. Las cartas viejas
+            # del asiento anterior no valen para el nuevo.
+            union.primary_hero_seat = stream.hero_seat
+            feed.hero_cards = []
+            union.merged_cards.pop(old_hero_seat, None)
         # Cartas privadas que ESTA pantalla declara de su héroe en
         # la mano del snapshot: se fusionan (son su verdad privada).
         merged_new: dict[int, list[str]] = {}
@@ -1656,6 +1758,8 @@ class FeedHub:
         level_up_pending = False
         replacement = False
         replacement_pending = False
+        reseat = False
+        reseat_pending = False
         if union.snapshot_fingerprint is None:
             apply_it = True
         elif fp == union.snapshot_fingerprint:
@@ -1740,6 +1844,21 @@ class FeedHub:
             else:
                 replacement_pending = True
                 discrepancy = True
+        elif hero_moved:
+            # Cambio de asiento del héroe (2026-12-04, mesa 12):
+            # el héroe primario se movió de asiento (el resto del
+            # elenco casi no cambió, así que ni crecer/encoger ni
+            # reemplazo lo cubren y caía en discrepancia). Se aplica
+            # y la mesa mueve al héroe; el mismo guarda que
+            # crecer/encoger: si la mano está en curso, el cambio
+            # espera al próximo snapshot entre manos.
+            if feed.phase != "hand" \
+                    or feed.last_seq == union.last_snapshot_apply_seq:
+                apply_it = True
+                reseat = True
+            else:
+                reseat_pending = True
+                discrepancy = True
         else:
             discrepancy = True
         if apply_it:
@@ -1762,6 +1881,8 @@ class FeedHub:
                 detail["level_up"] = True
             if replacement:
                 detail["roster_replacement"] = True
+            if reseat:
+                detail["hero_reseat"] = True
             return {"applied": True, "detail": detail}
         union.merged_cards.update(merged_new)
         for seat, cards in merged_new.items():
@@ -1793,6 +1914,12 @@ class FeedHub:
                            "está en curso: NO se aplicó para no "
                            "rebobinarla; se aplicará con el próximo "
                            "snapshot entre manos.")
+            elif reseat_pending:
+                message = ("El snapshot mueve al héroe de asiento "
+                           "(cambio de asiento), pero la mano está "
+                           "en curso: NO se aplicó para no "
+                           "rebobinarla; se aplicará con el próximo "
+                           "snapshot entre manos.")
             else:
                 message = ("La parte pública del snapshot de esta "
                            "pantalla no coincide con la ya aplicada "
@@ -1810,6 +1937,10 @@ class FeedHub:
                 extra["roster_shrink_pending"] = True
             if level_up_pending:
                 extra["level_up_pending"] = True
+            if replacement_pending:
+                extra["roster_replacement_pending"] = True
+            if reseat_pending:
+                extra["hero_reseat_pending"] = True
         else:
             extra["union_confirmed"] = True
         return extra
@@ -2106,6 +2237,28 @@ class FeedHub:
             extra["union_discrepancy"] = True
         return extra
 
+    def _record_last_advice(self, table_id: int, result: dict) -> None:
+        """Guarda el último consejo disponible como referencia para
+        la detección de desviación (mano 20, mesa 14, 2026-12-04):
+        el consejo que el héroe vio, contra el que se compara su
+        acción real en ``_ev_action``. Solo se guarda cuando hay
+        consejo disponible; son los valores ya recortados (los que
+        viajan a la APK)."""
+        if not isinstance(result, dict) or not result.get("available"):
+            return
+        decision = result.get("decision") or {}
+        action = decision.get("action")
+        if action is None:
+            return
+        feed = self._feed(int(table_id))
+        feed.last_advice = {
+            "hand_id": feed.hand_id,
+            "street": result.get("street"),
+            "seat": result.get("seat"),
+            "action": str(action).upper(),
+            "amount": _money(decision.get("amount") or 0.0),
+        }
+
     def _advice_for_stream(self, table_id: int, stream):
         """El consejo del héroe de UNA pantalla de la unión (el de
         SU asiento), o None si no es su turno o no hay consejo."""
@@ -2116,7 +2269,10 @@ class FeedHub:
                                  hero_seat=stream.hero_seat)
         except Exception:
             return None
-        return result if result.get("available") else None
+        if result.get("available"):
+            self._record_last_advice(table_id, result)
+            return result
+        return None
 
     # ------------------------------------------------------------------
     # validaciones comunes
@@ -2403,13 +2559,13 @@ class FeedHub:
         # Asientos de ESTA mesa (v2.13): el máximo lo manda la
         # mesa, no el 6 fijo de siempre. Si el snapshot trae un
         # asiento más alto que los de la mesa, la mesa CRECE
-        # hasta él (5..7) antes de validar: la mesa de la sala
+        # hasta él (5..9) antes de validar: la mesa de la sala
         # era más grande de lo que el primer avistamiento vio.
         # Lo mismo vale para la capacidad DECLARADA (num_seats):
         # el snapshot dice cuántos lugares hay aunque el asiento
-        # nuevo aún esté vacío. Un asiento mayor de 7 es un
+        # nuevo aún esté vacío. Un asiento mayor de 9 es un
         # snapshot inválido; un num_seats declarado fuera de
-        # 5..7 se ignora (el elenco sigue mandando).
+        # 5..9 se ignora (el elenco sigue mandando).
         from plo6_engine.tables import (MAX_SEATS_PER_TABLE,
                                         MIN_SEATS_PER_TABLE)
         table_max = int(table.get("num_seats") or 6)
@@ -2779,6 +2935,78 @@ class FeedHub:
                 "Los stacks del snapshot difieren de los de la mesa y "
                 "este receptor no puede ajustarlos.")
         self._set_stacks_cb(table_id, changed)
+
+    @staticmethod
+    def _stack_minimo_para_accion(session, action, amount) -> float:
+        """Stack mínimo que la acción prueba para un asiento nuevo.
+
+        El asiento admitido entra con lo justo para que SU acción
+        sea válida; si después actúa más, la resincronización de
+        stack de ``_ev_action`` lo repone (el tráfico vivo manda).
+        «post»/«bet»/«raise» traen el monto en el evento; «call»
+        sin monto iguala la apuesta vigente (su street_bet es 0);
+        «check»/«fold» no necesitan fichas.
+        """
+        if action == "post" or action in ("bet", "raise"):
+            return _money(amount) if _es_numero(amount) else 0.0
+        if action == "call":
+            if _es_numero(amount):
+                return _money(amount)
+            return _money(max(0.0, session.current_bet))
+        return 0.0
+
+    def _admitir_asiento_nuevo(self, table_id: int, table: dict,
+                               feed: _TableFeed, seat,
+                               stack_minimo: float):
+        """Admite un asiento NUEVO corroborado en el roster y en la
+        sesión. Devuelve la lista de ocupados actualizada, o None si
+        el asiento no se puede admitir (fuera de rango o mal formado:
+        entonces el rechazo ASIENTO_INVALIDO de siempre sigue).
+
+        Vivo 2026-12-04, mesa 13 (PLO5 cash, jugador3) y mesa 14
+        (PLO6_DB, jugador2): un jugador se sienta en un asiento
+        vacío y ya está jugando la mano en curso, pero el roster del
+        cerebro no lo trae — el snapshot que lo añade llega entre
+        manos o no llega a tiempo. Sus acciones se rechazaban
+        ASIENTO_INVALIDO y el hand_end con él de ganador se
+        rechazaba («El ganador 4 no está sentado en la mesa») y la
+        mano se abandonaba (CIERRE_FORZADO); la mano siguiente
+        también se desincronizaba. La acción (o el cierre) ES la
+        corroboración de que el asiento está ocupado: se admite sin
+        resetear la sesión ni tocar bote, calle, apuestas ni a los
+        demás asientos. El stack es el mínimo que la acción prueba;
+        el próximo snapshot/resync desde start_info lo corrige. La
+        admisión es idempotente: si el asiento ya está en el roster
+        o en la sesión, no se duplica. Sin el cable de sentar
+        (``seat_one``), la admisión es solo en memoria (la sesión):
+        la mano sigue, y el próximo snapshot fija el roster del
+        almacén.
+        """
+        num_seats = int(table.get("num_seats") or 6)
+        if isinstance(seat, bool) or not isinstance(seat, int) \
+                or not 1 <= seat <= num_seats:
+            return None
+        session = self._get_session(table)
+        occupied = [s["seat"] for s in table["seats"]
+                    if s["kind"] != "empty"]
+        nombre = "seat%s" % seat
+        minimo = _money(stack_minimo) if _es_numero(stack_minimo) else 0.0
+        if seat not in occupied and self._seat_one_cb is not None:
+            try:
+                self._seat_one_cb(table_id, seat, "rival", nombre, minimo)
+            except Exception:
+                # El almacén no lo sentó (p. ej. ya ocupado ahí):
+                # la admisión en memoria sigue valiendo para la mano.
+                pass
+        try:
+            session.add_seat(seat, "rival", nombre, minimo)
+        except TableSessionError:
+            # Ya estaba en la sesión: la admisión es idempotente.
+            pass
+        feed.note("asiento_nuevo_admitido", {
+            "asiento": seat, "stack_minimo": minimo, "mesa": table_id})
+        return [s["seat"] for s in session.snapshot()["seats"]
+                if s["kind"] != "empty"]
 
     def _force_close_hand(self, table_id: int, table: dict,
                           feed: _TableFeed, *, reason: str,
@@ -3231,6 +3459,62 @@ class FeedHub:
             detail["board2_so_far"] = list(feed.boards[1])
         return detail
 
+    def _detectar_desviacion(self, table_id: int, feed: _TableFeed,
+                             session, seat: int, out: dict) -> dict | None:
+        """Compara la acción real del héroe con el último consejo.
+
+        Mano 20, mesa 14 (2026-12-04): el cerebro dijo CHECK en
+        el turn y el héroe apostó 32 — eso es una desviación
+        («este era el consejo y tú hiciste esto», como la APK
+        vieja). Se registra en la bitácora (note "desviacion") y
+        en ``feed.deviations`` para que el panel/overlay la
+        muestre. No bloquea nada: es solo un registro.
+
+        Solo se compara si hay un último consejo para ESTA mano,
+        ESTA calle y ESE asiento (el consejo que el héroe vio).
+        Los posteos son forzados, no decisiones: no se comparan.
+        La acción se normaliza (BET/RAISE del consejo son la
+        misma «agresiva» que el «raise» de la sesión); el monto
+        comparado es lo que el héroe AÑADE — el consejo trae «a
+        añadir» y la acción real también (``out["amount"]`` es lo
+        añadido: en bet/raise el TOTAL menos lo que ya llevaba,
+        en call lo que iguala, en check/fold 0).
+        """
+        last = feed.last_advice
+        if not last:
+            return None
+        if last.get("hand_id") != feed.hand_id:
+            return None
+        if last.get("seat") != seat:
+            return None
+        street = STREET_NAMES[session.street_index]
+        if last.get("street") != street:
+            return None
+        consejo_accion = str(last.get("action") or "").upper()
+        real_accion = str(out.get("action") or "").upper()
+        # Normalizar: BET y RAISE del consejo son la misma
+        # «agresiva» que el «raise» de la sesión (la sesión no
+        # distingue primera apuesta de subida).
+        def _norm(a):
+            return "RAISE" if a in ("BET", "RAISE") else a
+        consejo_n = _norm(consejo_accion)
+        real_n = _norm(real_accion)
+        consejo_monto = _money(last.get("amount") or 0.0)
+        real_monto = _money(out.get("amount") or 0.0)
+        if consejo_n == real_n and consejo_monto == real_monto:
+            return None
+        desviacion = {
+            "hand_id": feed.hand_id,
+            "street": street,
+            "seat": seat,
+            "consejo": {"action": consejo_accion,
+                        "amount": consejo_monto},
+            "real": {"action": real_accion, "amount": real_monto},
+        }
+        feed.deviations.append(desviacion)
+        feed.note("desviacion", dict(desviacion))
+        return desviacion
+
     def _ev_action(self, table_id: int, table: dict, feed: _TableFeed,
                    event: dict) -> dict:
         self._require_hand(feed, event)
@@ -3244,6 +3528,22 @@ class FeedHub:
                 status=409)
         seat = event.get("seat")
         occupied = [s["seat"] for s in table["seats"] if s["kind"] != "empty"]
+        admitido_nuevo = False
+        if isinstance(seat, bool) or not isinstance(seat, int) \
+                or seat not in occupied:
+            # Asiento nuevo corroborado (vivo 2026-12-04, mesa 13/14):
+            # un jugador se sentó en un asiento vacío y ya está
+            # actuando en la mano en curso, pero el roster no lo trae.
+            # La acción ES la corroboración: se admite (sin resetear
+            # la sesión) y se sigue. Un asiento fuera de rango o mal
+            # formado sigue rechazándose como siempre.
+            admitidos = self._admitir_asiento_nuevo(
+                table_id, table, feed, seat,
+                self._stack_minimo_para_accion(
+                    session, event.get("action"), event.get("amount")))
+            if admitidos is not None:
+                occupied = admitidos
+                admitido_nuevo = True
         if isinstance(seat, bool) or not isinstance(seat, int) \
                 or seat not in occupied:
             raise FeedError(
@@ -3282,22 +3582,72 @@ class FeedHub:
         # resincronizar. Solo se resincroniza cuando la acción
         # podría ser válida (bet/raise, call con algo que igualar,
         # fold, check sin apuesta enfrente).
-        resync = False
+        # Un asiento recién admitido (vivo 2026-12-04, mesa 13
+        # mano 52): el roster no lo traía, así que el bote está
+        # corto (sus apuestas no se contaron) y su subida real
+        # supera el máximo pot-limit del bote falso. La admisión
+        # ES evidencia de desync: se marca resync para que la
+        # subida se acepte y el bote se reconstruya con ella, en
+        # vez de rechazarla como SUBIDA_ILEGAL y trabar la mano.
+        resync = admitido_nuevo
         if session.turn_seat is not None and seat != session.turn_seat \
                 and action != "post":
             limits_ahora = session.legal_limits(seat)
             if (action == "call" and limits_ahora["to_call"] <= 0) \
                     or (action == "check"
                         and limits_ahora["to_call"] > 0):
-                raise FeedError(
-                    "FUERA_DE_TURNO",
-                    f"Actúa el asiento {session.turn_seat} y el evento "
-                    f"trae al {seat}: las acciones llegan en el orden de "
-                    "la mesa, una por turno (las ciegas también, en su "
-                    "turno de posteo).",
-                    status=409)
-            resync = True
-            session.turn_seat = seat
+                # Resincronización de la acción del HÉROE (vivo
+                # 2026-12-04, mesa 12 mano 689): el turno se quedó
+                # atorado en otro asiento (una acción previa se
+                # perdió) y la acción del héroe se rechaza en
+                # cadena como FUERA_DE_TURNO, así que el cerebro
+                # deja de aconsejar aunque tenga cartas y board.
+                # La acción del héroe ES la verdad: en el juego
+                # real solo puede actuar en su turno, así que si
+                # el héroe pasa es que no hay nada que igualar
+                # (la apuesta vigente del cerebro está rancia) y
+                # si iguala es que sí hay algo que igualar (la
+                # apuesta vigente está corta). Se resincroniza la
+                # apuesta vigente a lo que la acción del héroe
+                # prueba y se acepta, en vez de quedarse atorado.
+                # Un rival fuera de turno sigue rechazándose como
+                # siempre: su acción no es autoridad de turno.
+                if seat == hero and action == "check":
+                    turno_antes = session.turn_seat
+                    resync = True
+                    session.current_bet = _money(
+                        snap_seat["street_bet"])
+                    session.turn_seat = seat
+                    feed.note("turno_resincronizado_heroe",
+                              {"seat": seat, "action": action,
+                               "turno_antes": turno_antes,
+                               "to_call_antes":
+                                   limits_ahora["to_call"]})
+                elif seat == hero and action == "call" \
+                        and _es_numero(event.get("amount")) \
+                        and float(event.get("amount")) > 0:
+                    turno_antes = session.turn_seat
+                    resync = True
+                    session.current_bet = _money(
+                        snap_seat["street_bet"]
+                        + float(event.get("amount")))
+                    session.turn_seat = seat
+                    feed.note("turno_resincronizado_heroe",
+                              {"seat": seat, "action": action,
+                               "turno_antes": turno_antes,
+                               "to_call_antes":
+                                   limits_ahora["to_call"]})
+                else:
+                    raise FeedError(
+                        "FUERA_DE_TURNO",
+                        f"Actúa el asiento {session.turn_seat} y el evento "
+                        f"trae al {seat}: las acciones llegan en el orden de "
+                        "la mesa, una por turno (las ciegas también, en su "
+                        "turno de posteo).",
+                        status=409)
+            else:
+                resync = True
+                session.turn_seat = seat
         if seat == hero and not feed.hero_cards \
                 and action != "post":
             # Un posteo no es una decisión: no necesita las cartas
@@ -3461,6 +3811,16 @@ class FeedHub:
             # desfasado). Queda marcado para que la bitácora y el
             # diagnóstico lo vean.
             out["resync"] = True
+        # Desviación (mano 20, mesa 14, 2026-12-04): si el héroe
+        # jugó distinto al último consejo que vio, se registra
+        # (bitácora + feed.deviations) y se expone en el detalle
+        # para el panel/overlay. Los posteos son forzados, no
+        # decisiones: no se comparan.
+        if seat == hero and action != "post":
+            desviacion = self._detectar_desviacion(
+                table_id, feed, session, seat, out)
+            if desviacion is not None:
+                out["desviacion"] = desviacion
         return out
 
     def _ev_seat_left(self, table_id: int, table: dict, feed: _TableFeed,
@@ -3535,6 +3895,19 @@ class FeedHub:
                         if s["kind"] != "empty"]
             snap = {s["seat"]: s for s in session.snapshot()["seats"]}
             for w in winners:
+                if w not in occupied:
+                    # Ganador nuevo corroborado (vivo 2026-12-04, mesa
+                    # 13): el ganador se sentó en un asiento vacío y
+                    # jugó la mano, pero el roster no lo trae. El
+                    # cierre ES la corroboración: se admite y se
+                    # otorga el bote normal, no se cierra a la fuerza.
+                    # Un ganador fuera de rango sigue siendo inválido.
+                    admitidos = self._admitir_asiento_nuevo(
+                        table_id, table, feed, w, 0.0)
+                    if admitidos is not None:
+                        occupied = admitidos
+                        snap = {s["seat"]: s
+                                for s in session.snapshot()["seats"]}
                 if w not in occupied:
                     problema = (f"El ganador {w} no está sentado "
                                 "en la mesa.")
@@ -4007,6 +4380,18 @@ class FeedHub:
         asiento se traduce a su perfil con
         HOLDEM_PROFILE_BY_GEAR (declarado sin medir).
         """
+        # Sin bote ni cantidad por igualar no hay decisión que
+        # tomar: es el posteo forzado de la ciega (el héroe es la
+        # ciega chica y aún no se ha posteado nada). El motor
+        # Hold'em lo rechaza (pot + to_call <= 0) y el consejo
+        # no se finge: se devuelve no disponible y el posteo lo
+        # hace el juego, no el cerebro.
+        if float(snap["pot_total"]) <= 0 \
+                and float(limits["to_call"]) <= 0:
+            return {"available": False,
+                    "note": "Aún no hay bote ni cantidad por igualar: "
+                            "la ciega es un posteo forzado, no una "
+                            "decisión."}
         from plo6_engine.holdem_brain import (
             HoldemDecisionState,
             decide_holdem,
@@ -4327,4 +4712,7 @@ class FeedHub:
             result = self.advice(table_id)
         except Exception:
             return None
-        return result if result.get("available") else None
+        if result.get("available"):
+            self._record_last_advice(table_id, result)
+            return result
+        return None

@@ -72,7 +72,7 @@ siempre con mesas precreadas sigue funcionando):
 |---|---|
 | `table_key` | La huella: el roomid (entero `101`, texto `"101"` u objeto `{"roomid": 101}`). Un `clubid` que venga en el objeto se ignora. Alias: `huella`. También vale el campo suelto `roomid`. |
 | `tid` | Opcional: el `tid` de `TableStatus`, comprobación en vivo. Si difiere del roomid, aviso `TID_NO_COINCIDE` en la respuesta (sin tumbar el evento). |
-| `num_seats` | Opcional: nº de asientos físicos de la mesa (5, 6 o 7). Si no viene, se infiere del asiento ocupado más alto, con suelo 5. |
+| `num_seats` | Opcional: nº de asientos físicos de la mesa (de 5 a 9). Si no viene, se infiere del asiento ocupado más alto, con suelo 5. |
 
 El primer snapshot de una mesa nueva DEBE traer variante y
 ciega grande (son los datos con los que nace la mesa); sin
@@ -93,15 +93,16 @@ Además de lo de siempre (`ok`, `applied`, `table`, `state`,
 El nº de mesa del programa (`table`) es el que el alimentador
 usa en los eventos siguientes de esa mano, como siempre.
 
-## Mesas de 5, 6 y 7 asientos
+## Mesas de 5 a 9 asientos
 
-Cada mesa lleva su `num_seats` (5, 6 o 7) y su `huella` (o
+Cada mesa lleva su `num_seats` (de 5 a 9) y su `huella` (o
 `null` en las creadas a mano). Las posiciones del héroe para 7
-jugadores son BTN, SB, BB, UTG, MP, HJ, CO. El motor, la
+jugadores son BTN, SB, BB, UTG, MP, HJ, CO; para 8 se añade
+UTG+1, y para 9 MP+1. El motor, la
 unión y el panel son agnósticos al nº de asientos: la mesa de
-7 se juega entera, con consejo, como una de 6 (probado: mano
-completa en mesa de 7 con héroe en el asiento 4, consejo
-disponible en `hero_cards`).
+9 se juega entera, con consejo, como una de 6 (probado: mano
+Hold'em en mesa de 9 con héroe en el asiento 6, consejo
+disponible al volverle el turno).
 
 El simulador local de torneos (`tournament.py`) sigue siendo
 de 6 asientos: no es el camino del feed y no se tocó.
@@ -116,7 +117,7 @@ de 6 asientos: no es el camino del feed y no se tocó.
 
 ## El crecimiento de la mesa (regla v2.13)
 
-La mesa se define por su nº de ASIENTOS físicos (5, 6 o 7),
+La mesa se define por su nº de ASIENTOS físicos (de 5 a 9),
 no por cuántos jugadores hay sentados (decisión del
 Ingeniero, 2026-12-01): un jugador puede llegar el primero y
 esperar a que lleguen más. Dos caminos, en este orden:
