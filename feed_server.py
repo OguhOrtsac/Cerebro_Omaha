@@ -1770,6 +1770,16 @@ class Handler(BaseHTTPRequestHandler):
                 self._require_admin()
                 self._send_json(200, {"mesas": _mesas_activas()})
                 return
+            if path == "/panel/api/admin/vista-companeros":
+                # Interruptor de vista de compañeros (prueba de
+                # Hugo, 2026-12-03): lee si el cerebro ve las
+                # cartas de los compañeros. Se cambia con POST a
+                # esta misma ruta.
+                self._require_admin()
+                self._send_json(
+                    200, {"vista_companeros":
+                          _FEED.vista_companeros()})
+                return
             if path == "/panel/api/admin/cc-estado":
                 self._require_admin()
                 self._send_json(200, _cc_estado())
@@ -1887,6 +1897,34 @@ class Handler(BaseHTTPRequestHandler):
                 return
             # De aquí en adelante, todo es del superadministrador.
             self._require_admin()
+            if path == "/panel/api/admin/vista-companeros":
+                # Interruptor de vista de compañeros (prueba de
+                # Hugo, 2026-12-03): prende o apaga que el cerebro
+                # vea las cartas de los compañeros. Con
+                # {"vista_companeros": false} el cerebro trata a
+                # los compañeros como rivales desconocidos y el
+                # panel no muestra sus cartas; con true vuelve el
+                # juego en equipo de siempre. Entra en el siguiente
+                # consejo y en la siguiente vista en vivo, sin
+                # reiniciar ni re-sentar a nadie. Solo el
+                # superadministrador.
+                valor = body.get("vista_companeros")
+                if not isinstance(valor, bool):
+                    self._send_json(
+                        400, {"error": "«vista_companeros» debe ser "
+                                       "true o false."})
+                    return
+                with _LOCK:
+                    estado = _FEED.set_vista_companeros(valor)
+                self._send_json(200, dict(
+                    estado, ok=True,
+                    nota=("Vista de compañeros APAGADA: el cerebro "
+                          "trata a los compañeros como rivales "
+                          "desconocidos y el panel no muestra sus "
+                          "cartas." if not valor else
+                          "Vista de compañeros PRENDIDA: el juego "
+                          "en equipo es el de siempre.")))
+                return
             if path == "/panel/api/admin/actualizacion":
                 # «Actualización de la app»: la versión más
                 # reciente y su enlace de descarga. El login

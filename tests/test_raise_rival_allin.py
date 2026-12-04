@@ -1,10 +1,15 @@
-"""Raise contra rival all-in: ya no hay raise, solo call/check (2026-12-03).
+"""Raise contra rival all-in: ya no hay raise, solo call (2026-12-03).
 
 Regla de Hugo (16:40 CST, foto mano #297): cuando el rival está
-ALL-IN (no hay más apuestas posibles), no se sube; solo call/check.
+ALL-IN (no hay más apuestas posibles), no se sube; solo call.
 El cerebro quería hacer RAISE a 15 (y algo) en el turn/river y el
 sistema no lo dejaba porque el otro estaba all-in — la app solo
 muestra el botón call. El cerebro no sabía reaccionar.
+
+Corrección de Hugo (22:53 CST): en ese spot la acción NO es
+CHECK, es CALL — según el botón que le aparece al jugador (la
+app solo muestra el botón call, sin botón de raise y sin botón
+de check). El consejo debe ser CALL con monto 0, no CHECK.
 
 La mano exacta (mesa 6, roomid 15099991, mano #297, PLO5, blinds
 0.07/0.14, factor de pantalla 0.035, mano id 399 en
@@ -26,7 +31,7 @@ Causa: ``legal_limits`` decía ``can_raise=True`` (solo miraba el
 stack del héroe y el tope pot-limit) y ``clip_raise_to_legal``
 caía a ``max_raise_to`` (el bote) cuando ``effective_max_raise_to``
 era None (nadie puede igualar). El raise pasaba capado al bote
-en vez de convertirse a CHECK.
+en vez de convertirse a CALL.
 """
 
 import sys
@@ -66,7 +71,7 @@ def asientos_mesa6(pitbull_stack=204.0):
 
 
 class TestRaiseRivalAllIn(unittest.TestCase):
-    """Mano #297: rival all-in → sin raise, solo CHECK."""
+    """Mano #297: rival all-in → sin raise, solo CALL."""
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -242,12 +247,14 @@ class TestRaiseRivalAllIn(unittest.TestCase):
         return p, snap, hero
 
     def test_mano297_turn_sin_raise_rival_allin(self):
-        """Mano #297, turn: PITBULL all-in → el consejo es CHECK.
+        """Mano #297, turn: PITBULL all-in → el consejo es CALL.
 
         ANTES: el cerebro manda RAISE 444.0 (22:41:50 en vivo, 15.54
         en pantalla) y luego RAISE 436.0 — una subida que la app no
-        puede ejecutar (sin botón de raise, solo call). DESPUÉS: el
-        consejo en el turn es CHECK, sin raise.
+        puede ejecutar (sin botón de raise, solo call). DESPUÉS del
+        primer arreglo el consejo en el turn era CHECK; tras la
+        corrección de Hugo (22:53 CST) es CALL, porque ese es el
+        botón que aparece (la app solo muestra el botón call).
         """
         _, snap, hero = self._mano297_hasta_flop()
         pitbull = next(s for s in snap["seats"] if s["seat"] == 6)
@@ -270,23 +277,27 @@ class TestRaiseRivalAllIn(unittest.TestCase):
         self.assertIsNotNone(consejo, "en el turn sí hay consejo")
         accion, monto, _ = consejo
         self.assertEqual(
-            accion, "CHECK",
-            "rival all-in: ya no hay raise, solo CHECK (salió %s %s)"
-            % (accion, monto))
+            accion, "CALL",
+            "rival all-in: ya no hay raise, solo CALL (el botón que "
+            "aparece; salió %s %s)" % (accion, monto))
         self.assertEqual(monto, 0.0)
 
     def test_mano297_river_sin_raise_rival_allin(self):
-        """Mano #297, river: PITBULL all-in → el consejo es CHECK.
+        """Mano #297, river: PITBULL all-in → el consejo es CALL.
 
         Igual que el turn: en el river tampoco hay a quién subirle.
         En vivo el cerebro repitió RAISE 436.0 (22:41:54, 22:41:59,
-        22:42:02). Después del arreglo es CHECK.
+        22:42:02). Después del arreglo es CALL (corrección de Hugo
+        22:53 CST: el botón que aparece es call, no check).
+
+        Sin acción del héroe en el turn: en la mano viva (id 399)
+        no hay ninguna acción en turn ni en river — tras el call
+        al all-in en el flop, el juego reparte turn y river y va
+        a showdown. El board del river llega solo.
         """
         self._mano297_hasta_flop()
         self._aplicar(self._ev(type="board", street="turn",
                                cards=["2c"]))
-        # El héroe pasa en el turn (el consejo es CHECK).
-        self._aplicar(self._ev(type="action", seat=1, action="check"))
         p = self._aplicar(self._ev(type="board", street="river",
                                    cards=["Kd"]))
         snap, hero = self._estado()
@@ -300,9 +311,9 @@ class TestRaiseRivalAllIn(unittest.TestCase):
         self.assertIsNotNone(consejo, "en el river sí hay consejo")
         accion, monto, _ = consejo
         self.assertEqual(
-            accion, "CHECK",
-            "rival all-in: en el river tampoco hay raise (salió %s %s)"
-            % (accion, monto))
+            accion, "CALL",
+            "rival all-in: en el river tampoco hay raise, es CALL "
+            "(salió %s %s)" % (accion, monto))
         self.assertEqual(monto, 0.0)
 
     def test_refinamiento_rival_allin_mas_otro_con_fichas_si_hay_raise(self):
@@ -401,6 +412,61 @@ class TestRaiseRivalAllIn(unittest.TestCase):
         self.assertIn(
             decision.get("action"), ("RAISE", "BET"),
             "con el rival CON fichas el raise sigue: %s" % (decision,))
+
+
+    def test_mano_normal_sin_allin_y_sin_nada_que_igualar_es_check(self):
+        """Control: mano normal sin all-in y sin nada que igualar → CHECK.
+
+        La corrección (CALL en el spot all-in) NO toca el CHECK
+        normal: con rivales con fichas y to_call=0, el botón es
+        check y el consejo sigue siendo CHECK. Mano débil del
+        héroe (K alta, proyecto a J), todos pasan hasta el turn.
+        """
+        self._aplicar(self._ev(type="snapshot", variant="PLO5",
+                               boards=1, format="cash", sb=2.0, bb=4.0,
+                               display_factor=0.035,
+                               seats=asientos_mesa6()))
+        self._aplicar(self._ev(type="hand_start", hand_id=HAND_ID_297,
+                               button=5))
+        self._aplicar(self._ev(type="hero_cards", seat=1,
+                               cards=["2d", "8h", "9s", "Ts", "Kd"]))
+        # Preflop: SB post 2, BB post 4, UTG/MP/CO fold, BTN call 4,
+        # SB call 2, héroe check. Bote 12.
+        self._aplicar(self._ev(type="action", seat=6, action="post",
+                               amount=2.0))
+        self._aplicar(self._ev(type="action", seat=1, action="post",
+                               amount=4.0))
+        self._aplicar(self._ev(type="action", seat=2, action="fold"))
+        self._aplicar(self._ev(type="action", seat=3, action="fold"))
+        self._aplicar(self._ev(type="action", seat=4, action="fold"))
+        self._aplicar(self._ev(type="action", seat=5, action="call",
+                               amount=4.0))
+        self._aplicar(self._ev(type="action", seat=6, action="call",
+                               amount=2.0))
+        self._aplicar(self._ev(type="action", seat=1, action="check"))
+        # Flop 7s 4c Qc: todos pasan (SB, héroe, BTN).
+        self._aplicar(self._ev(type="board", street="flop",
+                               cards=["7s", "4c", "Qc"]))
+        self._aplicar(self._ev(type="action", seat=6, action="check"))
+        self._aplicar(self._ev(type="action", seat=1, action="check"))
+        self._aplicar(self._ev(type="action", seat=5, action="check"))
+        # Turn 2c: SB pasa, le toca al héroe con to_call=0.
+        self._aplicar(self._ev(type="board", street="turn",
+                               cards=["2c"]))
+        self._aplicar(self._ev(type="action", seat=6, action="check"))
+        snap, hero = self._estado()
+        self.assertEqual(snap["turn_seat"], 1, snap)
+        self.assertEqual(hero["to_call"], 0, hero)
+        consejo = self._feed.advice(self.table_id)
+        self.assertTrue(consejo.get("available"), consejo)
+        decision = consejo.get("decision") or {}
+        print("\nDIAG mano normal turn sin nada que igualar: consejo=%s"
+              % (decision,))
+        self.assertEqual(
+            decision.get("action"), "CHECK",
+            "mano normal sin all-in y to_call=0: el consejo sigue "
+            "siendo CHECK (no CALL): %s" % (decision,))
+        self.assertEqual(decision.get("amount"), 0.0)
 
 
 if __name__ == "__main__":
