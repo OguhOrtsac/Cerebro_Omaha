@@ -2434,6 +2434,7 @@ class TestClipRaise(unittest.TestCase):
             "max_raise_to": 50.0,
             "effective_max_raise_to": 30.0,
             "can_raise": True,
+            "max_matchable_to": 100.0,
         }
         limits.update(kw)
         return limits
@@ -2494,9 +2495,43 @@ class TestClipRaise(unittest.TestCase):
             "RAISE", 40.0,
             limits=self._limits(effective_max_raise_to=None,
                                 max_raise_to=None,
-                                can_raise=False),
+                                can_raise=False,
+                                max_matchable_to=None),
             street_bet=0.0)
         self.assertEqual((action, amount), ("CALL", 10.0))
+
+    def test_sin_tope_efectivo_y_sin_nada_que_igualar_es_call(self):
+        # Spot all-in (Hugo 2026-12-03, mano #297, corrección
+        # 22:53 CST): nadie puede igualar y no hay nada que
+        # igualar — la acción NO es CHECK, es CALL con monto 0,
+        # porque ese es el botón que aparece (la app solo muestra
+        # el botón call, sin botón de raise ni de check).
+        action, amount, nota = clip_raise_to_legal(
+            "RAISE", 40.0,
+            limits=self._limits(to_call=0.0, call_amount=0.0,
+                                effective_max_raise_to=None,
+                                max_raise_to=None,
+                                can_raise=False,
+                                max_matchable_to=None),
+            street_bet=0.0)
+        self.assertEqual((action, amount), ("CALL", 0.0))
+        self.assertEqual(nota["accion"], "CALL")
+
+    def test_sin_subida_por_stack_del_heroe_y_sin_nada_que_igualar_es_check(self):
+        # No se puede subir por el stack del héroe (no por
+        # all-in de los rivales: alguien sí puede igualar) y no
+        # hay nada que igualar: el botón es check y el consejo
+        # sigue siendo CHECK. La regla CALL es solo para el spot
+        # all-in (max_matchable_to is None).
+        action, amount, nota = clip_raise_to_legal(
+            "RAISE", 40.0,
+            limits=self._limits(to_call=0.0, call_amount=0.0,
+                                effective_max_raise_to=None,
+                                max_raise_to=None,
+                                can_raise=False,
+                                max_matchable_to=100.0),
+            street_bet=0.0)
+        self.assertEqual((action, amount), ("CHECK", 0.0))
 
     def test_bet_sin_apuesta_vigente_se_recorta(self):
         action, amount, nota = clip_raise_to_legal(

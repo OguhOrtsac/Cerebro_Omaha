@@ -266,8 +266,12 @@ def clip_raise_to_legal(action: str, amount: float, *, limits,
     Si recortar deja de ser subida (el tope no supera la apuesta
     vigente, o queda por debajo de la subida mínima sin ser
     all-in del héroe), la acción cae a CALL (o CHECK si no hay
-    nada que igualar): el cerebro aconseja lo máximo legal que
-    sí se puede, nunca una acción imposible.
+    nada que igualar) — salvo en el spot all-in: si NADIE puede
+    igualar (``max_matchable_to`` is None, todos los rivales que
+    quedan están all-in o foldeados), el botón que aparece es
+    CALL, no CHECK, aunque no haya nada que igualar (Hugo
+    2026-12-03, mano #297, corrección 22:53 CST), y la acción
+    cae a CALL con monto 0.
 
     Devuelve ``(acción, monto, nota)``; ``nota`` es None cuando
     no hubo recorte, y un dict con el monto pedido, el tope y la
@@ -285,7 +289,21 @@ def clip_raise_to_legal(action: str, amount: float, *, limits,
     if cap_total is None or not limits.get("can_raise", True):
         # Nadie puede igualar nada (o no se puede subir): la
         # única jugada legal es igualar o pasar.
-        fallback = "CHECK" if to_call <= 0 else "CALL"
+        # Spot all-in (Hugo 2026-12-03, mano #297, corrección
+        # 22:53 CST): si nadie puede igualar
+        # (``max_matchable_to`` is None — todos los rivales que
+        # quedan están all-in o foldeados), el botón que aparece
+        # es CALL, no CHECK — aunque no haya nada que igualar.
+        # La app solo muestra el botón call en ese spot (sin
+        # botón de raise), así que el consejo es CALL con monto 0
+        # (como el CALL con chips=0 del receptor KK). En cualquier
+        # otro caso en que no se puede subir, sigue la regla
+        # normal: CHECK si no hay nada que igualar, CALL si lo
+        # hay.
+        if limits.get("max_matchable_to") is None:
+            fallback = "CALL"
+        else:
+            fallback = "CHECK" if to_call <= 0 else "CALL"
         return fallback, 0.0 if fallback == "CHECK" else call_amount, {
             "pedido": _money(amount), "tope": None,
             "accion": fallback,
@@ -648,20 +666,68 @@ class FeedHub:
         self._historial_path = (Path(historial_path)
                                 if historial_path else None)
         self._modes: dict[int, str] = {}
+        # Interruptor de vista de compañeros (prueba de Hugo,
+        # 2026-12-03): con la vista PRENDIDA (default) el juego
+        # en equipo es el de siempre; con la vista APAGADA el
+        # cerebro NO conoce las cartas de los compañeros y NO
+        # sabe que son compañeros — los trata como rivales
+        # desconocidos — y el panel no muestra sus cartas. Vive
+        # en el mismo feed_config.json que los modos de fuente;
+        # la persistencia es cortesía y la memoria manda (igual
+        # que los modos). Sin archivo, o ilegible, o sin la
+        # clave: PRENDIDO (el comportamiento de hoy).
+        self._vista_companeros = True
         if self._config_path is not None:
             try:
                 raw = json.loads(self._config_path.read_text(encoding="utf-8"))
                 for key, value in (raw.get("tables") or {}).items():
                     if value in MODES:
                         self._modes[int(key)] = value
+                valor = raw.get("vista_companeros", True)
+                if isinstance(valor, bool):
+                    self._vista_companeros = valor
             except (OSError, ValueError, AttributeError):
                 self._modes = {}  # config ilegible: todo manual (el default seguro)
+                self._vista_companeros = True
 
     # ------------------------------------------------------------------
     # interruptor de fuente
     # ------------------------------------------------------------------
     def mode(self, table_id: int) -> str:
         return self._modes.get(int(table_id), MODE_MANUAL)
+
+    # ------------------------------------------------------------------
+    # interruptor de vista de compañeros
+    # ------------------------------------------------------------------
+    def vista_companeros(self) -> bool:
+        """¿El cerebro ve las cartas de los compañeros?
+
+        PRENDIDO (default): el juego en equipo es el de siempre
+        (las cartas del compañero viajan al consejo y el panel
+        las muestra en vivo). APAGADO (prueba de Hugo): el
+        consejo no recibe manos de compañero — la capa de equipo
+        se apaga y sus cartas dejan de estar muertas en el mazo
+        — y el panel no muestra las cartas del equipo.
+        """
+        return bool(self._vista_companeros)
+
+    def set_vista_companeros(self, enabled: bool) -> dict:
+        """Prende o apaga la vista de compañeros.
+
+        Reversible sin tocar código: queda guardado en
+        feed_config.json y entra en el siguiente consejo y en
+        la siguiente vista en vivo, sin reiniciar ni re-sentar
+        a nadie (la mano en curso sigue con el consejo que ya
+        se dio; el cambio vale desde el siguiente consejo).
+        """
+        if not isinstance(enabled, bool):
+            raise FeedError(
+                "VISTA_COMPANEROS_INVALIDA",
+                "«vista_companeros» debe ser true o false.")
+        with self._lock:
+            self._vista_companeros = enabled
+            self._save_config()
+        return {"vista_companeros": bool(self._vista_companeros)}
 
     def set_mode(self, table_id: int, mode: str) -> dict:
         if mode not in MODES:
@@ -691,21 +757,27 @@ class FeedHub:
             feed.union.primary_hero_seat = None
             feed.union.last_canonical_event = None
             feed.note("mode", {"mode": mode})
-            self._save_modes()
+            self._save_config()
         return self.status(table_id)
 
-    def _save_modes(self) -> None:
+    def _save_config(self) -> None:
+        """Guarda feed_config.json: el interruptor de vista de
+        compañeros y los modos de fuente por mesa. La
+        persistencia es cortesía; la memoria manda."""
         if self._config_path is None:
             return
         try:
             self._config_path.parent.mkdir(parents=True, exist_ok=True)
-            payload = {"tables": {str(k): v for k, v in sorted(self._modes.items())}}
+            payload = {
+                "vista_companeros": bool(self._vista_companeros),
+                "tables": {str(k): v for k, v in sorted(self._modes.items())},
+            }
             self._config_path.write_text(
                 json.dumps(payload, ensure_ascii=False, indent=1) + "\n",
                 encoding="utf-8",
             )
         except OSError:
-            pass  # la persistencia es cortesía; el modo en memoria manda
+            pass  # la persistencia es cortesía; la memoria manda
 
     def status(self, table_id: int) -> dict:
         table_id = int(table_id)
@@ -775,6 +847,16 @@ class FeedHub:
                     continue
                 seat = int(row["seat"])
                 cartas = feed.known_cards.get(seat)
+                # Interruptor de vista de compañeros (prueba de
+                # Hugo, 2026-12-03): APAGADO, el panel no muestra
+                # las cartas del equipo (ni «yo» ni «compañero»).
+                # El board (público) y los rivales no cambian; las
+                # cartas siguen en el feed (para la validación de
+                # duplicados y para cuando se vuelva a prender),
+                # solo no se muestran ni se usan en el consejo.
+                if not self.vista_companeros() \
+                        and row.get("kind") in ("yo", "compañero"):
+                    cartas = None
                 jugadores.append({
                     "seat": seat,
                     "name": row.get("name") or "",
@@ -3612,21 +3694,32 @@ class FeedHub:
         # segundo compañero quedaba VIVO en el mazo del consejo.
         partner_hands_list: list[list] = []
         partner_actives_list: list[bool] = []
-        for s in sorted(snap["seats"], key=lambda r: r["seat"]):
-            # Para el «yo» de siempre: los compañeros de siempre.
-            # Para otro asiento de la unión: TODOS los demás
-            # asientos del equipo con cartas conocidas (el «yo»
-            # incluido) son sus compañeros a efectos del consejo.
-            if target == hero:
-                is_partner = s["kind"] == "compañero"
-            else:
-                is_partner = s["kind"] in ("yo", "compañero") \
-                    and s["seat"] != target
-            if is_partner and s["seat"] in feed.known_cards:
-                partner_hands_list.append(
-                    list(feed.known_cards[s["seat"]])
-                )
-                partner_actives_list.append(not s["folded"])
+        # Interruptor de vista de compañeros (prueba de Hugo,
+        # 2026-12-03): APAGADO, no hay compañeros para el consejo
+        # — las listas quedan vacías, la capa de equipo se apaga
+        # y las cartas de los compañeros dejan de estar muertas
+        # en el mazo: el cerebro las trata como rivales
+        # desconocidos (el consejo es el mismo que si el
+        # compañero fuera un rival). Sin esta puerta, el consejo
+        # simulaba con las cartas del compañero vivas en el mazo
+        # (auditoría de equity en equipo 2026-11-09, anomalía
+        # A-048) — con la vista prendida eso sigue igual.
+        if self.vista_companeros():
+            for s in sorted(snap["seats"], key=lambda r: r["seat"]):
+                # Para el «yo» de siempre: los compañeros de siempre.
+                # Para otro asiento de la unión: TODOS los demás
+                # asientos del equipo con cartas conocidas (el «yo»
+                # incluido) son sus compañeros a efectos del consejo.
+                if target == hero:
+                    is_partner = s["kind"] == "compañero"
+                else:
+                    is_partner = s["kind"] in ("yo", "compañero") \
+                        and s["seat"] != target
+                if is_partner and s["seat"] in feed.known_cards:
+                    partner_hands_list.append(
+                        list(feed.known_cards[s["seat"]])
+                    )
+                    partner_actives_list.append(not s["folded"])
         partner_hand = partner_hands_list[0] if partner_hands_list else None
         n_active_partners = sum(1 for a in partner_actives_list if a)
         # Mano bomba (Hugo 2026-12-03, mesa 11 PLO6_DB): en mesa
@@ -3923,9 +4016,16 @@ class FeedHub:
                     if s["kind"] != "empty"]
         # Rivales en la mano: solo asientos con fichas (igual que
         # en PLO: el sentado sin confirmar, con 0 fichas, no cuenta).
+        # Con la vista de compañeros APAGADA (prueba de Hugo), los
+        # compañeros cuentan como rivales desconocidos (igual que
+        # en Omaha, donde ya cuentan): sus cartas dejan de estar
+        # muertas y el cerebro no sabe que son compañeros.
         num_opponents = sum(
             1 for s in snap["seats"]
-            if s["kind"] == "rival" and not s["folded"]
+            if (s["kind"] == "rival"
+                or (not self.vista_companeros()
+                    and s["kind"] == "compañero"))
+            and not s["folded"]
             and (s.get("stack") or 0) > 0)
         dead_cards = tuple(
             c for h in partner_hands_list for c in h)
