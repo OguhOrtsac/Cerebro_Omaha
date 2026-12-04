@@ -137,8 +137,8 @@ class TestCCBridge(unittest.TestCase):
             settings = apk.last_settings
             self.assertEqual(settings.get("code"), "SETTINGS")
             options = settings["gameTypes"]["options"]
-            for name in ("plo5", "plo6", "manual", "semiautomatic",
-                         "automatic"):
+            for name in ("plo5", "plo6", "holdem", "manual",
+                         "semiautomatic", "automatic"):
                 self.assertIn(name, options["ALL"])
             self.assertEqual(options["selectedMode"],
                              "semiautomatic")
@@ -170,6 +170,28 @@ class TestCCBridge(unittest.TestCase):
                              "manual")
             self.assertEqual(devices["jugador1"]["game_type"],
                              "plo6")
+        finally:
+            apk.close()
+
+    def test_cs_settings_con_holdem_devuelve_eco(self):
+        # Hold'em aparece en la lista del SCSettings: si el
+        # usuario lo toca en el overlay, el eco lo marca.
+        apk = MockApk(self.port)
+        try:
+            apk.login("jugador1")
+            apk.send(CS_SETTINGS, encode_scsettings(json.dumps({
+                "code": "SETTINGS",
+                "settings": {"game_type": "holdem",
+                             "working_mode": "semiautomatic"}})))
+            pkg_type, data = apk.recv()
+            self.assertEqual(pkg_type, SC_SETTINGS)
+            echo = parse_settings_json(data)
+            options = echo["gameTypes"]["options"]
+            self.assertEqual(options["selectedGameType"], "holdem")
+            self.assertEqual(options["selectedMode"], "semiautomatic")
+            devices = self.bridge.connected_devices()
+            self.assertEqual(devices["jugador1"]["game_type"],
+                             "holdem")
         finally:
             apk.close()
 
@@ -537,13 +559,16 @@ class TestNumerosEnPantalla(unittest.TestCase):
         # no debe llevar esa cola.
         self.assertEqual(
             screen_amount(8.0, {"display_factor": 0.035}), 0.28)
-        # 3 * 0.035 es 0.10500000000000001: redondeado a 2
-        # decimales es 0.11, no 0.10500000000000001.
+        # 3 * 0.035 es 0.105 exacto en decimal: con redondeo
+        # HALF_EVEN (el que acierta la pantalla en vivo:
+        # 15 * 0.035 = 0.525 -> 0.52, no 0.53) es 0.10, no 0.11.
+        # El 0.11 viejo era un artefacto del float (3 * 0.035 es
+        # 0.10500000000000001 en binario, por encima del medio).
         self.assertEqual(
-            screen_amount(3.0, {"display_factor": 0.035}), 0.11)
+            screen_amount(3.0, {"display_factor": 0.035}), 0.10)
         action = self._accion_enviada(
             {"action": "CALL", "amount": 3.0, "display_factor": 0.035})
-        self.assertEqual(action["message"], "CALL 0.11")
+        self.assertEqual(action["message"], "CALL 0.1")
 
     def test_display_amount_explicito(self):
         action = self._accion_enviada(

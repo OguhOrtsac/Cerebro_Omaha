@@ -49,7 +49,8 @@ from plo6_engine.tables import (
     VARIANTS,
 )
 
-#: Asientos de una mesa dinámica (5, 6 o 7 jugadores).
+#: Asientos de una mesa dinámica (5..9 jugadores: 5/6/7 en Omaha,
+#: 6 o 9 en Hold'em).
 MIN_TABLE_SEATS = MIN_SEATS_PER_TABLE
 MAX_TABLE_SEATS = MAX_SEATS_PER_TABLE
 
@@ -170,12 +171,12 @@ def num_seats_for_snapshot(event: dict) -> int:
     snapshot.
 
     Si el snapshot declara ``num_seats`` (o su alias
-    ``asientos``) con 5, 6 o 7, manda él — es el ``seatNum``
+    ``asientos``) con 5..9, manda él — es el ``seatNum``
     de la sala. Si no lo declara, se infiere del asiento
     ocupado más alto, con suelo 5: una mesa con 2 ocupados
     en los asientos 1 y 2 nace con 5 y CRECE si un snapshot
     posterior trae un asiento más alto (ver ``grow_table``).
-    Un valor declarado fuera de 5..7 es DESCRIPTOR_INVALIDO.
+    Un valor declarado fuera de 5..9 es DESCRIPTOR_INVALIDO.
     """
     declared = None
     for field in ("num_seats", "asientos"):

@@ -16,7 +16,7 @@ huella de la mesa (``roomid``) y el cerebro la
 crea con la variante, la ciega y los asientos que el snapshot
 declara. Por eso una mesa lleva su ``huella`` (única: dos
 pantallas con la misma huella miran LA MISMA mesa) y su
-``num_seats``: las mesas de la sala son de 5, 6 o 7 jugadores
+``num_seats``: las mesas de la sala son de 5 a 9 jugadores
 (``MIN_SEATS_PER_TABLE``..``MAX_SEATS_PER_TABLE``); las creadas
 a mano nacen con 6, como siempre. La huella es SOLO el roomid:
 el clubid NO forma parte de ella (dos jugadores pueden entrar
@@ -69,10 +69,11 @@ HAND_SIZE_BY_VARIANT: dict[str, int] = {
 SEATS_PER_TABLE = 6
 
 #: Asientos de una mesa dinámica (v2.13): las mesas de la sala
-#: son de 5, 6 o 7 jugadores. Las creadas a mano nacen con
+#: son de 5 a 9 jugadores (5/6/7 en Omaha; 6 o 9 en Hold'em).
+#: Las creadas a mano nacen con
 #: SEATS_PER_TABLE (6), como siempre.
 MIN_SEATS_PER_TABLE = 5
-MAX_SEATS_PER_TABLE = 7
+MAX_SEATS_PER_TABLE = 9
 
 KIND_EMPTY = "empty"
 KIND_YO = "yo"
@@ -125,7 +126,7 @@ def _clean_seat(seat: object, *,
 
 
 def _clean_num_seats(value: object) -> int:
-    """Nº de asientos físicos de la mesa (5, 6 o 7)."""
+    """Nº de asientos físicos de la mesa (5..9)."""
     if isinstance(value, bool) or not isinstance(value, int):
         raise TableDataError(
             f"Nº de asientos inválido: {value!r} "
@@ -366,7 +367,7 @@ class TableStore:
         ``big_blind`` es la ciega grande de ESTA mesa, en fichas y con
         decimales si la sala los usa (0.2, 0.8...): el mínimo para
         abrir y la referencia de subida se miden en ella.
-        ``num_seats`` es el nº de asientos físicos (5, 6 o 7; 6
+        ``num_seats`` es el nº de asientos físicos (5..9; 6
         como siempre si no se dice nada). ``huella`` es la
         identidad de la mesa de la sala (SOLO el roomid, de las
         mesas dinámicas); es única: dos mesas no comparten huella.
@@ -414,7 +415,7 @@ class TableStore:
 
     def grow_table(self, table_id: int, num_seats: int) -> dict:
         """Añade asientos vacíos a una mesa hasta ``num_seats``
-        (5..7): la mesa crece cuando un snapshot posterior trae
+        (5..9): la mesa crece cuando un snapshot posterior trae
         un asiento más alto que los que la mesa tenía — la mesa
         de la sala era más grande de lo que el primer avistamiento
         vio. Nunca encoge ni mueve a los sentados."""

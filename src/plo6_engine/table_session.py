@@ -97,7 +97,9 @@ from __future__ import annotations
 from typing import Optional, Sequence
 
 from .cards import CardError, as_cards, ensure_no_duplicates
-from .tables import KIND_EMPTY, SEATS_PER_TABLE
+from .tables import (KIND_COMPANERO, KIND_EMPTY, KIND_RIVAL, KIND_YO,
+                     MAX_SEATS_PER_TABLE, MIN_SEATS_PER_TABLE,
+                     SEATS_PER_TABLE)
 
 BIG_BLIND = 1.0
 
@@ -153,14 +155,15 @@ class TableSession:
         Los stacks vivos arrancan del stack registrado de cada
         asiento; la mano 1 queda activa con el botón en el primer
         asiento ocupado. El nº de asientos físicos lo manda la
-        mesa (``num_seats``: 5, 6 o 7 en las dinámicas; 6 si el
+        mesa (``num_seats``: 5..9 en las dinámicas; 6 si el
         dict no lo trae, como siempre).
         """
         self.table_id: int = int(table["id"])
         self.variant: str = table["variant"]
         _declared_seats = table.get("num_seats")
         if isinstance(_declared_seats, int) \
-                and 5 <= _declared_seats <= 7:
+                and MIN_SEATS_PER_TABLE <= _declared_seats \
+                <= MAX_SEATS_PER_TABLE:
             self.num_seats: int = _declared_seats
         else:
             self.num_seats: int = SEATS_PER_TABLE
@@ -222,19 +225,61 @@ class TableSession:
     def set_num_seats(self, num_seats: int) -> None:
         """Actualiza el nº de asientos físicos (la mesa creció:
         un snapshot posterior trajo un asiento más alto que los
-        que la mesa tenía). Solo sube dentro de 5..7 y nunca
+        que la mesa tenía). Solo sube dentro de 5..9 y nunca
         mueve a los sentados: la foto pasa a emitir los asientos
         nuevos como vacíos."""
         if isinstance(num_seats, bool) \
                 or not isinstance(num_seats, int) \
-                or not 5 <= num_seats <= 7:
+                or not MIN_SEATS_PER_TABLE <= num_seats \
+                <= MAX_SEATS_PER_TABLE:
             raise TableSessionError(
-                f"Nº de asientos inválido: {num_seats!r} (5..7)")
+                f"Nº de asientos inválido: {num_seats!r} "
+                f"(5..{MAX_SEATS_PER_TABLE})")
         if num_seats < self.num_seats:
             raise TableSessionError(
                 f"La mesa no encoge: tiene {self.num_seats} asientos "
                 f"y llegó {num_seats}.")
         self.num_seats = num_seats
+
+    def add_seat(self, seat: int, kind: str, name: str,
+                 stack: float) -> dict:
+        """Sienta a un jugador NUEVO en la mesa en curso, sin resetearla.
+
+        Vivo 2026-12-04, mesa 13 (PLO5 cash) y mesa 14 (PLO6_DB): un
+        jugador se sienta en un asiento vacío y ya está jugando la
+        mano en curso, pero el roster del cerebro no lo trae (el
+        snapshot que lo añade llega entre manos o no llega a tiempo).
+        Sus acciones se rechazaban ASIENTO_INVALIDO y el hand_end con
+        él de ganador se rechazaba y la mano se abandonaba. La acción
+        (o el cierre) ES la corroboración de que el asiento está
+        ocupado: se admite aquí, sin tocar bote, calle, apuestas ni a
+        los demás asientos. El stack es el mínimo que la acción
+        prueba (quien llama lo fija); el próximo snapshot/resync
+        desde start_info lo corrige. Si la mano declaró repartidos
+        (``_dealt``), el admitido entra en la lista: está jugando
+        esta mano, así que sí recibe turno.
+        """
+        if isinstance(seat, bool) or not isinstance(seat, int) \
+                or not 1 <= seat <= self.num_seats:
+            raise TableSessionError(
+                f"Asiento inválido: {seat!r} (1..{self.num_seats}).")
+        if seat in self._seats:
+            raise TableSessionError(
+                f"El asiento {seat} ya está ocupado en esta sesión.")
+        if kind not in (KIND_YO, KIND_COMPANERO, KIND_RIVAL):
+            raise TableSessionError(
+                f"Tipo de ocupante inválido: {kind!r} "
+                "(yo/compañero/rival).")
+        if not isinstance(name, str) or not name.strip():
+            raise TableSessionError("El asiento nuevo necesita nombre.")
+        if isinstance(stack, bool) or not isinstance(stack, (int, float)) \
+                or float(stack) < 0:
+            raise TableSessionError(f"Stack inválido: {stack!r}.")
+        self._seats[seat] = _Seat(seat, kind, name.strip(), float(stack))
+        if self._dealt is not None:
+            self._dealt.add(seat)
+        return {"action": "add_seat", "seat": seat, "kind": kind,
+                "name": name.strip(), "stack": _money(stack)}
 
     # ------------------------------------------------------------------
     # utilidades internas
@@ -414,6 +459,20 @@ class TableSession:
         Con la lista de repartidos declarada (``_dealt``), solo los
         repartidos actúan: el que se sentó en medio de la mano y
         todavía no juega no recibe turno (mesa 6, mano 22).
+
+        Fin de ronda (mesa 14, mano 20, 2026-12-04): un asiento
+        solo necesita actuar si todavía no decidió en esta calle
+        (no está en ``_acted_street``), si le falta igualar la
+        apuesta vigente (``street_bet < current_bet``) o si solo
+        posteó la ciega (``last_kind == "post"``: la ciega grande
+        conserva su opción aunque ya haya igualado). Si ningún
+        asiento vivo necesita actuar, la ronda terminó y no hay
+        turno: None. Antes, el turno volvía circularmente al
+        héroe tras el último fold y ``advice()`` re-disparaba un
+        consejo rancio (RAISE 100.0 tras la apuesta del héroe en
+        el river) que se quedaba pegado en el overlay tras el
+        cierre de la mano; ahora el consejo queda no disponible
+        hasta la calle siguiente.
         """
         live = [seat_no for seat_no, s in self._seats.items()
                 if not s.folded
@@ -427,8 +486,15 @@ class TableSession:
             candidates = [s for s in order if s > after] + [s for s in order if s <= after]
         for seat_no in candidates:
             seat = self._seats[seat_no]
-            if not seat.folded and seat.stack > 0 \
-                    and (self._dealt is None or seat_no in self._dealt):
+            if seat.folded or seat.stack <= 0 \
+                    or (self._dealt is not None and seat_no not in self._dealt):
+                continue
+            needs_to_act = (
+                seat_no not in self._acted_street
+                or seat.street_bet < self.current_bet
+                or seat.last_kind == "post"
+            )
+            if needs_to_act:
                 return seat_no
         return None
 

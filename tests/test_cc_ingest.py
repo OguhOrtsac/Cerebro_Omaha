@@ -60,8 +60,8 @@ from cc_server import (  # noqa: E402
     parse_cspacket,
     read_package,
 )
-from feed_core import clip_raise_to_legal  # noqa: E402
-from feed_core import FeedHub  # noqa: E402
+from feed_core import (  # noqa: E402
+    FeedHub, clip_raise_to_legal, position_name)
 from gear_core import GearStore  # noqa: E402
 from panel_core import PanelStore  # noqa: E402
 from plo6_engine.table_session import TableSession, TableSessionError  # noqa: E402
@@ -188,6 +188,146 @@ def mano_plo5_legal():
         rec("cc-023", "WinnerRSP",
             {"winner": [{"seatid": 0, "uid": 1001, "chips": 140,
                          "type": 0, "poolid": 0}]}),
+    ]
+
+
+def mano_holdem_legal():
+    """Una mano Hold'em completa con orden de turno legal para el
+    cerebro: la misma estructura que mano_plo5_legal pero con
+    gameMode 0 (HOLDEM) y 2 cartas propias (As Kd). Botón 3, ciega
+    chica 1, ciega grande 2; la ciega chica abre cada calle
+    postflop. Héroe en el asiento 1 (uid 1001)."""
+    room = {"roomid": 102, "roomName": "Mesa CC 102", "blind": 10,
+            "ante": 0, "seatNum": 6, "roomType": 1, "gameMode": 0,
+            "roomMode": 3, "bombpotType": 0, "cycleBombpotHands": 10,
+            "cycleBombpotSeconds": 0, "handsToBombpot": 7,
+            "isInBombpot": False, "additionalBoard": 0,
+            "bombpotAdditionalBoard": 0, "minBombTimes": 2,
+            "maxBombTimes": 5, "clubid": 7, "clubName": "Club Lab"}
+    asientos = [{"seatid": 0,
+                 "player": {"uid": 1001, "name": "Hero"},
+                 "handChips": 5000, "destopChips": 5000,
+                 "hasCard": False, "status": 0, "isEmpty": False,
+                 "isInGame": True},
+                {"seatid": 1,
+                 "player": {"uid": 1002, "name": "Villain1"},
+                 "handChips": 5000, "destopChips": 5000,
+                 "hasCard": False, "status": 0, "isEmpty": False,
+                 "isInGame": True},
+                {"seatid": 2,
+                 "player": {"uid": 1003, "name": "Villain2"},
+                 "handChips": 6200, "destopChips": 6200,
+                 "hasCard": False, "status": 0, "isEmpty": False,
+                 "isInGame": True}]
+    mesa = {"isPlaying": False, "actionIdx": 0, "dIdx": 2, "sbIdx": 0,
+            "bbIdx": 1, "seat": asientos, "pool": [0], "stage": 1,
+            "board": [], "tid": 102, "gameid": "game-cc-holdem-001"}
+    dealer = {"dealer": 2, "smallBlind": 10, "bigBlind": 20,
+              "gameid": "game-cc-holdem-001", "handsToBombpot": 7,
+              "isInSquidRound": False,
+              "startInfo": [{"seatid": 0, "chips": 5000,
+                             "isInGame": True},
+                            {"seatid": 1, "chips": 5000,
+                             "isInGame": True},
+                            {"seatid": 2, "chips": 6200,
+                             "isInGame": True}]}
+    handcard = {"card1": 12, "card2": 27, "canViewHand": True,
+                "isAllin": False}
+
+    def accion(seat, action_type, chips, hand_chips=None):
+        js = {"seatid": seat, "actionType": action_type, "chips": chips}
+        if hand_chips is not None:
+            js["handChips"] = hand_chips
+        return js
+
+    def ronda(stage, board):
+        return {"stage": stage, "board": board, "curBlind": 20,
+                "secondBoard": []}
+
+    return [
+        rec("cc-h01", "RoomInfo", room),
+        rec("cc-h02", "TableStatus", mesa),
+        rec("cc-h03", "DealerInfoRSP", dealer),
+        rec("cc-h04", "HandCardRSP", handcard),
+        rec("cc-h05", "RoundStartBRC", ronda(1, [])),
+        rec("cc-h06", "ActionBRC", accion(0, 8, 10, 4990)),
+        rec("cc-h07", "ActionBRC", accion(1, 9, 20, 4980)),
+        rec("cc-h08", "ActionBRC", accion(2, 3, 20, 6180)),
+        rec("cc-h09", "ActionBRC", accion(0, 3, 10, 4980)),
+        rec("cc-h10", "ActionBRC", accion(1, 2, 0)),
+        rec("cc-h11", "RoundStartBRC", ronda(2, [41, 7, 9])),
+        rec("cc-h12", "ActionBRC", accion(0, 2, 0)),
+        rec("cc-h13", "ActionBRC", accion(1, 2, 0)),
+        rec("cc-h14", "ActionBRC", accion(2, 7, 40, 6140)),
+        rec("cc-h15", "ActionBRC", accion(0, 3, 40, 4940)),
+        rec("cc-h16", "ActionBRC", accion(1, 1, 0)),
+        rec("cc-h17", "RoundStartBRC", ronda(3, [41, 7, 9, 11])),
+        rec("cc-h18", "ActionBRC", accion(0, 2, 0)),
+        rec("cc-h19", "ActionBRC", accion(2, 2, 0)),
+        rec("cc-h20", "RoundStartBRC", ronda(4, [41, 7, 9, 11, 13])),
+        rec("cc-h21", "ActionBRC", accion(0, 2, 0)),
+        rec("cc-h22", "ActionBRC", accion(2, 2, 0)),
+        rec("cc-h23", "WinnerRSP",
+            {"winner": [{"seatid": 0, "uid": 1001, "chips": 140,
+                         "type": 0, "poolid": 0}]}),
+    ]
+
+
+def mano_holdem_9_asientos():
+    """Una mano Hold'em en mesa de 9 asientos hasta la decisión
+    del héroe: héroe (uid 1001) en el asiento 6, que es la ciega
+    chica (botón 5). Tras las ciegas, todos foldean hasta el héroe
+    y él iguala: la respuesta del último fold trae el consejo del
+    motor Hold'em. Prueba que el modelo de 9 asientos funciona de
+    punta a punta y que el consejo llega."""
+    room = {"roomid": 103, "roomName": "Mesa CC 103", "blind": 10,
+            "ante": 0, "seatNum": 9, "roomType": 1, "gameMode": 0,
+            "roomMode": 3, "bombpotType": 0, "cycleBombpotHands": 10,
+            "cycleBombpotSeconds": 0, "handsToBombpot": 7,
+            "isInBombpot": False, "additionalBoard": 0,
+            "bombpotAdditionalBoard": 0, "minBombTimes": 2,
+            "maxBombTimes": 5, "clubid": 7, "clubName": "Club Lab"}
+    asientos = [{"seatid": s,
+                 "player": {"uid": 1001 if s == 5 else 2000 + s,
+                            "name": "Hero" if s == 6 else "J%d" % s},
+                 "handChips": 5000, "destopChips": 5000,
+                 "hasCard": False, "status": 0, "isEmpty": False,
+                 "isInGame": True}
+                for s in range(0, 9)]
+    mesa = {"isPlaying": False, "actionIdx": 0, "dIdx": 4, "sbIdx": 5,
+            "bbIdx": 6, "seat": asientos, "pool": [0], "stage": 1,
+            "board": [], "tid": 103, "gameid": "game-cc-holdem9-001"}
+    dealer = {"dealer": 4, "smallBlind": 10, "bigBlind": 20,
+              "gameid": "game-cc-holdem9-001", "handsToBombpot": 7,
+              "isInSquidRound": False,
+              "startInfo": [{"seatid": s, "chips": 5000,
+                             "isInGame": True} for s in range(0, 9)]}
+    handcard = {"card1": 12, "card2": 27, "canViewHand": True,
+                "isAllin": False}
+
+    def accion(seat, action_type, chips, hand_chips=None):
+        js = {"seatid": seat, "actionType": action_type, "chips": chips}
+        if hand_chips is not None:
+            js["handChips"] = hand_chips
+        return js
+
+    return [
+        rec("cc-901", "RoomInfo", room),
+        rec("cc-902", "TableStatus", mesa),
+        rec("cc-903", "DealerInfoRSP", dealer),
+        rec("cc-904", "HandCardRSP", handcard),
+        rec("cc-905", "RoundStartBRC",
+            {"stage": 1, "board": [], "curBlind": 20, "secondBoard": []}),
+        rec("cc-906", "ActionBRC", accion(5, 8, 10, 4990)),
+        rec("cc-907", "ActionBRC", accion(6, 9, 20, 4980)),
+        rec("cc-908", "ActionBRC", accion(7, 1, 0)),
+        rec("cc-909", "ActionBRC", accion(8, 1, 0)),
+        rec("cc-910", "ActionBRC", accion(0, 1, 0)),
+        rec("cc-911", "ActionBRC", accion(1, 1, 0)),
+        rec("cc-912", "ActionBRC", accion(2, 1, 0)),
+        rec("cc-913", "ActionBRC", accion(3, 1, 0)),
+        rec("cc-914", "ActionBRC", accion(4, 1, 0)),
+        rec("cc-915", "ActionBRC", accion(5, 3, 10, 4980)),
     ]
 
 
@@ -1409,6 +1549,309 @@ class TestIngestaServidor(unittest.TestCase):
         self.assertAlmostEqual(
             consejo2["amount"] * consejo2["display_factor"], 1200.0)
 
+    def test_torneo_holdem_crea_mesa_y_aconseja(self):
+        # Torneo MTT Hold'em (Texas Hold'em), mesa de 9 asientos.
+        # RoomInfo (EnterRoomRSP campo 6) NO existe en torneos: la
+        # mesa se arma SOLO por indicios (MttInfoRSP + RoundHint +
+        # DealerInfoRSP + HandCardRSP + posteos), como el MTT PLO5
+        # de jugador3. La variante llega como game_mode con NLH
+        # («GAME_MODE_NLH_MTT» -> HOLDEM) y el formato como
+        # room_type «MTT_ROOM» (roomtype 2) -> «torneo». La mano:
+        # nivel 9, ciegas 50000/100000 (500/1000 en pantalla, factor
+        # 0.01), héroe (uid 1001) en seatid 5 = asiento 6, SB con
+        # AA (Ac 526 + As 1038), stack 14 BB. Todos foldean hasta
+        # el héroe, que tiene que pagar 50000 para igualar la BB.
+        # El consejo debe fluir por el motor Hold'em CON la capa
+        # ICM (puerta_icm_holdem): la explicación trae el bloque
+        # «tournament» y el SCAction llega al puente.
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        self._feed._advice_sims = 300
+        stacks = [1500000, 1200000, 900000, 2000000, 1100000,
+                  1400000, 800000, 1700000, 1000000]
+        start_info = [{"seatid": i, "chips": chips,
+                       "isInGame": True}
+                      for i, chips in enumerate(stacks)]
+        profit = [{"seatid": i,
+                   "uid": 1001 if i == 5 else 1002 + i,
+                   "current_profit": 0} for i in range(9)]
+
+        def hint(blind):
+            return {"roomtype": 2, "blind": blind, "ante": 0,
+                    "roomid": 15109999,
+                    "room_name": "MTT Holdem",
+                    "seat_num": 9, "room_mode": "ROOM_MODE_CLUB",
+                    "room_type": "MTT_ROOM",
+                    "game_mode": "GAME_MODE_NLH_MTT"}
+
+        def dealer(gameid, d, sb, bb, info):
+            return {"start_info": [dict(x) for x in info],
+                    "gameid": gameid, "is_in_squid_round": False,
+                    "dealer": d, "small_blind": sb, "big_blind": bb}
+
+        def post(seat, tipo, chips):
+            return {"seatid": seat, "actionType": tipo,
+                    "chips": chips}
+
+        def fold(seat):
+            return {"seatid": seat, "actionType": 1, "chips": 0}
+
+        def notify(seat, to_call):
+            return {"seatid": seat, "call_need_chips": to_call,
+                    "min_chipin": 100000 if to_call else 0,
+                    "max_chipin": 1400000}
+
+        entrada = [
+            rec("h0-info", "MttInfoRSP",
+                {"sng_info": {
+                    "game_mode": "GAME_MODE_NLH_MTT",
+                    "room_type": "MTT_ROOM", "blind": 50000,
+                    "seat_num": 9,
+                    "reward_mode": "MTT_TOP_HEAVY"}}),
+            rec("h0-rank", "MttMyRankInfoBRC",
+                {"alive_player_num": 48, "itm_player_num": 20,
+                 "rank": 44}),
+            rec("h0-blind", "BlindStatusBRC",
+                {"current_blind_level": 9, "next_blind": 60000,
+                 "time": 600, "cur_blind": 50000}),
+            rec("h0-win", "WinnerRSP",
+                {"winner": [], "current_profit": profit}),
+        ]
+        mano = [
+            rec("h1-dealer", "DealerInfoRSP",
+                dealer("torneo-15109999-mano1", 4, 5, 6,
+                       start_info)),
+            rec("h1-hint", "RoundHintMultipleTableRSP", hint(50000)),
+            rec("h1-rs", "RoundStartBRC",
+                {"stage": "ROUND_PRE_FLOP", "cur_blind": 50000}),
+            rec("h1-hc", "HandCardRSP",
+                {"card1": 526, "card2": 1038, "canViewHand": True}),
+            rec("h1-sb", "ActionBRC", post(5, 8, 50000)),
+            rec("h1-bb", "ActionBRC", post(6, 9, 100000)),
+            rec("h1-f7", "ActionBRC", fold(7)),
+            rec("h1-f8", "ActionBRC", fold(8)),
+            rec("h1-f0", "ActionBRC", fold(0)),
+            rec("h1-f1", "ActionBRC", fold(1)),
+            rec("h1-f2", "ActionBRC", fold(2)),
+            rec("h1-f3", "ActionBRC", fold(3)),
+            rec("h1-f4", "ActionBRC", fold(4)),
+            rec("h1-notify", "ActionNotifyBRC", notify(5, 50000)),
+        ]
+        for registro in entrada + mano:
+            feed_server._cc_ingest_packet(
+                "jugador1", paquete_cspacket(registro))
+        translator = feed_server._CC_TRANSLATORS["jugador1"]
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("snapshot"), 1,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hand_start"), 1,
+                         stats)
+        self.assertEqual(stats["sent_by_type"].get("hero_cards"), 1,
+                         stats)
+        self.assertEqual(stats["letra"], "A")
+        self.assertTrue(stats["mesa_creada"])
+        mesa = self._tabla_por_huella("15109999")
+        self.assertIsNotNone(mesa)
+        self.assertEqual(mesa["variant"], "HOLDEM")
+        self.assertEqual(mesa["big_blind"], 100000.0)
+        self.assertEqual(mesa["num_seats"], 9)
+        estado = self._feed.status(int(mesa["id"]))
+        self.assertEqual(estado["descriptor"]["format"], "torneo")
+        self.assertAlmostEqual(
+            estado["descriptor"]["display_factor"], 0.01)
+        bloque = estado["tournament"]
+        self.assertIsNotNone(bloque, estado)
+        self.assertEqual(bloque["players_remaining"], 48)
+        self.assertEqual(bloque["places_paid"], 20)
+        self.assertEqual(bloque["prizes_buyins"], [1.0])
+        self.assertEqual(bloque["level"], 9)
+        # El consejo llegó por el CC como SCAction, con la capa
+        # ICM (la explicación trae «tournament» con su tier) y
+        # con AA preflop el héroe NO foldea pagando media ciega.
+        self.assertTrue(self.bridge.sent, self.bridge.sent)
+        consejo = self.bridge.sent[-1][1]
+        self.assertEqual(consejo["action"] in ("RAISE", "CALL"), True,
+                         consejo)
+        self.assertGreaterEqual(consejo["amount"], 50000.0, consejo)
+        self.assertAlmostEqual(consejo["display_factor"], 0.01)
+        # La explicación del consejo trae la capa de torneo: la
+        # puerta ICM corrió (tier + stack del héroe en BB).
+        info_torneo = consejo.get("explanation", {}).get("tournament")
+        self.assertIsNotNone(info_torneo, consejo)
+        self.assertIn(info_torneo.get("tier"),
+                      ("normal", "empuje", "desesperación"),
+                      info_torneo)
+        self.assertEqual(info_torneo.get("contexto"), "declarado",
+                         info_torneo)
+
+    def test_torneo_holdem_mtt_entity_se_detecta_por_room_type(self):
+        # El game_mode genérico de torneo de PPP es
+        # «GAME_MODE_MTT_ENTITY» (numérico 17): NO trae NLH ni
+        # HOLD, así que por game_mode solo no se sabe si es
+        # Hold'em u Omaha. Lo que lo distingue es el room_type:
+        # «MTT_ROOM» (sin OMAHA) es un torneo de Hold'em, mientras
+        # que «OMAHA_MTT_ROOM» es de Omaha. El traductor debe
+        # inferir HOLDEM del room_type cuando el game_mode es el
+        # genérico de torneo. Misma mano que el test anterior
+        # (héroe SB con AA), solo cambia el game_mode.
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        self._feed._advice_sims = 300
+        stacks = [1500000, 1200000, 900000, 2000000, 1100000,
+                  1400000, 800000, 1700000, 1000000]
+        start_info = [{"seatid": i, "chips": chips,
+                       "isInGame": True}
+                      for i, chips in enumerate(stacks)]
+        profit = [{"seatid": i,
+                   "uid": 1001 if i == 5 else 1002 + i,
+                   "current_profit": 0} for i in range(9)]
+
+        def hint(blind):
+            return {"roomtype": 2, "blind": blind, "ante": 0,
+                    "roomid": 15109998,
+                    "room_name": "MTT Holdem",
+                    "seat_num": 9, "room_mode": "ROOM_MODE_CLUB",
+                    "room_type": "MTT_ROOM",
+                    "game_mode": "GAME_MODE_MTT_ENTITY"}
+
+        def dealer(gameid, d, sb, bb, info):
+            return {"start_info": [dict(x) for x in info],
+                    "gameid": gameid, "is_in_squid_round": False,
+                    "dealer": d, "small_blind": sb, "big_blind": bb}
+
+        def post(seat, tipo, chips):
+            return {"seatid": seat, "actionType": tipo,
+                    "chips": chips}
+
+        def fold(seat):
+            return {"seatid": seat, "actionType": 1, "chips": 0}
+
+        def notify(seat, to_call):
+            return {"seatid": seat, "call_need_chips": to_call,
+                    "min_chipin": 100000 if to_call else 0,
+                    "max_chipin": 1400000}
+
+        entrada = [
+            rec("e0-info", "MttInfoRSP",
+                {"sng_info": {
+                    "game_mode": "GAME_MODE_MTT_ENTITY",
+                    "room_type": "MTT_ROOM", "blind": 50000,
+                    "seat_num": 9,
+                    "reward_mode": "MTT_TOP_HEAVY"}}),
+            rec("e0-rank", "MttMyRankInfoBRC",
+                {"alive_player_num": 48, "itm_player_num": 20,
+                 "rank": 44}),
+            rec("e0-blind", "BlindStatusBRC",
+                {"current_blind_level": 9, "next_blind": 60000,
+                 "time": 600, "cur_blind": 50000}),
+            rec("e0-win", "WinnerRSP",
+                {"winner": [], "current_profit": profit}),
+        ]
+        mano = [
+            rec("e1-dealer", "DealerInfoRSP",
+                dealer("torneo-15109998-mano1", 4, 5, 6,
+                       start_info)),
+            rec("e1-hint", "RoundHintMultipleTableRSP", hint(50000)),
+            rec("e1-rs", "RoundStartBRC",
+                {"stage": "ROUND_PRE_FLOP", "cur_blind": 50000}),
+            rec("e1-hc", "HandCardRSP",
+                {"card1": 526, "card2": 1038, "canViewHand": True}),
+            rec("e1-sb", "ActionBRC", post(5, 8, 50000)),
+            rec("e1-bb", "ActionBRC", post(6, 9, 100000)),
+            rec("e1-f7", "ActionBRC", fold(7)),
+            rec("e1-f8", "ActionBRC", fold(8)),
+            rec("e1-f0", "ActionBRC", fold(0)),
+            rec("e1-f1", "ActionBRC", fold(1)),
+            rec("e1-f2", "ActionBRC", fold(2)),
+            rec("e1-f3", "ActionBRC", fold(3)),
+            rec("e1-f4", "ActionBRC", fold(4)),
+            rec("e1-notify", "ActionNotifyBRC", notify(5, 50000)),
+        ]
+        for registro in entrada + mano:
+            feed_server._cc_ingest_packet(
+                "jugador1", paquete_cspacket(registro))
+        translator = feed_server._CC_TRANSLATORS["jugador1"]
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("snapshot"), 1,
+                         stats)
+        self.assertEqual(stats["letra"], "A")
+        mesa = self._tabla_por_huella("15109998")
+        self.assertIsNotNone(mesa)
+        self.assertEqual(mesa["variant"], "HOLDEM")
+        self.assertEqual(mesa["num_seats"], 9)
+        estado = self._feed.status(int(mesa["id"]))
+        self.assertEqual(estado["descriptor"]["format"], "torneo")
+        self.assertTrue(self.bridge.sent, self.bridge.sent)
+        consejo = self.bridge.sent[-1][1]
+        self.assertEqual(consejo["action"] in ("RAISE", "CALL"), True,
+                         consejo)
+        self.assertIsNotNone(
+            consejo.get("explanation", {}).get("tournament"), consejo)
+
+    def test_torneo_omaha_mtt_entity_no_se_confunde_con_holdem(self):
+        # Contrapeso del fallback: con room_type «OMAHA_MTT_ROOM»
+        # y game_mode genérico «GAME_MODE_MTT_ENTITY» NO se infiere
+        # HOLDEM (es Omaha, pero no se sabe si PLO5 o PLO6). El
+        # snapshot queda retenido («variante no conocida») y no se
+        # crea mesa ni se aconseja: mejor no aconsejar que aconsejar
+        # con la variante equivocada.
+        feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
+        feed_server._CC_CARD_CODEC_LOADED = True
+        stacks = [1500000, 1200000, 900000, 2000000, 1100000,
+                  1400000]
+        start_info = [{"seatid": i, "chips": chips,
+                       "isInGame": True}
+                      for i, chips in enumerate(stacks)]
+        profit = [{"seatid": i,
+                   "uid": 1001 if i == 5 else 1002 + i,
+                   "current_profit": 0} for i in range(6)]
+
+        def hint(blind):
+            return {"roomtype": 27, "blind": blind, "ante": 0,
+                    "roomid": 15109997,
+                    "room_name": "MTT Omaha",
+                    "seat_num": 6, "room_mode": "ROOM_MODE_CLUB",
+                    "room_type": "OMAHA_MTT_ROOM",
+                    "game_mode": "GAME_MODE_MTT_ENTITY"}
+
+        entrada = [
+            rec("o0-info", "MttInfoRSP",
+                {"sng_info": {
+                    "game_mode": "GAME_MODE_MTT_ENTITY",
+                    "room_type": "OMAHA_MTT_ROOM", "blind": 50000,
+                    "seat_num": 6,
+                    "reward_mode": "MTT_TOP_HEAVY"}}),
+            rec("o0-rank", "MttMyRankInfoBRC",
+                {"alive_player_num": 48, "itm_player_num": 20,
+                 "rank": 44}),
+            rec("o0-blind", "BlindStatusBRC",
+                {"current_blind_level": 9, "next_blind": 60000,
+                 "time": 600, "cur_blind": 50000}),
+            rec("o0-win", "WinnerRSP",
+                {"winner": [], "current_profit": profit}),
+        ]
+        mano = [
+            rec("o1-dealer", "DealerInfoRSP",
+                {"start_info": [dict(x) for x in start_info],
+                 "gameid": "torneo-15109997-mano1",
+                 "is_in_squid_round": False,
+                 "dealer": 4, "small_blind": 50000,
+                 "big_blind": 100000}),
+            rec("o1-hint", "RoundHintMultipleTableRSP", hint(50000)),
+            rec("o1-rs", "RoundStartBRC",
+                {"stage": "ROUND_PRE_FLOP", "cur_blind": 50000}),
+        ]
+        for registro in entrada + mano:
+            feed_server._cc_ingest_packet(
+                "jugador1", paquete_cspacket(registro))
+        translator = feed_server._CC_TRANSLATORS["jugador1"]
+        stats = translator.stats()
+        self.assertEqual(stats["sent_by_type"].get("snapshot"), None,
+                         stats)
+        self.assertFalse(stats["mesa_creada"])
+        self.assertIsNone(self._tabla_por_huella("15109997"))
+        self.assertEqual(self.bridge.sent, [])
+
     def test_torneo_rebuy_cambio_mesa_sigue_aconsejando(self):
         # Vivo 2026-12-03, jugador3, torneo MTT PLO5 PKO roomid
         # 15122163, mesa 10, letra A, buy-in 35. Mano #170 (foto):
@@ -2248,6 +2691,57 @@ class TestIngestaServidor(unittest.TestCase):
         self.assertEqual(sesion.button, 6, stats)
         self.assertGreaterEqual(len(self.bridge.sent), 2,
                                 "consejo en las dos manos")
+    def _alimentar(self, registros, usuario="jugador1"):
+        """Alimenta registros por la ingesta CC y devuelve los
+        payloads que devolvió _cc_apply_event al aplicarlos (con
+        su «advice» cuando hubo consejo)."""
+        vistos = []
+        original = feed_server._cc_apply_event
+
+        def envoltorio(device_id, event):
+            payload = original(device_id, event)
+            vistos.append(payload)
+            return payload
+
+        feed_server._cc_apply_event = envoltorio
+        try:
+            for registro in registros:
+                feed_server._cc_ingest_packet(
+                    usuario, paquete_cspacket(registro))
+        finally:
+            feed_server._cc_apply_event = original
+        return vistos
+
+    def test_mano_holdem_completa_crea_mesa_asigna_letra_y_aconseja(self):
+        vistos = self._alimentar(mano_holdem_legal())
+        translator = feed_server._CC_TRANSLATORS["jugador1"]
+        stats = translator.stats()
+        self.assertEqual(stats["sent"], 21, stats)
+        self.assertEqual(stats["sent_by_type"],
+                         {"snapshot": 1, "hand_start": 1, "hero_cards": 1,
+                          "action": 14, "board": 3, "hand_end": 1})
+        self.assertEqual(stats["untranslated"], [])
+        self.assertEqual(stats["letra"], "A")
+        mesa = self._tabla_por_huella("102")
+        self.assertIsNotNone(mesa)
+        self.assertEqual(mesa["variant"], "HOLDEM")
+        self.assertEqual(mesa["big_blind"], 20.0)
+        self.assertEqual(mesa["num_seats"], 6)
+        self.assertEqual(translator.table, int(mesa["id"]))
+        estado = self._feed.status(int(mesa["id"]))
+        self.assertEqual(estado["last_seq"], 21)
+        self.assertEqual(estado["phase"], "idle")
+        # El consejo llegó con el motor Hold'em (variant HOLDEM).
+        consejos = [p.get("advice") for p in vistos
+                    if isinstance(p, dict) and p.get("advice")]
+        self.assertTrue(consejos, "el consejo debió llegar en "
+                        "algún evento de la mano")
+        for consejo in consejos:
+            self.assertEqual(consejo.get("variant"), "HOLDEM", consejo)
+            self.assertTrue(consejo.get("available"), consejo)
+        # Y volvió por el CC como SCAction al jugador1.
+        self.assertTrue(self.bridge.sent,
+                        "el consejo debió llegar como SCAction")
         for device_id, decision in self.bridge.sent:
             self.assertEqual(device_id, "jugador1")
             self.assertIn(decision["action"],
@@ -2257,22 +2751,32 @@ class TestIngestaServidor(unittest.TestCase):
         # Regla de Hugo (2026-12-03): el cerebro nunca manda una
         # subida por encima del máximo legal. El héroe tiene top
         # set en el flop (A♠A♥K♠K♥ + A♦K♣2♥) y el cerebro quiere
-        # apostar 42 (la mitad del bote, 84), pero los rivales
-        # solo tienen 36 fichas cada uno tras igualar el preflop:
-        # el tope efectivo es 50 en total (14 ya apostados + 36
-        # que alguien puede igualar), así que el consejo sale
-        # como RAISE 36 (42 recortado a 50 − 14), con la nota
+        # apostar 28 (la mitad del bote, 56), pero los rivales que
+        # quedan solo tienen 16 fichas cada uno tras igualar el
+        # preflop (stack inicial 30, dos foldearon preflop): el
+        # tope efectivo es 16 en total, así que el consejo sale
+        # como RAISE 16 (28 recortado a 16), con la nota
         # raise_capado. Los números son el resultado determinista
         # de esta secuencia fija (semilla del consejo fijada por
         # mano y nº de acciones); lo que se afirma es el recorte,
         # no la elección del cerebro.
+        #
+        # (2026-12-04, mano 20 mesa 14): antes el recorte se
+        # ejercía con un SEGUNDO consejo preflop — tras igualar
+        # todos la subida del héroe, el turno volvía a él y el
+        # cerebro re-subía. Ese segundo consejo es el consejo
+        # rancio: el héroe ya actuó en la calle y no hay nada
+        # nuevo que enfrentar, así que `_next_actor` ya no
+        # devuelve el turno (fin de ronda) y ese segundo consejo
+        # no sale. El recorte se ejerce ahora con la apuesta del
+        # flop, que es el primer consejo de la calle.
         feed_server._CC_CARD_CODEC = PppCardCodec(CC_CARD_MAP)
         feed_server._CC_CARD_CODEC_LOADED = True
         gameid = "261202202334-15084276-0000471-1"
         start_info = [{"seatid": i, "chips": chips,
                        "isInGame": True}
                       for i, chips in enumerate(
-                          [5000, 50, 50, 50, 50, 50])]
+                          [5000, 30, 30, 30, 30, 30])]
         profit = [{"seatid": i, "uid": 1001 + i,
                    "current_profit": 0} for i in range(6)]
         hint = {"roomtype": 24, "blind": 7, "ante": 0,
@@ -2298,10 +2802,10 @@ class TestIngestaServidor(unittest.TestCase):
                  "card4": 781, "card5": 268, "canViewHand": True}),
             rec("s-sb", "ActionBRC",
                 {"seatid": 4, "actionType": "ACTION_SB", "chips": 2,
-                 "handChips": 48}),
+                 "handChips": 28}),
             rec("s-bb", "ActionBRC",
                 {"seatid": 5, "actionType": "ACTION_BB", "chips": 4,
-                 "handChips": 46}),
+                 "handChips": 26}),
             rec("s-n0", "ActionNotifyBRC",
                 {"seatid": 0, "call_need_chips": 4,
                  "min_chipin": 4, "max_chipin": 500}),
@@ -2312,19 +2816,19 @@ class TestIngestaServidor(unittest.TestCase):
                  "chips": 14, "handChips": 4986}),
             rec("s-c1", "ActionBRC",
                 {"seatid": 1, "actionType": "ACTION_CALL",
-                 "chips": 14, "handChips": 36}),
+                 "chips": 14, "handChips": 16}),
             rec("s-c2", "ActionBRC",
-                {"seatid": 2, "actionType": "ACTION_CALL",
-                 "chips": 14, "handChips": 36}),
+                {"seatid": 2, "actionType": "ACTION_FOLD",
+                 "chips": 0, "handChips": 30}),
             rec("s-c3", "ActionBRC",
-                {"seatid": 3, "actionType": "ACTION_CALL",
-                 "chips": 14, "handChips": 36}),
+                {"seatid": 3, "actionType": "ACTION_FOLD",
+                 "chips": 0, "handChips": 30}),
             rec("s-c4", "ActionBRC",
                 {"seatid": 4, "actionType": "ACTION_CALL",
-                 "chips": 12, "handChips": 36}),
+                 "chips": 12, "handChips": 16}),
             rec("s-c5", "ActionBRC",
                 {"seatid": 5, "actionType": "ACTION_CALL",
-                 "chips": 10, "handChips": 36}),
+                 "chips": 10, "handChips": 16}),
             rec("s-flop", "RoundStartBRC",
                 {"stage": "ROUND_FLOP", "board": [270, 525, 770],
                  "cur_blind": 2}),
@@ -2353,19 +2857,58 @@ class TestIngestaServidor(unittest.TestCase):
             "sin_mano_activa": 1, "sin_snapshot": 2,
             "pista_mesa": 1, "notificacion_turno": 2}, stats)
         # La subida del consejo está recortada al tope efectivo:
-        # el cerebro pidió 42 y salió 36 (tope 50 − 14 apostados).
+        # el cerebro pidió 28 (mitad del bote 56) y salió 16 (lo
+        # que un rival vivo puede igualar).
         subidas = [d for _dev, d in self.bridge.sent
                    if d["action"] in ("RAISE", "BET")]
         self.assertEqual(len(subidas), 1, self.bridge.sent)
-        self.assertEqual(subidas[0]["amount"], 36.0, subidas)
+        self.assertEqual(subidas[0]["amount"], 16.0, subidas)
         self.assertEqual(
             subidas[0]["explanation"]["raise_capado"],
-            {"pedido": 42.0, "tope": 50.0, "accion": "RAISE",
+            {"pedido": 28.0, "tope": 16.0, "accion": "RAISE",
              "motivo": "subida recortada al máximo legal"},
             subidas)
         for _dev, decision in self.bridge.sent:
             self.assertIn(decision["action"],
                           ("CHECK", "CALL", "BET", "RAISE", "FOLD"))
+    def test_mesa_holdem_de_9_asientos_acepta_y_aconseja(self):
+        vistos = self._alimentar(mano_holdem_9_asientos())
+        translator = feed_server._CC_TRANSLATORS["jugador1"]
+        stats = translator.stats()
+        self.assertEqual(stats["sent"], 13, stats)
+        self.assertEqual(stats["sent_by_type"],
+                         {"snapshot": 1, "hand_start": 1, "hero_cards": 1,
+                          "action": 10})
+        self.assertEqual(stats["untranslated"], [])
+        self.assertEqual(stats["letra"], "A")
+        mesa = self._tabla_por_huella("103")
+        self.assertIsNotNone(mesa)
+        self.assertEqual(mesa["variant"], "HOLDEM")
+        self.assertEqual(mesa["num_seats"], 9)
+        self.assertEqual(translator.table, int(mesa["id"]))
+        consejos = [p.get("advice") for p in vistos
+                    if isinstance(p, dict) and p.get("advice")]
+        self.assertTrue(consejos, "el consejo debió llegar cuando "
+                        "el turno volvió al héroe (tras el fold del "
+                        "botón)")
+        for consejo in consejos:
+            self.assertEqual(consejo.get("variant"), "HOLDEM", consejo)
+            self.assertTrue(consejo.get("available"), consejo)
+        self.assertTrue(self.bridge.sent,
+                        "el consejo debió llegar como SCAction")
+
+    def test_holdem_sin_bote_no_pide_decision_al_motor(self):
+        # Al inicio de la mano (bote 0, nada por igualar) el héroe
+        # es la ciega chica: el posteo es forzado y el motor
+        # Hold'em lo rechaza (pot + to_call <= 0). El consejo debe
+        # devolver no disponible, no tumbar el flujo.
+        registros = mano_holdem_9_asientos()[:4]
+        self._alimentar(registros)
+        mesa = self._tabla_por_huella("103")
+        self.assertIsNotNone(mesa)
+        consejo = self._feed.advice(int(mesa["id"]), sims=50)
+        self.assertFalse(consejo.get("available"), consejo)
+        self.assertIn("posteo forzado", consejo.get("note") or "")
 
     def test_usuario_sin_panel_no_asigna_letra_pero_no_tumba(self):
         for registro in mano_plo5_legal():
@@ -2555,6 +3098,24 @@ class TestClipRaise(unittest.TestCase):
             got = clip_raise_to_legal(
                 action, 10.0, limits=self._limits(), street_bet=0.0)
             self.assertEqual(got, (action, 10.0, None))
+
+
+class TestPosiciones(unittest.TestCase):
+    """position_name con 8 y 9 ocupados (mesas Hold'em grandes)."""
+
+    def test_8_y_9_ocupados_tienen_nombre(self):
+        ocupados9 = list(range(1, 10))
+        self.assertEqual(
+            [position_name(ocupados9, 5, s) for s in ocupados9],
+            ["MP", "MP+1", "HJ", "CO", "BTN", "SB", "BB", "UTG",
+             "UTG+1"])
+        ocupados8 = list(range(1, 9))
+        self.assertEqual(
+            [position_name(ocupados8, 5, s) for s in ocupados8],
+            ["UTG+1", "MP", "HJ", "CO", "BTN", "SB", "BB", "UTG"])
+        # Con 7 o menos, lo de siempre.
+        self.assertEqual(position_name(list(range(1, 8)), 3, 3), "BTN")
+        self.assertEqual(position_name(list(range(1, 8)), 3, 6), "UTG")
 
 
 class TestPuenteRobusto(unittest.TestCase):
@@ -4628,9 +5189,9 @@ class TestStandUpMediaMano(TestIngestaServidor):
         return rec(prefijo, "ActionBRC", js)
 
     def _alimentar(self, registros):
-        for registro in registros:
-            feed_server._cc_ingest_packet(
-                "jugador1", paquete_cspacket(registro))
+        # Devuelve los payloads como la base: los tests heredados
+        # (Hold'em) los usan para leer el consejo.
+        return super()._alimentar(registros)
 
     def _traductor_y_mesa(self):
         translator = feed_server._CC_TRANSLATORS["jugador1"]
@@ -4880,9 +5441,9 @@ class TestBotonMuertoYRelevo(TestIngestaServidor):
     GAMEID_3 = "261202202334-15084276-0000473-1"
 
     def _alimentar(self, registros):
-        for registro in registros:
-            feed_server._cc_ingest_packet(
-                "jugador1", paquete_cspacket(registro))
+        # Devuelve los payloads como la base: los tests heredados
+        # (Hold'em) los usan para leer el consejo.
+        return super()._alimentar(registros)
 
     def _accion(self, prefijo, seatid, tipo, chips, hand_chips=None):
         js = {"seatid": seatid, "actionType": tipo, "chips": chips}
