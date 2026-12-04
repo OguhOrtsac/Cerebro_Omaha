@@ -21,6 +21,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -349,7 +350,16 @@ class CartasEnVivoTest(unittest.TestCase):
         self.assertEqual(por_asiento[3]["folded"], True)
 
     def test_mesas_activas_marca_la_mesa(self):
+        # Filtro estricto (2026-12-04, bug 8): la mesa solo aparece
+        # en «Mesas activas» si hay un jugador nuestro sentado y
+        # con su dispositivo conectado por CC AHORA. Sin puente CC
+        # (o sin conexión viva) la mesa NO aparece aunque tenga
+        # mano en curso.
         self._alimentar_mano()
+        cc = mock.Mock()
+        cc.is_connected = lambda dispositivo: dispositivo in (
+            "jugador1", "jugador2")
+        feed_server._CC = cc
         status, cuerpo = self._call_get_admin(
             "/panel/api/admin/mesas-activas")
         self.assertEqual(status, 200, cuerpo)
@@ -363,6 +373,13 @@ class CartasEnVivoTest(unittest.TestCase):
         self.assertEqual(mesa["jugadores"], 3)
         self.assertEqual(mesa["rivales"], 1)
         self.assertEqual(mesa["con_cartas"], 2)
+        # Sin conexión viva, la mesa no aparece (aunque la mano
+        # siga en curso y haya tenido actividad hoy).
+        cc.is_connected = lambda dispositivo: False
+        status, cuerpo = self._call_get_admin(
+            "/panel/api/admin/mesas-activas")
+        self.assertEqual(status, 200, cuerpo)
+        self.assertEqual(len(cuerpo["mesas"]), 0)
 
     def test_sin_sesion_401(self):
         self._alimentar_mano()

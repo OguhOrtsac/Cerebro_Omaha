@@ -295,10 +295,14 @@ class TestInterruptorCompaneros(unittest.TestCase):
                  accion_r, monto_r, consejo_r.get("equity"),
                  accion_on, monto_on, consejo_on.get("equity")))
 
-    def test_vista_off_panel_sin_cartas_equipo(self):
-        """APAGADO: la vista en vivo no muestra las cartas del
-        equipo (ni «yo» ni «compañero»); el board (público) y el
-        rival no cambian. PRENDIDO: las muestra como hoy."""
+    def test_vista_off_panel_si_muestra_cartas_equipo(self):
+        """APAGADO: la vista en vivo SIGUE mostrando las cartas del
+        equipo (ni «yo» ni «compañero» se ocultan); el board
+        (público) y el rival no cambian. El interruptor solo apaga
+        el USO de las cartas del compañero en el consejo del
+        cerebro (cubierto por los otros tests); el panel es solo
+        para el superadmin y Hugo necesita ver las cartas para
+        verificar que se leyeron bien (2026-12-04, bug 9)."""
         self._alimentar_equipo(self.table_id)
         vista = self._feed.cards_view(self.table_id)
         por_asiento = {j["seat"]: j for j in vista["jugadores"]}
@@ -308,16 +312,16 @@ class TestInterruptorCompaneros(unittest.TestCase):
         self._feed.set_vista_companeros(False)
         vista = self._feed.cards_view(self.table_id)
         por_asiento = {j["seat"]: j for j in vista["jugadores"]}
-        self.assertIsNone(por_asiento[1]["cartas"],
-                          "con la vista apagada el panel no muestra "
-                          "ni las cartas del héroe")
-        self.assertIsNone(por_asiento[2]["cartas"],
-                          "con la vista apagada el panel no muestra "
-                          "las cartas del compañero")
+        self.assertEqual(por_asiento[1]["cartas"], HERO,
+                         "con la vista apagada el panel SIGUE "
+                         "mostrando las cartas del héroe")
+        self.assertEqual(por_asiento[2]["cartas"], COMPA,
+                         "con la vista apagada el panel SIGUE "
+                         "mostrando las cartas del compañero")
         self.assertIsNone(por_asiento[3]["cartas"])
         self.assertEqual(vista["boards"], [FLOP],
                          "el board público se sigue mostrando")
-        # Volver a prender: las cartas vuelven (reversible).
+        # Volver a prender: las cartas siguen (reversible).
         self._feed.set_vista_companeros(True)
         vista = self._feed.cards_view(self.table_id)
         por_asiento = {j["seat"]: j for j in vista["jugadores"]}

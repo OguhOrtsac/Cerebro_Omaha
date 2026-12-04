@@ -159,12 +159,6 @@
     <!-- ================= CONECTADOS ================= -->
     <section class="vista activa" id="vista-conectados">
       <div class="card" data-card>
-        <button class="card-head">🟢 Conectados ahora <span class="chev">▾</span></button>
-        <div class="card-body" id="conectados-lista">
-          <p class="vacio">Cargando…</p>
-        </div>
-      </div>
-      <div class="card" data-card>
         <button class="card-head">🎴 En la mesa (asignados) <span class="chev">▾</span></button>
         <div class="card-body" id="asignados-lista">
           <p class="vacio">Cargando…</p>
@@ -394,10 +388,12 @@ $("#btn-salir").addEventListener("click", async () => {
 let usuariosCache = [];
 async function cargarConectados() {
   const data = await api("GET", "/panel/api/admin/conectados");
-  const lista = $("#conectados-lista");
-  // Por DISPOSITIVO (punto 2): cada sesión viva es una fila —
-  // un mismo usuario en dos emuladores sale dos veces, con el
-  // AndroidID corto del dispositivo que su asignación declara.
+  // «Conectados ahora» ELIMINADO (2026-12-04, Hugo: la sección
+  // siempre estaba vacía, mejor quitarla). Esta función ya solo
+  // llena «En la mesa (asignados)» con data.mesas; el endpoint
+  // /panel/api/admin/conectados sigue porque alimenta esa lista.
+  // Por DISPOSITIVO: el AndroidID corto del dispositivo que su
+  // asignación declara.
   const dispCorto = a => {
     const d = a && a.dispositivo ? String(a.dispositivo) : "";
     if (!d) return "";
@@ -406,27 +402,6 @@ async function cargarConectados() {
       : (d === a.usuario ? "" : d);
     return resto ? ` · disp. ${esc(resto.slice(0, 8))}…` : "";
   };
-  const sesiones = (data.sesiones && data.sesiones.length)
-    ? data.sesiones : (data.conectados || []);
-  if (!sesiones.length) {
-    lista.innerHTML = '<p class="vacio">Nadie conectado ahora. ' +
-      'Cuando un jugador entre en la aplicación, aparece aquí.</p>';
-  } else {
-    lista.innerHTML = sesiones.map(u => {
-      const deLaMesa = (u.asignaciones || []).filter(a =>
-        !u.mesa_actual || a.table_id === u.mesa_actual);
-      const asig = deLaMesa.map(a =>
-        `<span class="letra">${esc(a.letra)}</span>` +
-        `<span class="chip">${esc(a.modelo || "sin modelo")}</span>`).join(" ");
-      const disp = deLaMesa.map(dispCorto).find(x => x) || "";
-      return `<div class="fila"><span class="punto"></span>` +
-        `<div class="crece"><span class="nombre">${esc(u.nombre || u.usuario)}</span> ` +
-        `<span class="detalle">@${esc(u.usuario)}${disp}</span>` +
-        `<div class="detalle">último latido hace ${fmt(u.hace_s)} s` +
-        (u.mesa_actual ? ` · en la mesa nº ${u.mesa_actual}` : "") +
-        `</div></div>${asig || '<span class="chip pendiente">sin letra</span>'}</div>`;
-    }).join("");
-  }
   const asig = $("#asignados-lista");
   const filas = [];
   (data.mesas || []).forEach(m => {

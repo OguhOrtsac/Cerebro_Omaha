@@ -240,10 +240,24 @@ def resolve_event_table(store, event: dict
     que el evento trae (o None si no trae ninguno) y el camino
     de siempre decide.
 
-    Si el evento trae huella Y nº de mesa y no coinciden, es
-    HUELLA_NO_COINCIDE: la huella manda sobre el nº, y un nº
-    que apunte a otra mesa es un error del alimentador, no una
-    preferencia silenciosa.
+    Si el evento trae huella Y nº de mesa y no coinciden, la
+    huella (roomid) manda sobre el nº: el nº es un resto de la
+    mesa anterior del alimentador (cambio de mesa sin reset) y
+    se registra el conflicto como aviso, sin tumbar el evento
+    (vivo 2026-12-04, mesas 17/18: el nº 17 apuntaba a la mesa
+    vieja y el 409 dejaba al jugador sin mesa ni consejo).
+
+    Si un snapshot trae una variante distinta a la de la mesa
+    que ya existe para ese roomid, NO se crea una segunda mesa:
+    la primera que estableció la mesa manda; el snapshot se
+    acepta para esa mesa con SU variante (se pisa la del evento
+    para no corromper el declared del feed) y se registra el
+    conflicto como aviso. EXCEPCIÓN: la promoción a doble board
+    en juego (misma base + «_DB», p. ej. PLO6 -> PLO6_DB cuando
+    el tráfico trae second_board) NO es conflicto: la variante
+    del evento pasa tal cual para que la unión la aplique como
+    promoción; pisarla dejaría la mesa sencilla y el board de 2
+    se rechazaría con NUMERO_CARTAS.
 
     ``avisos`` trae la comprobación ``tid`` vs ``roomid`` cuando
     discrepan (sin tumbar el evento).
@@ -260,11 +274,47 @@ def resolve_event_table(store, event: dict
     found = store.find_by_huella(key)
     if found is not None:
         if table_id is not None and int(found["id"]) != table_id:
-            raise TableResolutionError(
-                "HUELLA_NO_COINCIDE",
-                f"La huella {key} es la mesa nº {found['id']} del "
-                f"programa, no la nº {table_id}.",
-                status=409)
+            # La huella manda sobre el nº (ver docstring): el nº
+            # es un resto de la mesa anterior; se registra y se
+            # sigue la huella, sin tumbar el evento.
+            avisos.append({
+                "code": "HUELLA_NO_COINCIDE",
+                "message": f"La huella {key} es la mesa nº "
+                           f"{found['id']} del programa, no la nº "
+                           f"{table_id}: manda la huella (el nº es "
+                           "de la mesa anterior del alimentador)."})
+        if event.get("type") == "snapshot" \
+                and event.get("variant") is not None \
+                and event.get("variant") != found.get("variant"):
+            # Promoción a doble board EN JUEGO (misma base + _DB):
+            # el snapshot re-emitido declara PLO6_DB porque el
+            # tráfico trajo second_board (vivo 2026-12-03, mano
+            # #321). NO es un conflicto: la variante del evento
+            # pasa tal cual para que la unión la aplique como
+            # promoción (snapshot_is_variant_promotion); pisarla
+            # a la sencilla dejaría la mesa en PLO6 y el board de
+            # 2 se rechazaría con NUMERO_CARTAS.
+            _base = str(found.get("variant") or "")
+            _nueva = str(event.get("variant") or "")
+            if _base in ("PLO5", "PLO6") \
+                    and _nueva == _base + "_DB":
+                return int(found["id"]), False, avisos
+            # Conflicto de variante para el mismo roomid: la
+            # primera que estableció la mesa manda. Se pisa la
+            # variante (y los boards) del evento con la de la
+            # mesa para que el feed no corrompa su declared, y
+            # se registra el conflicto.
+            avisos.append({
+                "code": "VARIANTE_CONFLICTO",
+                "message": f"La mesa nº {found['id']} (huella "
+                           f"{key}) es {found.get('variant')} pero "
+                           f"el snapshot declara "
+                           f"{event.get('variant')}: manda la "
+                           "primera (la variante del snapshot se "
+                           "ignora)."})
+            event["variant"] = found.get("variant")
+            event["boards"] = 2 if str(
+                found.get("variant") or "").endswith("_DB") else 1
         return int(found["id"]), False, avisos
     if event.get("type") != "snapshot":
         raise TableResolutionError(

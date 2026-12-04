@@ -237,14 +237,20 @@ class TestResolucion(unittest.TestCase):
         self.assertFalse(creada)
 
     def test_huella_y_numero_que_no_coinciden(self):
+        # 2026-12-04 (mesas 17/18): la huella (roomid) manda
+        # sobre el nº de mesa (resto de la mesa anterior del
+        # alimentador). Ya no se tumba el evento con 409: se
+        # resuelve a la mesa de la huella y el conflicto queda
+        # como aviso.
         table_id, _, _ = resolve_event_table(
             self.store, snapshot(table_key=101))
-        with self.assertRaises(TableResolutionError) as ctx:
-            resolve_event_table(
-                self.store, snapshot(table_key=101,
-                                     table=table_id + 5))
-        self.assertEqual(ctx.exception.code, "HUELLA_NO_COINCIDE")
-        self.assertEqual(ctx.exception.status, 409)
+        resuelto, creada, avisos = resolve_event_table(
+            self.store, snapshot(table_key=101,
+                                 table=table_id + 5))
+        self.assertEqual(resuelto, table_id)
+        self.assertFalse(creada)
+        self.assertTrue(any(a.get("code") == "HUELLA_NO_COINCIDE"
+                            for a in avisos), avisos)
 
     def test_evento_sin_snapshot_con_huella_desconocida(self):
         with self.assertRaises(TableResolutionError) as ctx:
@@ -1300,7 +1306,10 @@ class TestMesasDinamicasServidor(unittest.TestCase):
         self.assertEqual(payload.get("error", {}).get("code"),
                          "MESA_NO_EXISTE", payload)
 
-    def test_huella_mas_table_distinto_409(self):
+    def test_huella_mas_table_distinto_resuelve_huella(self):
+        # 2026-12-04 (mesas 17/18): el nº distinto ya no es 409;
+        # la huella manda y el evento se aplica a la mesa de la
+        # huella, con el conflicto como aviso.
         _, p1 = self._post(
             snapshot(table_key=101, num_seats=6, seats=asientos(3),
                      session="ses-j1"), "jugador1")
@@ -1308,9 +1317,11 @@ class TestMesasDinamicasServidor(unittest.TestCase):
             snapshot(table_key=101, table=p1["table"] + 9,
                      num_seats=6, seats=asientos(3),
                      session="ses-j2"), "jugador2")
-        self.assertEqual(status, 409, payload)
-        self.assertEqual(payload.get("error", {}).get("code"),
-                         "HUELLA_NO_COINCIDE", payload)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload.get("table"), p1["table"], payload)
+        avisos = payload.get("avisos") or []
+        self.assertTrue(any(a.get("code") == "HUELLA_NO_COINCIDE"
+                            for a in avisos), payload)
 
 
 if __name__ == "__main__":
