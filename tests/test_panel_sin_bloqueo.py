@@ -171,10 +171,12 @@ class TestConsejoFueraDelLock(TestIngestaServidor):
         observado = []
         orig = self.bridge.send_decision
 
-        def espiar(device_id, decision):
+        def espiar(device_id, decision, *, delay_ms=None,
+                   subtype=0):
             # ¿El hilo que manda el consejo tiene _LOCK tomado?
             observado.append(feed_server._LOCK._is_owned())
-            return orig(device_id, decision)
+            return orig(device_id, decision, delay_ms=delay_ms,
+                        subtype=subtype)
 
         self.bridge.send_decision = espiar
         try:

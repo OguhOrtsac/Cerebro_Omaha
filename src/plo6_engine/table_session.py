@@ -94,6 +94,7 @@ boards declarados, el comportamiento es exactamente el previo.
 
 from __future__ import annotations
 
+import time
 from typing import Optional, Sequence
 
 from .cards import CardError, as_cards, ensure_no_duplicates
@@ -203,6 +204,12 @@ class TableSession:
         self.hand_number: int = 1
         self.hand_active: bool = True
         self.turn_seat: Optional[int] = None
+        # Cuándo empezó el turno vigente (monotónico, segundos):
+        # lo pone set_turn() cada vez que el turno cambia de
+        # asiento. El retardo de la acción se mide desde aquí
+        # (cambio de Hugo 2026-12-04: de 1-3 s desde que le toca
+        # el turno al héroe, no desde que llega el consejo).
+        self.turn_started_at: Optional[float] = None
         # Memoria de la mano (auditoría Shanky §3.1): secuencia de
         # acciones y contadores de subidas (ver docstring del módulo).
         self.action_log: list[dict] = []
@@ -498,11 +505,24 @@ class TableSession:
                 return seat_no
         return None
 
+    def set_turn(self, seat: Optional[int]) -> None:
+        """Fija el turno y sella cuándo empezó.
+
+        Si el asiento cambia (o se fija por primera vez), el
+        turno vigente empieza ahora (``turn_started_at``). Si
+        se repite el mismo asiento, el sello no se toca: el
+        turno no empezó de nuevo.
+        """
+        if seat != self.turn_seat:
+            self.turn_seat = seat
+            self.turn_started_at = (
+                time.monotonic() if seat is not None else None)
+
     def _set_turn_after(self, after: Optional[int]) -> None:
-        self.turn_seat = self._next_actor(after)
+        self.set_turn(self._next_actor(after))
 
     def _advance_turn(self, actor: int) -> None:
-        self.turn_seat = self._next_actor(actor)
+        self.set_turn(self._next_actor(actor))
 
     def _record(
         self,
@@ -746,7 +766,7 @@ class TableSession:
         st.last_action = "Se levantó"
         self._record(seat, "fold", "stand_up", 0.0)
         if self.turn_seat == seat:
-            self.turn_seat = self._next_actor(seat)
+            self.set_turn(self._next_actor(seat))
         return {"action": "stand_up", "seat": seat,
                 "turn_seat": self.turn_seat}
 
@@ -997,7 +1017,7 @@ class TableSession:
             awards[st.seat] = amount
         self._clear_hand_state()
         self.hand_active = False
-        self.turn_seat = None
+        self.set_turn(None)
         return {
             "action": "award_pot",
             "total": total,
@@ -1233,7 +1253,7 @@ class TableSession:
         self.button = button
         self.hand_number = hand_number
         self.hand_active = True
-        self.turn_seat = turn_seat
+        self.set_turn(turn_seat)
         self.action_log = []
         self.raises_street = 0
         self.raises_hand = 0

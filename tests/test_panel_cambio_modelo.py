@@ -485,24 +485,25 @@ class TestEnvioConsejo(unittest.TestCase):
             a.close()
             b.close()
 
-    def test_delay_accion_entre_2000_y_5000_ms(self):
+    def test_delay_accion_entre_1000_y_3000_ms(self):
         # Cambio de Hugo 2026-12-04: el retardo aleatorio de la
-        # acción en SEMI/AUTO pasa de 2000-6000 ms a 2000-5000 ms.
-        # El texto del consejo sigue inmediato; solo cambia el
-        # rango del delay de ejecución.
+        # acción en SEMI/AUTO pasa de 2000-5000 ms a 1000-3000 ms,
+        # y se mide desde que le toca el turno al héroe, no
+        # desde que llega el consejo. El texto del consejo sigue
+        # inmediato; solo cambia el rango del delay de ejecución.
         from cc_server import (  # noqa: E402
             ACTION_DELAY_MAX_MS,
             ACTION_DELAY_MIN_MS,
             decision_delay_ms,
         )
-        self.assertEqual(ACTION_DELAY_MIN_MS, 2000)
-        self.assertEqual(ACTION_DELAY_MAX_MS, 5000)
+        self.assertEqual(ACTION_DELAY_MIN_MS, 1000)
+        self.assertEqual(ACTION_DELAY_MAX_MS, 3000)
         import random as _random
         rng = _random.Random(1234)
         for _ in range(200):
             d = decision_delay_ms("CALL", rng=rng)
-            self.assertGreaterEqual(d, 2000)
-            self.assertLessEqual(d, 5000)
+            self.assertGreaterEqual(d, ACTION_DELAY_MIN_MS)
+            self.assertLessEqual(d, ACTION_DELAY_MAX_MS)
 
 
 # ------------------------------------------------------------------ PANEL

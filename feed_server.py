@@ -106,7 +106,12 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "app_local"))
 
 from cc_ingest import CC_CARD_MAP, CcTranslator, PppCardCodec, load_card_map  # noqa: E402
-from cc_server import CCBridge  # noqa: E402
+from cc_server import (  # noqa: E402
+    ACTION_DELAY_MAX_MS,
+    ACTION_DELAY_MIN_MS,
+    CCBridge,
+    delay_desde_turno,
+)
 from feed_core import FeedHub  # noqa: E402
 from feed_keys import (  # noqa: E402
     check_feed_key,
@@ -1290,7 +1295,29 @@ def _cc_send_advice(table_id, screen, advice):
         dispositivo = asign.get("dispositivo") or asign.get("usuario")
         if not dispositivo:
             return
-        sent = _CC.send_decision(dispositivo, decision)
+        # Retardo desde que empezó el turno (cambio de Hugo
+        # 2026-12-04): la acción debe caer 1-3 s después de que
+        # le toca el turno al héroe, NO 1-3 s después de que
+        # llega el consejo — entre el cálculo y que aparezca el
+        # consejo ya se va el tiempo y el clic nunca llega. Se
+        # descuenta lo ya transcurrido desde que empezó el turno
+        # (turn_started_at de la sesión); si ya pasaron más de
+        # 3 s, el clic es inmediato. Sin sello de turno, se usa
+        # el aleatorio normal (decision_delay_ms). Se lee
+        # _SESSIONS directo, sin _get_session (que toma _LOCK
+        # y puede crear sesión): el consejo se manda FUERA del
+        # candado global, y aquí no se toca.
+        delay_ms = None
+        try:
+            _sesion = _SESSIONS.get(int(table_id)) \
+                if table_id is not None else None
+            _inicio = getattr(_sesion, "turn_started_at", None) \
+                if _sesion is not None else None
+            delay_ms = delay_desde_turno(_inicio)
+        except Exception:
+            delay_ms = None
+        sent = _CC.send_decision(dispositivo, decision,
+                                 delay_ms=delay_ms)
         # El vigilante usa este sello: si el consejo se envió,
         # la mesa no está atorada.
         if sent:
