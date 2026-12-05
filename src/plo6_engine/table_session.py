@@ -1123,7 +1123,22 @@ class TableSession:
             self.boards = cleaned_boards
             self.street_index = self._street_index_for_length(
                 len(cleaned_boards[0]))
-        self._set_turn_after(self.button)
+        # Heads-up (Hugo, 2026-12-04, mesa 21): con solo DOS
+        # jugadores, el botón ES la ciega chica y habla PRIMERO
+        # preflop (regla TDA/WSOP: el botón pone la chica, actúa
+        # primero antes del flop y último en las calles
+        # siguientes). El turno general «primer asiento tras el
+        # botón» le daría el turno a la ciega grande, justo al
+        # revés: el grande recibía consejo cuando no le tocaba y
+        # el botón no lo recibía cuando sí. Con más de dos
+        # jugadores, el turno tras el botón es el de siempre.
+        _vivos = [s for s, st in self._seats.items()
+                  if not st.folded and st.stack > 0
+                  and (self._dealt is None or s in self._dealt)]
+        if len(_vivos) == 2 and self.button in _vivos:
+            self.set_turn(self.button)
+        else:
+            self._set_turn_after(self.button)
         return {"action": "new_hand", "hand_number": self.hand_number,
                 "button": self.button,
                 "boards": [list(b) for b in self.boards]}
