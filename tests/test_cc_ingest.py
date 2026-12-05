@@ -82,7 +82,8 @@ class FakeBridge:
     def __init__(self):
         self.sent = []
 
-    def send_decision(self, device_id, decision):
+    def send_decision(self, device_id, decision, *, delay_ms=None,
+                      subtype=0):
         self.sent.append((device_id, decision))
         return True
 

@@ -415,7 +415,7 @@ class TestDemoraPorDecision(unittest.TestCase):
         finally:
             apk.close()
 
-    def test_todas_en_rango_2_a_6_s_y_no_800(self):
+    def test_todas_en_rango_1_a_3_s_y_no_800(self):
         for action in ("CALL", "CHECK", "RAISE", "BET", "FOLD"):
             for _ in range(5):
                 delay = self._delay_enviado(action, 20.0)
@@ -427,7 +427,7 @@ class TestDemoraPorDecision(unittest.TestCase):
 
     def test_fold_en_el_mismo_rango_que_las_demas(self):
         # Sin distinción por acción: FOLD cae en el mismo
-        # rango 2000-6000 ms que CALL, CHECK, RAISE y BET.
+        # rango 1000-3000 ms que CALL, CHECK, RAISE y BET.
         for _ in range(10):
             delay = self._delay_enviado("FOLD", 0.0)
             self.assertGreaterEqual(
@@ -455,6 +455,28 @@ class TestDemoraPorDecision(unittest.TestCase):
             <= ACTION_DELAY_MAX_MS for d in delays))
         # Aleatorio de verdad: no sale siempre el mismo.
         self.assertGreater(len(set(delays)), 1)
+
+    def test_delay_desde_turno_descuenta_lo_transcurrido(self):
+        # El clic debe caer 1-3 s después de que empezó el
+        # turno, no después de que llega el consejo. Si el
+        # turno lleva 1500 ms, el retardo es el objetivo
+        # (1-3 s) menos 1500 ms.
+        import time as _time
+        from cc_server import delay_desde_turno
+        rng = random.Random(20261204)
+        inicio = _time.monotonic() - 1.5
+        for _ in range(20):
+            d = delay_desde_turno(inicio, rng=rng)
+            self.assertGreaterEqual(d, 0)
+            self.assertLessEqual(d, ACTION_DELAY_MAX_MS)
+        # Si ya pasaron más de 3 s, el clic es inmediato.
+        inicio_viejo = _time.monotonic() - 10.0
+        self.assertEqual(
+            delay_desde_turno(inicio_viejo, rng=rng), 0)
+        # Sin sello de turno, el aleatorio normal (1-3 s).
+        d = delay_desde_turno(None, rng=rng)
+        self.assertGreaterEqual(d, ACTION_DELAY_MIN_MS)
+        self.assertLessEqual(d, ACTION_DELAY_MAX_MS)
 
     def test_override_explicito_se_respeta_exacto(self):
         self.assertEqual(

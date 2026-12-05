@@ -3622,7 +3622,7 @@ class FeedHub:
                     resync = True
                     session.current_bet = _money(
                         snap_seat["street_bet"])
-                    session.turn_seat = seat
+                    session.set_turn(seat)
                     feed.note("turno_resincronizado",
                               {"seat": seat, "action": action,
                                "turno_antes": turno_antes,
@@ -3636,7 +3636,7 @@ class FeedHub:
                     session.current_bet = _money(
                         snap_seat["street_bet"]
                         + float(event.get("amount")))
-                    session.turn_seat = seat
+                    session.set_turn(seat)
                     feed.note("turno_resincronizado",
                               {"seat": seat, "action": action,
                                "turno_antes": turno_antes,
@@ -3648,7 +3648,7 @@ class FeedHub:
                     # asiento del evento (el tráfico vivo manda).
                     turno_antes = session.turn_seat
                     resync = True
-                    session.turn_seat = seat
+                    session.set_turn(seat)
                     feed.note("turno_resincronizado",
                               {"seat": seat, "action": action,
                                "turno_antes": turno_antes,
@@ -3656,7 +3656,7 @@ class FeedHub:
                                    limits_ahora["to_call"]})
             else:
                 resync = True
-                session.turn_seat = seat
+                session.set_turn(seat)
         if seat == hero and not feed.hero_cards \
                 and action != "post":
             # Un posteo no es una decisión: no necesita las cartas
