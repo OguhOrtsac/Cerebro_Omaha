@@ -111,6 +111,12 @@ def verify_password(password: str, stored: str) -> bool:
 # ------------------------------------------------------------------
 #: Marchas de Omaha (las del selector de marchas, gear_core).
 OMAHA_MODELS = ("BASE_C1", "BASE", "SUELTO", "MUY_SUELTO")
+#: Las variantes Omaha del enchufe: board sencillo y DOBLE
+#: board comparten cerebro y marchas — el catálogo es el mismo
+#: (cierre DB pre-subida, 2026-12-06: PLO6_DB quedaba fuera y
+#: su catálogo salía vacío, con MODELO_NO_APLICA en toda
+#: asignación y modelo null en las automáticas).
+OMAHA_VARIANTS = ("PLO5", "PLO6", "PLO5_DB", "PLO6_DB")
 OMAHA_MODEL_LABELS = {
     "BASE_C1": "Base (C1)",
     "BASE": "Base",
@@ -144,7 +150,7 @@ def models_for_variant(variant) -> list[dict]:
     desconocida → lista vacía (nada asignable, nunca mezcla).
     """
     v = str(variant or "").upper()
-    if v in ("PLO5", "PLO6"):
+    if v in OMAHA_VARIANTS:
         return [{"id": g, "label": OMAHA_MODEL_LABELS[g]}
                 for g in OMAHA_MODELS]
     if v == "HOLDEM":
@@ -163,7 +169,7 @@ def gear_for_model(variant, model) -> str | None:
     modelo, o None si el modelo no se traduce a marcha (Mata
     Ases) o no pertenece a la variante."""
     v = str(variant or "").upper()
-    if v in ("PLO5", "PLO6"):
+    if v in OMAHA_VARIANTS:
         return model if model in OMAHA_MODELS else None
     if v == "HOLDEM":
         return HOLDEM_MODEL_TO_GEAR.get(model)
@@ -174,7 +180,7 @@ def model_for_gear(variant, gear_id) -> str | None:
     """El modelo del panel que corresponde a una marcha puesta
     en el selector por asiento (para mostrar lo aplicado)."""
     v = str(variant or "").upper()
-    if v in ("PLO5", "PLO6"):
+    if v in OMAHA_VARIANTS:
         return gear_id if gear_id in OMAHA_MODELS else None
     if v == "HOLDEM":
         return HOLDEM_GEAR_TO_MODEL.get(gear_id)
@@ -186,6 +192,7 @@ def model_for_gear(variant, gear_id) -> str | None:
 #: administrador puede cambiarlo en cualquier momento, y al
 #: hacerlo la asignación pasa a ser manual (manda él).
 DEFAULT_MODEL_BY_VARIANT = {"PLO5": "BASE", "PLO6": "BASE",
+                            "PLO5_DB": "BASE", "PLO6_DB": "BASE",
                             "HOLDEM": "EQUILIBRADO",
                             "MATA_ASES": "V3"}
 
@@ -217,7 +224,7 @@ def composition_default_model(variant, team_size) -> str | None:
     default por composición medido."""
     v = str(variant or "").upper().replace(" ", "_").replace(
         "-", "_")
-    if v not in ("PLO5", "PLO6"):
+    if v not in OMAHA_VARIANTS:
         return None
     try:
         n = int(team_size)
@@ -1051,6 +1058,26 @@ class PanelStore:
                 "asignaciones WHERE "
                 "table_id = ? AND letra = ?",
                 (int(table_id), letra)).fetchone()
+            if holder is not None \
+                    and holder["user_id"] == int(user_id) \
+                    and holder["dispositivo"] != dispositivo:
+                # El MISMO jugador ya tiene esta letra por otra
+                # vía (la automática, registrada con la clave de
+                # su dispositivo): la manual la REEMPLAZA. Sin
+                # este reemplazo, el INSERT de abajo no pisaba la
+                # fila (su ON CONFLICT es por (table_id,
+                # dispositivo), y el dispositivo difiere) y moría
+                # con IntegrityError UNIQUE (table_id, letra) —
+                # la petición HTTP quedaba sin respuesta
+                # (A-116, resistencia 2026-12-05).
+                self._conn.execute(
+                    "DELETE FROM asignaciones WHERE table_id = ? "
+                    "AND letra = ?",
+                    (int(table_id), letra))
+                self._log_assignment(
+                    table_id, letra, holder["user_id"],
+                    "auto_reemplazada", None, holder["dispositivo"])
+                holder = None
             if holder is not None \
                     and holder["user_id"] != int(user_id):
                 if holder["origen"] == "manual":

@@ -113,6 +113,7 @@ simulador de la variante de la mesa. Regresión:
 
 from __future__ import annotations
 
+import copy
 import json
 import threading
 import time
@@ -130,13 +131,17 @@ from plo6_engine.table_session import STREET_NAMES, TableSessionError
 # de esto: sigue el camino de UN alimentador de siempre.
 from feed_union import (  # noqa: E402
     PUBLIC_EVENT_TYPES,
+    UNION_CHAIN_TIMEOUT_S,
     UNION_PENDING_TIMEOUT_S,
     UnionTableState,
     public_fingerprint,
+    snapshot_change_facets,
     snapshot_is_level_up,
     snapshot_is_roster_growth,
+    snapshot_is_roster_permutation,
     snapshot_is_roster_replacement,
     snapshot_is_roster_shrink,
+    snapshot_is_stack_resync,
     snapshot_is_variant_promotion,
     source_screen_of,
 )
@@ -246,6 +251,107 @@ def _money(value) -> float:
     return round(float(value), 2)
 
 
+def _congelar(value):
+    """Versión hashable de un valor del estado (para firmas):
+    dicts a tuplas ordenadas, listas a tuplas, tal cual el resto."""
+    if isinstance(value, dict):
+        return tuple(sorted(
+            ((k, _congelar(v)) for k, v in value.items()),
+            key=lambda par: str(par[0])))
+    if isinstance(value, (list, tuple)):
+        return tuple(_congelar(v) for v in value)
+    if isinstance(value, (set, frozenset)):
+        return tuple(sorted((_congelar(v) for v in value), key=repr))
+    return value
+
+
+def _firma_estado_consejo(*, feed, snap, target, target_cards,
+                            boards_firma, hero_row, limits,
+                            num_opponents, ctx, partner_hands_list,
+                            partner_actives_list, gear_id, variant,
+                            num_boards, n_sims, vista_companeros):
+    """Firma del estado canónico del que depende un consejo
+    (falla 4a del diagnóstico CC, integración 2026-12-05): si la
+    firma coincide con la del último consejo calculado para el
+    asiento, el Monte Carlo daría EXACTAMENTE el mismo resultado
+    (misma semilla: nº de mano × 100000 + largo del log) y
+    ``advice()`` sirve el consejo guardado sin recalcular.
+
+    La firma cubre TODO lo que alimenta la decisión: mano y
+    calle, turno, largo del log de acciones, bote y apuesta
+    vigente, stacks y aportaciones, cartas del héroe y boards,
+    contexto de la sesión (subidas enfrentadas, última acción),
+    compañeros conocidos y su estado, la huella de asientos
+    (kinds, stacks, folds — lo que la capa ICM consume), la
+    marcha del asiento, el bloque de torneo y lo declarado por
+    la mesa (factor de pantalla incluido), la variante y el nº
+    de simulaciones. Cualquier cambio real del estado cambia la
+    firma; un cambio de marcha/modelo cambia ``gear_id``."""
+    return (
+        feed.hand_id,
+        snap.get("hand_number"),
+        snap.get("street"),
+        snap.get("turn_seat"),
+        snap.get("button"),
+        snap.get("big_blind"),
+        snap.get("last_raise_size"),
+        len(snap.get("action_log") or ()),
+        snap.get("pot_total"),
+        snap.get("current_bet"),
+        (limits or {}).get("to_call"),
+        hero_row.get("stack"),
+        hero_row.get("street_bet"),
+        hero_row.get("hand_bet"),
+        tuple(target_cards or ()),
+        boards_firma,
+        num_opponents,
+        ctx.get("raises_faced_street"),
+        ctx.get("raises_faced_hand"),
+        ctx.get("hero_last_action"),
+        ctx.get("raises_since_hero_action"),
+        bool(ctx.get("hero_checked_and_raised", False)),
+        _congelar(ctx.get("still_to_act")),
+        ctx.get("total_invested_pct"),
+        tuple(tuple(h) for h in partner_hands_list),
+        tuple(partner_actives_list),
+        tuple(
+            (s.get("seat"), s.get("kind"), s.get("stack"),
+             s.get("hand_bet"), bool(s.get("folded")))
+            for s in snap.get("seats") or ()),
+        gear_id,
+        variant,
+        num_boards,
+        feed.hand_kind,
+        _congelar(feed.tournament),
+        _congelar(feed.declared),
+        bool(vista_companeros),
+        n_sims,
+    )
+
+
+def _parse_hand_order(hand_id):
+    """(sala, nº de mano) de un hand_id, o None si no se puede
+    saber su orden (ronda 6, 2026-12-05).
+
+    Formato vivo: ``YYMMDDHHMMSS-<sala>-<mano>-1`` (lo cubre
+    ``parsear_gameid``). Formato de los alimentadores de prueba:
+    ``<prefijo>-<sala>-<mano>-1``. En ambos, la sala y la mano
+    son los dos segmentos numéricos anteriores al último; la
+    lectura tolerante cubre los dos sin inventar orden donde el
+    id no lo trae (ids cortos del laboratorio, p. ej. «h-12»,
+    devuelven None y el orden lo da el ordinal de apertura)."""
+    if not isinstance(hand_id, str) or not hand_id:
+        return None
+    roomid, mano = parsear_gameid(hand_id)
+    if roomid is not None and mano is not None:
+        return (str(roomid), int(mano))
+    parts = hand_id.split("-")
+    if len(parts) >= 3 and parts[-2].isdigit() \
+            and parts[-3].isdigit():
+        return (parts[-3], int(parts[-2]))
+    return None
+
+
 def clip_raise_to_legal(action: str, amount: float, *, limits,
                        street_bet: float):
     """Recorta una subida (BET/RAISE) del consejo al máximo legal.
@@ -314,6 +420,46 @@ def clip_raise_to_legal(action: str, amount: float, *, limits,
     cap_total = _money(cap_total)
     max_added = _money(cap_total - _money(street_bet))
     if _money(amount) <= max_added:
+        # Piso legal (ronda 6, 2026-12-05): el recorte de siempre
+        # solo miraba el TOPE; una subida cuyo TOTAL de calle
+        # (apuesta de calle + añadido) queda BAJO el mínimo legal
+        # salía tal cual, y el propio receptor la rechazaría
+        # SUBIDA_ILEGAL (resistencia final: el arnés cazó el
+        # consejo bajo el mínimo en el torneo, mano 20). Si el
+        # total no llega al mínimo y NO es el all-in del héroe
+        # (el all-in corto SÍ es legal: ``table_session`` lo
+        # acepta expresamente), el añadido se ajusta al mínimo
+        # legal — la intención de subir se conserva con el tamaño
+        # legal menor —; si el mínimo no es alcanzable (supera el
+        # tope efectivo, o supera lo que el héroe puede poner sin
+        # ser su all-in exacto), la subida cae a igualar/pasar,
+        # como en el resto de la función.
+        min_total = limits.get("min_raise_to")
+        all_in_to = limits.get("all_in_to")
+        total = _money(_money(street_bet) + _money(amount))
+        if min_total is not None \
+                and total < _money(min_total) \
+                and (all_in_to is None
+                     or total != _money(all_in_to)):
+            min_added = _money(_money(min_total)
+                               - _money(street_bet))
+            if min_added <= max_added \
+                    and (all_in_to is None
+                         or _money(min_total) <= _money(all_in_to)):
+                return action, float(min_added), {
+                    "pedido": _money(amount), "tope": cap_total,
+                    "accion": action,
+                    "motivo": "subida ajustada al mínimo legal",
+                    "minimo": _money(min_total),
+                }
+            fallback = "CHECK" if to_call <= 0 else "CALL"
+            return fallback, \
+                0.0 if fallback == "CHECK" else call_amount, {
+                    "pedido": _money(amount), "tope": cap_total,
+                    "accion": fallback,
+                    "motivo": "el mínimo legal no es alcanzable",
+                    "minimo": _money(min_total),
+                }
         return action, amount, None
     min_total = limits.get("min_raise_to")
     if (max_added <= call_amount
@@ -372,12 +518,35 @@ class _TableFeed:
         self.last_seq = 0
         self.phase = "idle"  # idle | hand
         self.hand_id = None
+        #: Época de manos (ronda 6, 2026-12-05): ordinal de
+        #: apertura de cada hand_id visto en esta mesa y la
+        #: última mano abierta. Es la referencia contra la que
+        #: se detecta el RETROCESO de mano: una pantalla que
+        #: vuelve de una reconexión reanuda con su contador de
+        #: mano reiniciado y sus etiquetas viejas no pueden
+        #: arrastrar la mano canónica hacia atrás (la mesa moría
+        #: desde la mano 49 de la resistencia final: la mano 1
+        #: fantasma se abría sobre la 49 viva y todo evento real
+        #: moría MANO_DISTINTA, sin resync posible).
+        self.hand_ordinals: dict[str, int] = {}
+        self.hand_ordinal_seq = 0
+        self.last_hand_id = None
         self.hero_cards: list[str] = []
         # Boards de la mano: UNA lista por board, por separado y en
         # orden (doble board, §12). ``board`` (abajo) es la vista del
         # primer board, por compatibilidad con board sencillo.
         self._boards: list[list[str]] = [[]]
         self.known_cards: dict[int, list[str]] = {}
+        #: Acciones del héroe rechazadas por
+        #: CARTAS_HEROE_AUSENTES en el camino de UN alimentador
+        #: (sin unión): el rechazo no deja rastro en ningún otro
+        #: sitio y la acción ES la verdad (el héroe ya actuó en
+        #: la realidad), así que se anotan para reaplicarlas en
+        #: cuanto sus cartas lleguen (ver _replay_hero_actions).
+        #: En la unión NO se usa: ahí la acción vive en su slot
+        #: de voto, que queda diferido hasta que las cartas
+        #: aterricen.
+        self.hero_actions_sin_cartas: list[dict] = []
         #: Partes del DESCRIPTOR declaradas por los snapshots de la
         #: sesión (lo que la mesa no guarda: formato y ciega chica;
         #: variante/boards/ciega grande se leen de la mesa misma).
@@ -417,6 +586,15 @@ class _TableFeed:
         #: disponible; son los valores ya recortados (los que
         #: viajan a la APK).
         self.last_advice: dict | None = None
+        #: Caché del consejo por firma de estado (falla 4a del
+        #: diagnóstico CC, integración 2026-12-05): {asiento:
+        #: (firma, resultado)} — si el estado canónico no cambió
+        #: desde el último cálculo (misma firma de
+        #: ``_firma_estado_consejo``), ``advice()`` sirve el
+        #: consejo guardado y NO repite el Monte Carlo; cualquier
+        #: cambio real del estado (o de marcha/modelo) cambia la
+        #: firma y fuerza el recálculo.
+        self.advice_cache: dict[int, tuple] = {}
         #: Desviaciones del héroe respecto al consejo en la sesión
         #: (mano 20, mesa 14, 2026-12-04): lista de {hand_id,
         #: street, seat, consejo, real} — el héroe jugó distinto
@@ -425,6 +603,24 @@ class _TableFeed:
         #: (note "desviacion") y se expone en status() para el
         #: panel; no bloquea nada, es solo un registro.
         self.deviations: list[dict] = []
+        #: Registro de PUERTAS del consejo (ronda 7, 2026-12-05):
+        #: cada vez que ``advice()`` (o quien pide consejo por una
+        #: pantalla) no produce consejo, la puerta que lo frenó
+        #: deja aquí su motivo estructurado — era la queja nº 2
+        #: del brief original (las diez puertas «not available»
+        #: no dejaban rastro y una pantalla podía quedar muda
+        #: toda la sesión sin que nadie supiera por qué puerta).
+        #: ``advice_gate_counts`` acumula TODAS las negativas por
+        #: código; ``advice_gate_log`` guarda la PRIMERA de cada
+        #: (mano, asiento, código) — el rastro legible sin la
+        #: inundación de los refrescos — y se vuelca también a la
+        #: bitácora de la mesa (note «consejo_puerta») y al log
+        #: persistente del enchufe. Solo registra: el consejo que
+        #: se devuelve es exactamente el de siempre.
+        self.advice_gate_log: deque = deque(maxlen=1000)
+        self.advice_gate_counts: dict[str, int] = {}
+        self._advice_gate_seen: set = set()
+        self._advice_gate_hand = None
         self.accepted = 0
         self.rejected = 0
         self.duplicates = 0
@@ -468,12 +664,20 @@ class _TableFeed:
         self.last_seq = 0
         self.phase = "idle"
         self.hand_id = None
+        self.hand_ordinals = {}
+        self.hand_ordinal_seq = 0
+        self.last_hand_id = None
         self.hero_cards = []
+        self.hero_actions_sin_cartas = []
         self._boards = [[]]
         self.known_cards = {}
         self.declared = {}
         self.hand_kind = None
         self.hand_kind_raw = None
+        self.advice_gate_log = deque(maxlen=1000)
+        self.advice_gate_counts = {}
+        self._advice_gate_seen = set()
+        self._advice_gate_hand = None
 
     def note(self, kind: str, detail: dict) -> None:
         entry = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "kind": kind}
@@ -688,6 +892,12 @@ class FeedHub:
         #: hub, nunca acumulados).
         self._union_sweeper_started = False
         self._union_sweeper_thread = None
+        #: Guarda de reentrada del refresco de consejos de la
+        #: unión: mientras se evalúan los consejos de todas las
+        #: pantallas de una mesa, ``advice()`` no vuelve a barrer
+        #: slots (el barrido ya ocurrió y reentrar sería
+        #: recursivo).
+        self._en_refresco_consejos = False
         self._config_path = Path(config_path) if config_path else None
         self._log_path = Path(log_path) if log_path else None
         # Historial de bugs (docs/historial_bugs.md): sin ruta no
@@ -814,6 +1024,14 @@ class FeedHub:
             feed = self._feed(table_id)
             result = feed.status(self.mode(table_id))
             result["descriptor"] = self._descriptor(table_id, feed)
+            # Puertas del consejo (ronda 7): los motivos por los
+            # que el cerebro NO aconsejó, por código y con el
+            # rastro reciente — la foto que el vigilante y el
+            # panel enseñan cuando una pantalla está muda.
+            result["advice_gates"] = {
+                "counts": dict(feed.advice_gate_counts),
+                "recent": list(feed.advice_gate_log)[-100:],
+            }
             if self._hand_recorder is not None:
                 try:
                     rec = self._hand_recorder.status()
@@ -1074,9 +1292,20 @@ class FeedHub:
         mesas con unión activa. No rompe nunca: cada slot y cada
         mesa van envueltos por separado. Devuelve lo resuelto y
         lo descartado (para pruebas y para la foto del enchufe).
+
+        Excepción (cartas tardías, Fase 1/2 del diagnóstico CC):
+        un slot cuya aplicación falla con
+        CARTAS_HEROE_AUSENTES NO es rancio — la acción es del
+        héroe y sus cartas aún no aterrizan: queda DIFERIDO (no
+        se descarta) y se aplica cuando las cartas lleguen. Y
+        cada mesa que resolvió algo trae en ``advice_streams``
+        los consejos que la aplicación abrió para OTRAS
+        pantallas (el primer turno de la mano lo abre el voto
+        ajeno o el vencimiento, no un evento del dueño).
         """
         resolved: list[dict] = []
         discarded: list[dict] = []
+        consejos: dict = {}
         if table_id is not None:
             targets = [int(table_id)]
         else:
@@ -1088,10 +1317,43 @@ class FeedHub:
                     if feed is None or not feed.union.active:
                         continue
                     union = feed.union
+                    resueltos_antes = len(resolved)
+                    # Orden por mano (hallazgo α, ronda 4): los
+                    # slots se recorren en orden de creación y,
+                    # dentro de una mano, la cadena se FRENA en el
+                    # primer slot que no se aplica (aún no vence o
+                    # quedó diferido): resolver uno posterior
+                    # validaría contra un estado al que le falta
+                    # una acción anterior ya reportada. Un slot
+                    # descartado NO frena: su hueco ya no existe y
+                    # la cadena puede seguir.
+                    #
+                    # Cadena por vencimiento (ronda 8, E-1): una
+                    # vez que la cabeza de la mano se resolvió
+                    # POR VENCIMIENTO (o se descartó) en ESTE
+                    # barrido, los slots siguientes de la mano se
+                    # juzgan con el tope de cadena
+                    # (UNION_CHAIN_TIMEOUT_S), no con el entero:
+                    # en un tramo degradado cada slot pagaba sus
+                    # 5 s en serie y el turno canónico llegaba
+                    # 10–15 s tarde — el reingresado tras la
+                    # recompra expiraba antes de ser alcanzado.
+                    # Las reglas de aplicación no cambian.
+                    manos_frenadas: set = set()
+                    manos_en_cadena: set = set()
                     for slot in list(union.slots.values()):
+                        if slot.hand_id in manos_frenadas:
+                            continue
                         if slot.applied_fingerprint is not None:
                             continue
-                        if not slot.is_expired(UNION_PENDING_TIMEOUT_S):
+                        vencido = slot.is_expired(
+                            UNION_PENDING_TIMEOUT_S) or (
+                            slot.hand_id in manos_en_cadena
+                            and bool(slot.versions)
+                            and slot.age_seconds()
+                            > UNION_CHAIN_TIMEOUT_S)
+                        if not vencido:
+                            manos_frenadas.add(slot.hand_id)
                             continue
                         if union.slots.get(
                                 (slot.hand_id, slot.index)) is not slot:
@@ -1101,8 +1363,35 @@ class FeedHub:
                         try:
                             self._union_resolve_slot(tid, feed, slot)
                         except Exception as exc:
+                            if isinstance(exc, FeedError) and \
+                                    exc.code == \
+                                    "CARTAS_HEROE_AUSENTES":
+                                if not slot.diferido_sin_cartas:
+                                    slot.diferido_sin_cartas = True
+                                    union.note_alarm(
+                                        "union_slot_diferido",
+                                        {"hand_id": slot.hand_id,
+                                         "index": slot.index,
+                                         "message": "La acción es "
+                                                    "del héroe y sus "
+                                                    "cartas aún no "
+                                                    "llegan: el slot "
+                                                    "queda diferido, "
+                                                    "no descartado; "
+                                                    "se aplica al "
+                                                    "aterrizar las "
+                                                    "cartas."})
+                                    feed.note(
+                                        "union_slot_diferido", info)
+                                # Diferido = la cadena de ESTA
+                                # mano se frena aquí (orden, ronda
+                                # 4): los slots posteriores no se
+                                # resuelven en este barrido.
+                                manos_frenadas.add(slot.hand_id)
+                                continue
                             union.slots.pop(
                                 (slot.hand_id, slot.index), None)
+                            manos_en_cadena.add(slot.hand_id)
                             union.note_alarm(
                                 "union_slot_descartado",
                                 {"hand_id": slot.hand_id,
@@ -1116,12 +1405,22 @@ class FeedHub:
                             feed.note("union_slot_descartado", info)
                             discarded.append(info)
                         else:
+                            manos_en_cadena.add(slot.hand_id)
                             resolved.append(info)
+                    if len(resolved) > resueltos_antes:
+                        # La aplicación pudo abrir el turno del
+                        # héroe de otra pantalla: su consejo se
+                        # evalúa y sale en este mismo barrido.
+                        disp = self._union_consejos_disponibles(
+                            tid, feed)
+                        if disp:
+                            consejos[tid] = disp
                 except Exception:
                     # Una mesa rota no para el barrido de las demás.
                     continue
         return {"resolved": resolved, "discarded": discarded,
-                "timeout_s": UNION_PENDING_TIMEOUT_S}
+                "timeout_s": UNION_PENDING_TIMEOUT_S,
+                "advice_streams": consejos}
 
     def _ensure_union_sweeper(self) -> None:
         """Arranca el hilo barredor perezoso de la unión (una sola
@@ -1141,6 +1440,7 @@ class FeedHub:
         ref = weakref.ref(self)
 
         def _loop():
+            hub = None
             while True:
                 time.sleep(1.0)
                 hub = ref()
@@ -1150,6 +1450,12 @@ class FeedHub:
                     hub.resolver_slots_vencidos()
                 except Exception:
                     pass
+                # La referencia se SUELTA antes de dormir: si se
+                # quedara en la variable local durante el sleep,
+                # el weakref nunca moriría (el marco del hilo la
+                # retiene) y el hilo —y el hub entero— vivirían
+                # para siempre (fuga de un hilo por hub cerrado).
+                hub = None
 
         thread = threading.Thread(
             target=_loop, name="feed-union-sweeper", daemon=True)
@@ -1175,6 +1481,79 @@ class FeedHub:
             with self._log_path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
         except OSError:
+            pass
+
+    # ------------------------------------------------------------------
+    # registro de puertas del consejo (ronda 7, 2026-12-05)
+    # ------------------------------------------------------------------
+    def _registrar_puerta_consejo(self, table_id, feed, target,
+                                  codigo: str, note: str,
+                                  **extra) -> None:
+        """Deja rastro estructurado de una NEGATIVA de consejo.
+
+        La queja nº 2 del brief original: las puertas «not
+        available» de ``advice()`` no dejaban rastro — una
+        pantalla podía quedar muda toda la sesión (el entrante
+        del torneo largo, la pantalla apagada desde la mano 2
+        de la ronda 6) sin que ningún log dijera qué puerta la
+        frenaba ni con qué estado. Desde esta ronda, TODA
+        negativa queda registrada con su código, el asiento, la
+        mano y el estado que la explica:
+
+        - en los contadores de la mesa (``advice_gate_counts``:
+          TODAS las negativas, por código);
+        - en el registro legible de la mesa
+          (``advice_gate_log`` + note «consejo_puerta»): solo la
+          PRIMERA negativa de cada (mano, asiento, código) —
+          el refresco de la unión pregunta por todas las
+          pantallas en cada evento y sin este filtro el rastro
+          se inundaría de «no es su turno»;
+        - en el log persistente del enchufe (la misma ruta de
+          ``_log_rejection``), con ``kind: advice_gate``.
+
+        SOLO registra: nunca lanza y nunca toca el consejo que
+        se devuelve — el comportamiento es bit a bit el de
+        siempre.
+        """
+        try:
+            if feed is None and table_id is not None:
+                feed = self._feeds.get(int(table_id))
+            entry = {
+                "code": codigo,
+                "seat": target,
+                "hand_id": feed.hand_id if feed is not None else None,
+                "note": note,
+            }
+            entry.update(extra)
+            if feed is not None:
+                feed.advice_gate_counts[codigo] = \
+                    feed.advice_gate_counts.get(codigo, 0) + 1
+                if feed._advice_gate_hand != feed.hand_id:
+                    feed._advice_gate_hand = feed.hand_id
+                    feed._advice_gate_seen = set()
+                clave = (feed.hand_id, target, codigo)
+                if clave in feed._advice_gate_seen:
+                    return
+                feed._advice_gate_seen.add(clave)
+                registro = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                            "table": table_id, **entry}
+                feed.advice_gate_log.append(registro)
+                feed.note("consejo_puerta", dict(entry))
+            else:
+                registro = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                            "table": table_id, **entry}
+            if self._log_path is not None:
+                try:
+                    self._log_path.parent.mkdir(
+                        parents=True, exist_ok=True)
+                    with self._log_path.open("a",
+                                             encoding="utf-8") as fh:
+                        fh.write(json.dumps(
+                            {"kind": "advice_gate", **registro},
+                            ensure_ascii=False) + "\n")
+                except OSError:
+                    pass
+        except Exception:
             pass
 
     def _registrar_incidente(self, event, exc) -> None:
@@ -1481,6 +1860,15 @@ class FeedHub:
                 "JSON_INVALIDO",
                 "Falta «seq» válido: entero desde 1, +1 por evento, "
                 "sin saltos, dentro de la misma sesión.")
+        alias = event.get("screen_alias")
+        if isinstance(alias, str) and alias and alias != screen:
+            # A-115 (ronda 5): el resolutor del servidor reescribió
+            # la identidad de esta pantalla a su letra (apareció o
+            # cambió su asignación del panel) y anotó la identidad
+            # anterior en «screen_alias»: su flujo migra a la letra
+            # en vez de abrirse uno virgen condenado a
+            # SESION_DISTINTA.
+            union.migrar_flujo(session_id, alias, screen)
         stream = union.stream(session_id, screen)
         # Secuencia POR FLUJO: cada pantalla lleva la suya; un seq
         # repetido de ESE flujo es duplicado idempotente y uno
@@ -1500,7 +1888,7 @@ class FeedHub:
                 stream.duplicates += 1
                 feed.note("union_duplicate", {
                     "stream": stream.key, "type": etype, "seq": seq})
-                return 200, {
+                dup = {
                     "ok": True, "applied": False, "duplicate": True,
                     "table": table_id, "session": session_id,
                     "source_screen": screen, "seq": seq,
@@ -1509,6 +1897,16 @@ class FeedHub:
                     "state": self._get_photo(table_id),
                     "advice": self._advice_for_stream(table_id, stream),
                 }
+                # Un duplicado también es una respuesta viva: si
+                # el turno del héroe de OTRA pantalla está abierto
+                # (su consejo nunca salió), sale aquí también.
+                otros = {sc: adv for sc, adv in
+                         self._union_consejos_disponibles(
+                             table_id, feed).items()
+                         if sc != screen}
+                if otros:
+                    dup["advice_streams"] = otros
+                return 200, dup
             if seq != stream.last_seq + 1:
                 exc = FeedError(
                     "SEQ_FUERA_DE_ORDEN",
@@ -1518,28 +1916,63 @@ class FeedHub:
                     status=409, needs_snapshot=True)
                 exc.expected_seq = stream.last_seq + 1
                 raise exc
-        if etype == "snapshot":
-            extra = self._union_snapshot(table_id, table, feed,
-                                         stream, event)
-        elif etype == "hero_cards":
-            extra = self._union_hero_cards(table_id, table, feed,
+        # Realineación del flujo rezagado (ronda 6, 2026-12-05):
+        # una pantalla que volvió con su contador de mano
+        # reiniciado nombra manos VIEJAS en sus eventos. Su
+        # hand_start no se vota (al resolverse el slot abriría la
+        # mano fantasma sobre la viva: el envenenamiento de la
+        # resistencia final) y el resto de sus datos de la mano
+        # se re-etiquetan a la mano en curso: son datos DE ESTA
+        # mano con la etiqueta de la anterior.
+        extra = None
+        if etype == "hand_start":
+            extra = self._union_hand_start_rezagado(
+                table_id, feed, stream, event)
+        if extra is None:
+            if etype in ("hero_cards", "board", "action",
+                         "hand_end", "seat_left"):
+                event = self._union_reescribir_rezago(
+                    feed, stream, event)
+            if etype == "snapshot":
+                event = self._union_snapshot_rezagado(
+                    feed, stream, event)
+                extra = self._union_snapshot(table_id, table, feed,
+                                             stream, event)
+            elif etype == "hero_cards":
+                extra = self._union_hero_cards(table_id, table, feed,
+                                               stream, event)
+            else:
+                extra = self._union_public(table_id, table, feed,
                                            stream, event)
-        else:
-            extra = self._union_public(table_id, table, feed,
-                                       stream, event)
         stream.last_seq = seq
         stream.accepted += 1
         feed.note("union_accepted", {
             "stream": stream.key, "type": etype, "seq": seq,
             "applied": bool(extra.get("applied"))})
+        # Refresco de consejos de la unión (primer turno, Fase 2
+        # del diagnóstico CC): la aplicación canónica que este
+        # evento disparó pudo abrir el turno del héroe de OTRA
+        # pantalla — ese consejo se evalúa AHORA y viaja en este
+        # mismo payload (``advice_streams``), no cuando su dueño
+        # mande otro evento (tarde y rancio: su propia acción).
+        # El de la pantalla que firma ya va en ``advice``, como
+        # siempre (y se reutiliza el cálculo del refresco, sin
+        # pagar dos veces el Monte Carlo).
+        consejos = self._union_consejos_disponibles(table_id, feed)
+        propio = consejos.get(screen)
         payload = {
             "ok": True, "table": table_id, "session": session_id,
             "source_screen": screen, "seq": seq,
             "last_seq": stream.last_seq,
             "union": union.status(),
             "state": self._get_photo(table_id),
-            "advice": self._advice_for_stream(table_id, stream),
+            "advice": propio if propio is not None
+                      else self._advice_for_stream(table_id, stream),
         }
+        otros = {sc: adv for sc, adv in consejos.items()
+                 if sc != screen}
+        if otros:
+            payload["advice_streams"] = otros
         payload.update(extra)
         return 200, payload
 
@@ -1676,6 +2109,122 @@ class FeedHub:
             feed.hero_cards = list(cards)
         feed.known_cards[seat] = list(cards)
 
+    def _union_hand_start_rezagado(self, table_id: int,
+                                   feed: _TableFeed, stream,
+                                   event: dict):
+        """El hand_start de un flujo REZAGADO (ronda 6,
+        2026-12-05): nombra una mano anterior a la de referencia
+        de la mesa. Devuelve el ``extra`` de confirmación si el
+        evento queda absorbido por la realineación, o None si no
+        es rezagado (el camino de siempre decide).
+
+        Votarlo sería el envenenamiento: el slot se resolvería
+        tarde o temprano y su aplicación canónica cerraría la
+        mano viva para abrir la vieja (la mesa de la resistencia
+        final murió así desde la mano 49, y la sonda de
+        reingreso falló su vara: el que volvía 0/2 y los demás
+        0/4). En su lugar: el hand_start se confirma contra la
+        mano vigente y el flujo queda marcado rezagado — sus
+        datos siguientes se re-etiquetan a la mano en curso al
+        entrar (``_union_reescribir_rezago``).
+
+        Con la mano viva, su índice público NO se mueve: el
+        hand_start absorbido no es un dato de la mano canónica
+        (ese ya lo votó antes de desconectarse), es un artefacto
+        de su contador reiniciado — sumarle el índice lo
+        desalinearía un slot entero y su siguiente dato real
+        caería en un slot fantasma que acabaría aplicándose
+        APARTE del bueno (la acción contada dos veces). Entre
+        manos, queda ``esperando_apertura``: el avance llega
+        cuando el hand_start canónico se aplique (ver
+        ``_union_despues_de_aplicar``). Entre manos y SIN otra
+        pantalla en la unión no se absorbe: un flujo solo no
+        puede quedar condenado a que nadie abra la mano (su
+        camino es el de siempre, con la guardia MANO_RETROCEDIDA
+        del receptor como freno)."""
+        hand_id = event.get("hand_id")
+        if hand_id is None or hand_id == feed.hand_id:
+            return None
+        if not self._es_mano_retrocedida(feed, hand_id):
+            return None
+        if feed.phase != "hand" and len(feed.union.streams) <= 1:
+            return None
+        stream.hand_id_rezagado = hand_id
+        feed.note("union_flujo_rezagado", {
+            "stream": stream.key, "hand_id": hand_id,
+            "hand_vigente": feed.hand_id or feed.last_hand_id})
+        if feed.phase == "hand":
+            stream.hand_id = feed.hand_id
+            return {"applied": False, "union_confirmed": True,
+                    "detail": {"union": "lagging_hand_start",
+                               "type": "hand_start",
+                               "hand_id": feed.hand_id,
+                               "rezagado": hand_id}}
+        stream.esperando_apertura = True
+        return {"applied": False, "union_confirmed": True,
+                "detail": {"union": "lagging_hand_start_idle",
+                           "type": "hand_start",
+                           "hand_id": hand_id,
+                           "rezagado": hand_id}}
+
+    def _union_reescribir_rezago(self, feed: _TableFeed, stream,
+                                 event: dict) -> dict:
+        """Re-etiqueta a la mano en curso un dato (cartas, board,
+        acción, cierre) de un flujo rezagado (ronda 6): el dato
+        ES de esta mano — la pantalla lo vio y lo reportó — pero
+        su etiqueta nombra la mano vieja de su contador
+        reiniciado. Sin re-etiquetar, el dato moría MANO_DISTINTA
+        y la pantalla que volvió se quedaba sin cartas ni
+        acciones en la mesa (y su cierre no cerraba nada). Con
+        la etiqueta canónica, el dato vota y se aplica como el
+        de cualquier pantalla. Un dato de una mano que no es ni
+        la vigente ni una rezagada no se toca: el camino de
+        siempre lo juzga."""
+        hand_id = event.get("hand_id")
+        if hand_id is None or feed.phase != "hand" \
+                or hand_id == feed.hand_id:
+            return event
+        if not self._es_mano_retrocedida(feed, hand_id):
+            return event
+        stream.hand_id_rezagado = hand_id
+        ev = dict(event)
+        ev["hand_id"] = feed.hand_id
+        feed.note("union_evento_realineado", {
+            "stream": stream.key, "type": event.get("type"),
+            "hand_id_rezagado": hand_id,
+            "hand_vigente": feed.hand_id})
+        return ev
+
+    def _union_snapshot_rezagado(self, feed: _TableFeed, stream,
+                                 event: dict) -> dict:
+        """El snapshot de un flujo rezagado (ronda 6): su bloque
+        de mano nombra la mano vieja. Se re-etiqueta SOLO el
+        hand_id del bloque a la mano en curso, para que su
+        huella pública sea comparable con la canónica; el resto
+        del bloque (bote, apuestas, estados) sigue siendo el de
+        su foto vieja y la comparación de siempre decide (lo
+        normal: discrepancia y fusión de cartas, sin aplicar).
+        La guardia MANO_RETROCEDIDA de ``_ev_snapshot`` queda
+        como freno trasero si alguna vez coincidiera entero."""
+        hand = event.get("hand")
+        if not isinstance(hand, dict):
+            return event
+        hand_id = hand.get("hand_id")
+        if hand_id is None or feed.phase != "hand" \
+                or hand_id == feed.hand_id:
+            return event
+        if not self._es_mano_retrocedida(feed, hand_id):
+            return event
+        stream.hand_id_rezagado = hand_id
+        ev = dict(event)
+        bloque = dict(hand)
+        bloque["hand_id"] = feed.hand_id
+        ev["hand"] = bloque
+        feed.note("union_snapshot_realineado", {
+            "stream": stream.key, "hand_id_rezagado": hand_id,
+            "hand_vigente": feed.hand_id})
+        return ev
+
     def _union_snapshot(self, table_id: int, table: dict,
                         feed: _TableFeed, stream, event: dict) -> dict:
         union = feed.union
@@ -1688,6 +2237,24 @@ class FeedHub:
                 "El snapshot de una pantalla debe traer EXACTAMENTE "
                 f"un asiento «yo» (el suyo); trae {len(heroes)}.")
         stream.hero_seat = heroes[0]
+        # Flujo NUEVO que se suma con la mano ya en curso (ronda 3,
+        # 2026-12-05): su índice público nace en 0, pero la mano ya
+        # lleva datos en el registro de slots — si votara desde 0,
+        # cada voto caería en el slot del dato ANTERIOR (ya
+        # aplicado), el flujo quedaría desalineado toda la mano
+        # (alarmas de discrepancia, ningún voto útil) y la mesa
+        # volvería a depender del vencimiento de 5 s para avanzar.
+        # Se alinea con el dato que sigue: el número de slots que
+        # la mano ya tiene. Solo flujos frescos (este snapshot es
+        # su PRIMER evento: accepted aún es 0 porque se incrementa
+        # al volver de aquí): un flujo vivo que resincroniza con
+        # un snapshot conserva su índice, que ya está alineado.
+        if stream.accepted == 0 and feed.phase == "hand" \
+                and feed.hand_id is not None:
+            indices = [idx for (hid, idx) in union.slots
+                       if hid == feed.hand_id]
+            stream.public_index = (max(indices) + 1) if indices else 0
+            stream.hand_id = feed.hand_id
         if union.primary_hero_seat is None:
             union.primary_hero_seat = stream.hero_seat
         # Cambio de asiento del héroe (2026-12-04, torneo mesa 12,
@@ -1718,6 +2285,7 @@ class FeedHub:
             # del asiento anterior no valen para el nuevo.
             union.primary_hero_seat = stream.hero_seat
             feed.hero_cards = []
+            feed.hero_actions_sin_cartas = []
             union.merged_cards.pop(old_hero_seat, None)
         # Cartas privadas que ESTA pantalla declara de su héroe en
         # la mano del snapshot: se fusionan (son su verdad privada).
@@ -1759,6 +2327,12 @@ class FeedHub:
         level_up_pending = False
         replacement = False
         replacement_pending = False
+        permutation = False
+        permutation_pending = False
+        stack_resync = False
+        stack_resync_pending = False
+        compound = None
+        compound_pending = None
         reseat = False
         reseat_pending = False
         if union.snapshot_fingerprint is None:
@@ -1845,6 +2419,76 @@ class FeedHub:
             else:
                 replacement_pending = True
                 discrepancy = True
+        elif snapshot_is_roster_permutation(
+                union.snapshot_fingerprint, event):
+            # Permutación del elenco (ronda 6, 2026-12-05): los
+            # mismos jugadores en los mismos asientos, con los
+            # nombres cruzados — un INTERCAMBIO de asientos. Sin
+            # esta rama no era ni crecimiento ni encogida ni
+            # reemplazo (la mayoría conserva su asiento) y caía
+            # en discrepancia PARA SIEMPRE: la atribución
+            # canónica asiento↔pantalla nunca se realineaba con
+            # la mesa repartida y la mesa se desincronizaba sin
+            # reparación posible entre manos (resistencia final,
+            # cash 1c, manos 76–81). Se aplica y la mesa
+            # reasienta el elenco cruzado; el mismo guarda que
+            # crecer/encoger: si la mano está en curso, la
+            # permutación espera al próximo snapshot entre manos.
+            if feed.phase != "hand" \
+                    or feed.last_seq == union.last_snapshot_apply_seq:
+                apply_it = True
+                permutation = True
+            else:
+                permutation_pending = True
+                discrepancy = True
+        elif snapshot_is_stack_resync(
+                union.snapshot_fingerprint, event):
+            # Resincronización de stacks (ronda 7, 2026-12-05):
+            # mismo descriptor, mismo elenco, misma mano pública;
+            # SOLO cambiaron los stacks (recompra tras quebrar,
+            # fichas devueltas, rebuy). Sin esta rama el snapshot
+            # no encajaba en ninguna categoría — la huella incluye
+            # los stacks y las de elenco no los comparan — y caía
+            # en discrepancia PARA SIEMPRE: la sesión canónica se
+            # quedaba con su contabilidad y el jugador recomprado
+            # seguía en 0, sin turno ni consejo, con la mesa viva.
+            # Se aplica con el mismo guarda de no rebobinar que
+            # crecer/encoger: con la mano en curso espera al
+            # próximo snapshot entre manos (el traductor lo
+            # reemite en cada mano, antes del hand_start).
+            if feed.phase != "hand" \
+                    or feed.last_seq == union.last_snapshot_apply_seq:
+                apply_it = True
+                stack_resync = True
+            else:
+                stack_resync_pending = True
+                discrepancy = True
+        elif snapshot_change_facets(
+                union.snapshot_fingerprint, event):
+            # Cambio COMPUESTO (ronda 7, 2026-12-05): el
+            # snapshot cambia dos o más dimensiones a la vez,
+            # cada una por una vía conocida (elenco que crece Y
+            # ciegas que suben — la entrada de un jugador al
+            # inicio de un nivel de torneo —, elenco que cambia
+            # Y stacks, etc.). Las ramas de arriba son de un
+            # solo cambio y un compuesto no encajaba en
+            # ninguna: caía en discrepancia y, como la huella
+            # solo se actualiza al aplicar, la mesa canónica se
+            # congelaba en la foto vieja PARA SIEMPRE (los
+            # entrantes no existían en la sesión: sin turno ni
+            # consejo, con la mesa viva). Se aplica con el
+            # mismo guarda de no rebobinar que las demás: con
+            # la mano en curso espera al próximo snapshot entre
+            # manos.
+            facets = snapshot_change_facets(
+                union.snapshot_fingerprint, event)
+            if feed.phase != "hand" \
+                    or feed.last_seq == union.last_snapshot_apply_seq:
+                apply_it = True
+                compound = facets
+            else:
+                compound_pending = facets
+                discrepancy = True
         elif hero_moved:
             # Cambio de asiento del héroe (2026-12-04, mesa 12):
             # el héroe primario se movió de asiento (el resto del
@@ -1882,6 +2526,24 @@ class FeedHub:
                 detail["level_up"] = True
             if replacement:
                 detail["roster_replacement"] = True
+            if permutation:
+                detail["roster_permutation"] = True
+            if stack_resync:
+                detail["stack_resync"] = True
+            if compound:
+                detail["compound_change"] = True
+                if compound.get("growth"):
+                    detail["roster_growth"] = True
+                if compound.get("shrink"):
+                    detail["roster_shrink"] = True
+                if compound.get("replacement"):
+                    detail["roster_replacement"] = True
+                if compound.get("permutation"):
+                    detail["roster_permutation"] = True
+                if compound.get("level_up"):
+                    detail["level_up"] = True
+                if compound.get("stack_resync"):
+                    detail["stack_resync"] = True
             if reseat:
                 detail["hero_reseat"] = True
             return {"applied": True, "detail": detail}
@@ -1915,12 +2577,35 @@ class FeedHub:
                            "está en curso: NO se aplicó para no "
                            "rebobinarla; se aplicará con el próximo "
                            "snapshot entre manos.")
+            elif permutation_pending:
+                message = ("El snapshot PERMUTA el elenco "
+                           "(intercambio de asientos: los mismos "
+                           "jugadores, los nombres cruzados), pero "
+                           "la mano está en curso: NO se aplicó "
+                           "para no rebobinarla; se aplicará con "
+                           "el próximo snapshot entre manos.")
             elif reseat_pending:
                 message = ("El snapshot mueve al héroe de asiento "
                            "(cambio de asiento), pero la mano está "
                            "en curso: NO se aplicó para no "
                            "rebobinarla; se aplicará con el próximo "
                            "snapshot entre manos.")
+            elif stack_resync_pending:
+                message = ("El snapshot solo cambia los STACKS "
+                           "del elenco (resincronización: recompra "
+                           "o fichas devueltas), pero la mano está "
+                           "en curso: NO se aplicó para no "
+                           "rebobinarla; se aplicará con el próximo "
+                           "snapshot entre manos.")
+            elif compound_pending:
+                message = ("El snapshot cambia VARIAS cosas a la "
+                           "vez por vías conocidas (elenco y/o "
+                           "ciegas y/o stacks: p. ej. la entrada "
+                           "de un jugador al inicio de un nivel), "
+                           "pero la mano está en curso: NO se "
+                           "aplicó para no rebobinarla; se "
+                           "aplicará con el próximo snapshot "
+                           "entre manos.")
             else:
                 message = ("La parte pública del snapshot de esta "
                            "pantalla no coincide con la ya aplicada "
@@ -1940,6 +2625,12 @@ class FeedHub:
                 extra["level_up_pending"] = True
             if replacement_pending:
                 extra["roster_replacement_pending"] = True
+            if permutation_pending:
+                extra["roster_permutation_pending"] = True
+            if stack_resync_pending:
+                extra["stack_resync_pending"] = True
+            if compound_pending:
+                extra["compound_change_pending"] = True
             if reseat_pending:
                 extra["hero_reseat_pending"] = True
         else:
@@ -1990,11 +2681,83 @@ class FeedHub:
                 "cards": cards,
             }
             self._apply_canonical(table_id, feed, canonical)
+            # Con las cartas YA en el estado canónico, los slots
+            # diferidos con acciones del héroe se aplican AHORA,
+            # en orden: el estado queda curado ANTES de que el
+            # payload de esta misma respuesta evalúe el consejo
+            # (sin esto, el consejo salía sobre el turno muerto
+            # que la acción diferida ya había movido — el FOLD
+            # rancio de la Fase 1).
+            self._union_drenar_acciones_heroe(table_id, feed)
         elif self._bump is not None:
             self._bump(table_id)
         return {"applied": True,
                 "detail": {"hero_cards": "registered", "seat": seat,
                            "union_merged": True}}
+
+    def _union_drenar_acciones_heroe(self, table_id: int,
+                                     feed: _TableFeed) -> None:
+        """Drena los slots DIFERIDOS con acciones del héroe
+        primario al aterrizar sus cartas, en orden de creación.
+
+        Solo se drenan los slots marcados ``diferido_sin_cartas``
+        (su aplicación ya se intentó y el receptor la rechazó
+        por CARTAS_HEROE_AUSENTES): un slot que simplemente aún
+        no tiene votos no se adelanta aquí — lo resuelven el
+        voto, el avance o el vencimiento, como siempre. Best
+        effort: si un slot drenado falla por otra causa, queda
+        como alarma ``union_slot_descartado`` y el drenaje se
+        detiene (los siguientes dependían de él).
+        """
+        union = feed.union
+        hero = union.primary_hero_seat
+        if hero is None:
+            return
+        for slot in list(union.slots.values()):
+            if slot.applied_fingerprint is not None:
+                continue
+            if not slot.diferido_sin_cartas:
+                continue
+            if union.slots.get(
+                    (slot.hand_id, slot.index)) is not slot:
+                continue
+            es_del_heroe = any(
+                v["event"].get("type") == "action"
+                and v["event"].get("seat") == hero
+                for v in slot.versions.values())
+            if not es_del_heroe:
+                continue
+            if self._union_bloqueado_por_anterior(feed, slot):
+                # Orden (hallazgo α, ronda 4): un dato anterior
+                # de esta mano sigue sin aplicar y no es un slot
+                # diferido del héroe (p. ej. un dato público aún
+                # pendiente de voto): drenar la acción del héroe
+                # ahora la aplicaría contra un estado incompleto
+                # (bote y por-igualar una acción atrás). El
+                # drenaje se detiene; cuando el dato anterior
+                # aterrice (voto, avance o vencimiento), la
+                # cadena se completa por esas mismas vías.
+                return
+            try:
+                self._union_resolve_slot(table_id, feed, slot)
+            except Exception as exc:
+                union.slots.pop((slot.hand_id, slot.index), None)
+                union.note_alarm(
+                    "union_slot_descartado",
+                    {"hand_id": slot.hand_id, "index": slot.index,
+                     "error": f"{type(exc).__name__}: {exc}",
+                     "message": "El slot diferido no se pudo "
+                                "aplicar ni con las cartas del "
+                                "héroe ya en la mesa: se "
+                                "descarta."})
+                feed.note("union_slot_descartado",
+                          {"hand_id": slot.hand_id,
+                           "index": slot.index})
+                return
+            slot.diferido_sin_cartas = False
+            feed.note("union_slot_drenado",
+                      {"hand_id": slot.hand_id,
+                       "index": slot.index})
 
     def _union_apply_slot_version(self, table_id: int, feed: _TableFeed,
                                   slot, win_fp: str) -> dict | None:
@@ -2015,12 +2778,30 @@ class FeedHub:
         canonical["session"] = union.primary_session
         canonical["table"] = table_id
         slot.applied_fingerprint = win_fp
+        # Mientras la aplicación canónica corre, el slot queda
+        # «aplicando»: su huella ya está marcada (para que el
+        # barrido anidado no lo resuelva dos veces), pero la
+        # sesión aún no refleja la acción — un lector concurrente
+        # del consejo (el empuje del servidor no toma el candado
+        # del hub) no debe juzgar el turno de ESE asiento hasta
+        # que la acción aterrice (ronda 2, 2026-12-05: era la
+        # ventana por la que salía el consejo calculado sobre el
+        # estado previo a la acción del propio héroe).
+        slot.aplicando = True
+        prev_slot = union.aplicando_slot
+        prev_hilo = union.aplicando_hilo
+        union.aplicando_slot = slot
+        union.aplicando_hilo = threading.get_ident()
         try:
             canonical_payload = self._apply_canonical(
                 table_id, feed, canonical)
         except Exception:
             slot.applied_fingerprint = None
             raise
+        finally:
+            slot.aplicando = False
+            union.aplicando_slot = prev_slot
+            union.aplicando_hilo = prev_hilo
         for other_fp in slot.arrival:
             if other_fp != win_fp \
                     and other_fp not in slot.alarmed_fingerprints:
@@ -2056,6 +2837,17 @@ class FeedHub:
             union.merged_cards.clear()
         elif etype == "hand_start":
             union.merged_cards.clear()
+            # Flujos rezagados en espera (ronda 6): su hand_start
+            # viejo se confirmó entre manos sin votar; con la
+            # mano canónica ya abierta, su índice público avanza
+            # como si lo hubiera votado y su mano pasa a ser la
+            # canónica — su primer dato real cae en el slot que
+            # sigue al hand_start, alineado con los demás.
+            for s in union.streams.values():
+                if s.esperando_apertura:
+                    s.esperando_apertura = False
+                    s.public_index += 1
+                    s.hand_id = slot.hand_id
 
     def _union_resolve_slot(self, table_id: int, feed: _TableFeed,
                             slot) -> dict | None:
@@ -2074,6 +2866,37 @@ class FeedHub:
             table_id, feed, slot, win_fp)
         self._union_despues_de_aplicar(feed, slot)
         return payload
+
+    def _union_bloqueado_por_anterior(self, feed: _TableFeed,
+                                      slot) -> bool:
+        """True si un slot ANTERIOR de la MISMA mano sigue sin
+        aplicar (pendiente o diferido): aplicar ``slot`` ahora
+        validaría y aplicaría contra un estado canónico al que
+        le falta una acción ya reportada — el bote y el
+        por-igualar irían UNA acción atrás.
+
+        Es el hallazgo (α) de la ronda 4 (2026-12-05),
+        reproducido en determinista: el call del héroe queda
+        DIFERIDO por cartas tardías y el fold siguiente se
+        aplicaba por resincronización saltándoselo; la subida
+        posterior se validaba contra el bote SIN ese call y
+        moría SUBIDA_ILEGAL siendo legal (o, si el turno caía
+        en resync, se aplicaba con force y al drenar el call la
+        apuesta vigente RETROCEDÍA: el estado quedaba corrupto).
+        El orden de creación de los slots de una mano es el
+        orden en que los flujos reportaron los datos, así que
+        «anterior» es orden del dict. Los slots de OTRA mano no
+        frenan: cada mano es su propia cadena.
+        """
+        union = feed.union
+        for otro in union.slots.values():
+            if otro is slot:
+                return False
+            if otro.hand_id != slot.hand_id:
+                continue
+            if otro.applied_fingerprint is None and otro.versions:
+                return True
+        return False
 
     def _union_resolve_earlier_pending(self, table_id: int,
                                        feed: _TableFeed,
@@ -2096,6 +2919,10 @@ class FeedHub:
         Best effort: un slot anterior cuya aplicación canónica
         falla (dato rancio) NO tumba el voto en curso: queda
         como alarma ``union_slot_descartado`` y se elimina.
+        Excepción (cartas tardías): un slot que falla con
+        CARTAS_HEROE_AUSENTES queda DIFERIDO (no se descarta)
+        y FRENA a los siguientes — el orden manda: aplicar un
+        dato posterior sin él dejaría el estado cojo.
         """
         union = feed.union
         ordered = list(union.slots.values())
@@ -2114,6 +2941,24 @@ class FeedHub:
             try:
                 self._union_resolve_slot(table_id, feed, slot)
             except Exception as exc:
+                if isinstance(exc, FeedError) and \
+                        exc.code == "CARTAS_HEROE_AUSENTES":
+                    if not slot.diferido_sin_cartas:
+                        slot.diferido_sin_cartas = True
+                        union.note_alarm(
+                            "union_slot_diferido",
+                            {"hand_id": slot.hand_id,
+                             "index": slot.index,
+                             "message": "La acción pendiente "
+                                        "anterior es del héroe y "
+                                        "sus cartas aún no "
+                                        "llegan: queda diferida y "
+                                        "frena a los siguientes "
+                                        "slots (el orden manda)."})
+                        feed.note("union_slot_diferido",
+                                  {"hand_id": slot.hand_id,
+                                   "index": slot.index})
+                    return
                 union.slots.pop((slot.hand_id, slot.index), None)
                 union.note_alarm(
                     "union_slot_descartado",
@@ -2172,6 +3017,38 @@ class FeedHub:
         outcome = None
         canonical_payload = None
 
+        # Diferimiento por cartas tardías: si el receptor
+        # rechaza la aplicación con CARTAS_HEROE_AUSENTES, la
+        # acción es del héroe y sus cartas aún no aterrizan —
+        # el slot queda DIFERIDO (pendiente, con el voto ya
+        # aceptado para que el seq de este flujo avance y las
+        # cartas puedan entrar después), NO se propaga el 409
+        # (que dejaba el slot sin aplicar y el seq sin consumir:
+        # el siguiente evento moría en SEQ_FUERA_DE_ORDEN y la
+        # mano entera quedaba sin consejo). El slot se aplica
+        # al aterrizar las cartas (drenaje), por avance o por
+        # vencimiento.
+        diferido = False
+
+        def _resolver(slot_):
+            nonlocal diferido
+            try:
+                return self._union_resolve_slot(table_id, feed, slot_)
+            except FeedError as exc:
+                if exc.code != "CARTAS_HEROE_AUSENTES":
+                    raise
+                diferido = True
+                if not slot_.diferido_sin_cartas:
+                    slot_.diferido_sin_cartas = True
+                    self._union_alarm(
+                        feed, "union_slot_diferido", stream, event,
+                        {"message": "La acción es del héroe y sus "
+                                    "cartas aún no llegan: el slot "
+                                    "queda diferido, no rechazado; "
+                                    "se aplica al aterrizar las "
+                                    "cartas."})
+                return None
+
         if slot.applied_fingerprint is not None:
             if fp == slot.applied_fingerprint:
                 outcome = "confirmed"
@@ -2185,32 +3062,52 @@ class FeedHub:
                                     "distinta de un dato público ya "
                                     "aplicado: su versión NO se "
                                     "aplicó."})
+        elif self._union_bloqueado_por_anterior(feed, slot):
+            # Orden ante todo (hallazgo α, ronda 4): un dato
+            # anterior de ESTA mano sigue sin aplicar (p. ej. el
+            # call del héroe, diferido por cartas tardías). Este
+            # dato NO se aplica todavía — ni por mayoría ni por
+            # primera versión — porque se validaría contra un
+            # estado al que le falta esa acción (bote y
+            # por-igualar una acción atrás: la subida legal que
+            # moría SUBIDA_ILEGAL). El voto queda registrado y
+            # el dato se aplica cuando la cadena se complete:
+            # por avance al votar el dato siguiente, por el
+            # drenaje al llegar las cartas, o por vencimiento.
+            outcome = "pending"
         elif n_streams <= 2:
             # Con 1–2 flujos no hay mayoría posible: manda la
             # PRIMERA versión recibida (decisión documentada); la
             # segunda, si discrepa, cae en la rama de arriba como
             # alarma sin aplicarse.
-            canonical_payload = self._union_resolve_slot(
-                table_id, feed, slot)
-            applied_now = True
-            outcome = "applied"
+            canonical_payload = _resolver(slot)
+            if diferido:
+                outcome = "pending"
+            else:
+                applied_now = True
+                outcome = "applied"
         else:
             majority = slot.majority_fingerprint()
             total_voters = sum(len(v["voters"])
                                for v in slot.versions.values())
             if majority is not None:
-                canonical_payload = self._union_resolve_slot(
-                    table_id, feed, slot)
-                applied_now = True
-                outcome = "applied" if fp == majority else "discrepancy"
+                canonical_payload = _resolver(slot)
+                if diferido:
+                    outcome = "pending"
+                else:
+                    applied_now = True
+                    outcome = "applied" if fp == majority \
+                        else "discrepancy"
             elif total_voters >= n_streams:
                 # Todos votaron y nadie llegó a dos: se aplica la
                 # primera recibida y las demás quedan como alarma.
-                canonical_payload = self._union_resolve_slot(
-                    table_id, feed, slot)
-                applied_now = True
-                outcome = "applied" if fp == slot.arrival[0] \
-                    else "discrepancy"
+                canonical_payload = _resolver(slot)
+                if diferido:
+                    outcome = "pending"
+                else:
+                    applied_now = True
+                    outcome = "applied" if fp == slot.arrival[0] \
+                        else "discrepancy"
             else:
                 outcome = "pending"
         # El índice público del flujo avanza con su voto — SALVO
@@ -2260,19 +3157,138 @@ class FeedHub:
             "amount": _money(decision.get("amount") or 0.0),
         }
 
+    def _guardar_cache_consejo(self, feed, target: int,
+                                 firma, result) -> None:
+        """Guarda el consejo calculado bajo su firma de estado
+        (falla 4a): solo consejos disponibles, y en copia
+        profunda — quien recibe el consejo puede tocar su dict
+        sin envenenar la caché."""
+        if isinstance(result, dict) and result.get("available"):
+            feed.advice_cache[int(target)] = (
+                firma, copy.deepcopy(result))
+
     def _advice_for_stream(self, table_id: int, stream):
         """El consejo del héroe de UNA pantalla de la unión (el de
         SU asiento), o None si no es su turno o no hay consejo."""
         if stream is None or stream.hero_seat is None:
+            # La pantalla ni siquiera llega a ``advice()``: su
+            # flujo aún no declaró su asiento (su snapshot no ha
+            # pasado por la unión). Sin este registro era la
+            # muda perfecta: ningún consejo intentado, ningún
+            # motivo en ningún log (ronda 7).
+            self._registrar_puerta_consejo(
+                table_id, self._feeds.get(int(table_id)), None,
+                "FLUJO_SIN_ASIENTO_HEROE",
+                "El flujo de esta pantalla aún no declara su "
+                "asiento de héroe: el consejo ni se intenta.",
+                stream=(None if stream is None else stream.key))
             return None
         try:
             result = self.advice(table_id,
                                  hero_seat=stream.hero_seat)
-        except Exception:
+        except Exception as exc:
+            self._registrar_puerta_consejo(
+                table_id, self._feeds.get(int(table_id)),
+                stream.hero_seat, "EXCEPCION_AL_CONSEJAR",
+                f"advice() lanzó {type(exc).__name__}: {exc}",
+                stream=stream.key)
             return None
         if result.get("available"):
             self._record_last_advice(table_id, result)
             return result
+        return None
+
+    def _union_consejos_disponibles(self, table_id: int,
+                                    feed: _TableFeed) -> dict:
+        """El consejo disponible AHORA para cada pantalla de la
+        unión: {source_screen: consejo}.
+
+        Se evalúa tras cada aplicación canónica (voto, avance,
+        vencimiento, snapshot, cartas): la aplicación pudo
+        abrir el turno del héroe de una pantalla que NO es la
+        que firmó el evento en curso, y su consejo debe salir
+        en ese momento — si se espera a su próximo evento, el
+        consejo llega tarde y rancio (Fase 2 del diagnóstico
+        CC, 2026-12-04: el primer turno de la mano, 5/5
+        corridas: el turno lo abrían los postes votados por
+        otras pantallas y el consejo del primer actor solo
+        salía en la respuesta a su PROPIA acción, ya movido
+        el estado). Solo el asiento en turno paga el Monte
+        Carlo; los demás salen por las puertas baratas de
+        ``advice()``.
+        """
+        if self._en_refresco_consejos or not feed.union.active:
+            return {}
+        self._en_refresco_consejos = True
+        try:
+            out: dict = {}
+            for stream in list(feed.union.streams.values()):
+                if stream.hero_seat is None:
+                    self._registrar_puerta_consejo(
+                        table_id, feed, None,
+                        "FLUJO_SIN_ASIENTO_HEROE",
+                        "El flujo de esta pantalla aún no "
+                        "declara su asiento de héroe: el consejo "
+                        "ni se intenta.",
+                        stream=stream.key)
+                    continue
+                try:
+                    res = self.advice(table_id,
+                                      hero_seat=stream.hero_seat)
+                except Exception as exc:
+                    self._registrar_puerta_consejo(
+                        table_id, feed, stream.hero_seat,
+                        "EXCEPCION_AL_CONSEJAR",
+                        f"advice() lanzó {type(exc).__name__}: "
+                        f"{exc}",
+                        stream=stream.key)
+                    continue
+                if res.get("available"):
+                    self._record_last_advice(table_id, res)
+                    out[stream.source_screen] = res
+            return out
+        finally:
+            self._en_refresco_consejos = False
+
+    def _union_accion_pendiente(self, feed: _TableFeed, seat: int):
+        """El primer slot de unión SIN aplicar que trae una
+        acción ya recibida del asiento en la mano en curso, o
+        None. Sirve de puerta en ``advice()``: mientras esa
+        acción no entre al estado canónico, el consejo saldría
+        sobre un estado incompleto (el patrón del consejo
+        rancio de las cartas tardías).
+
+        Un slot «aplicando» (su aplicación canónica en curso,
+        con la huella ya marcada) cuenta como pendiente para
+        ESTA puerta: la sesión aún no refleja su acción y un
+        lector concurrente juzgaría el estado previo (ronda 2,
+        2026-12-05).
+
+        Y si hay CUALQUIER aplicación canónica en curso en
+        OTRO hilo, el estado está a mitad de actualizar para
+        todos los asientos (el turno puede haber saltado ya al
+        héroe con el to_call aún viejo — el monto del hallazgo
+        A): se devuelve ese slot y el consejo espera a que la
+        aplicación aterrice. El hilo que aplica no se bloquea:
+        su consejo del payload se calcula al final de la
+        aplicación, con la acción ya cometida."""
+        union = feed.union
+        if getattr(union, "aplicando_hilo", None) is not None \
+                and union.aplicando_hilo != threading.get_ident() \
+                and getattr(union, "aplicando_slot", None) is not None:
+            return union.aplicando_slot
+        for slot in union.slots.values():
+            if slot.applied_fingerprint is not None \
+                    and not getattr(slot, "aplicando", False):
+                continue
+            if slot.hand_id is not None and feed.hand_id is not None \
+                    and slot.hand_id != feed.hand_id:
+                continue
+            for version in slot.versions.values():
+                ev = version["event"]
+                if ev.get("type") == "action" \
+                        and ev.get("seat") == seat:
+                    return slot
         return None
 
     # ------------------------------------------------------------------
@@ -2331,6 +3347,61 @@ class FeedHub:
             ensure_no_duplicates(all_cards, "las cartas conocidas de la mesa")
         except CardError as exc:
             raise FeedError("CARTA_DUPLICADA", str(exc)) from exc
+
+    # ------------------------------------------------------------------
+    # época de manos (ronda 6, 2026-12-05): el retroceso de hand_id
+    # ------------------------------------------------------------------
+    def _registrar_apertura_mano(self, feed: _TableFeed,
+                                 hand_id) -> None:
+        """Anota la apertura de una mano en la época de la mesa:
+        su ordinal (si es la primera vez que se ve) y la última
+        mano abierta. Lo llaman ``_ev_hand_start`` y
+        ``_ev_snapshot`` al abrir/restaurar la mano: son los dos
+        únicos caminos que abren mano en el receptor."""
+        if hand_id is None:
+            return
+        if hand_id not in feed.hand_ordinals:
+            feed.hand_ordinal_seq += 1
+            feed.hand_ordinals[hand_id] = feed.hand_ordinal_seq
+        feed.last_hand_id = hand_id
+
+    def _es_mano_retrocedida(self, feed: _TableFeed, hand_id) -> bool:
+        """True si ``hand_id`` es una mano ANTERIOR a la de
+        referencia de la mesa (la viva, o la última abierta si
+        ahora no hay ninguna): el envenenamiento por retroceso
+        de la resistencia final (2026-12-05).
+
+        La pantalla que vuelve de una reconexión reanuda con su
+        contador de mano reiniciado: sus etiquetas nombran manos
+        viejas. Sin esta guardia, su «hand 1» se abría SOBRE la
+        mano 49 viva (el cierre forzado de la mano atorada no
+        distinguía) y la mesa entera moría: todo evento real se
+        rechazaba MANO_DISTINTA contra la mano fantasma y el
+        resync no podía reparar («no (mano activa)»: la fantasma
+        contaba como activa).
+
+        El orden se juzga por el nº de mano del propio id cuando
+        AMBOS ids lo traen y son de la misma sala (formato vivo
+        y formato de los alimentadores de prueba), y si no, por
+        el ordinal de apertura registrado en esta mesa. Sin
+        ninguna de las dos referencias no se afirma retroceso:
+        el comportamiento es el de siempre."""
+        if hand_id is None:
+            return False
+        ref = feed.hand_id if feed.phase == "hand" \
+            else feed.last_hand_id
+        if ref is None or hand_id == ref:
+            return False
+        orden_in = _parse_hand_order(hand_id)
+        orden_ref = _parse_hand_order(ref)
+        if orden_in is not None and orden_ref is not None \
+                and orden_in[0] == orden_ref[0]:
+            return orden_in[1] < orden_ref[1]
+        ord_in = feed.hand_ordinals.get(hand_id)
+        ord_ref = feed.hand_ordinals.get(ref)
+        if ord_in is not None and ord_ref is not None:
+            return ord_in < ord_ref
+        return False
 
     def _require_hand(self, feed: _TableFeed, event: dict) -> None:
         if feed.phase != "hand":
@@ -2662,6 +3733,26 @@ class FeedHub:
         if hand is not None:
             hand_detail = self._validate_snapshot_hand(
                 table, cast, hand, hand_size, num_boards)
+            if self._es_mano_retrocedida(feed,
+                                          hand_detail["hand_id"]):
+                # Retroceso de hand_id (ronda 6, 2026-12-05):
+                # el snapshot trae la mano de ANTES (la foto
+                # rezagada de una pantalla que volvió con su
+                # contador reiniciado): restaurarla rebobinaría
+                # la mesa a una mano muerta sobre la viva — el
+                # mismo envenenamiento que por hand_start, por
+                # la puerta del snapshot. Se rechaza en la
+                # validación, SIN tocar el estado: la foto que
+                # vale es la de la mano vigente.
+                raise FeedError(
+                    "MANO_RETROCEDIDA",
+                    f"El snapshot trae la mano "
+                    f"{hand_detail['hand_id']!r}, anterior a la "
+                    f"de la mesa "
+                    f"({feed.hand_id or feed.last_hand_id!r}): "
+                    "ninguna foto entrante puede retroceder la "
+                    "mano canónica.",
+                    status=409)
 
         # ---- todo validado: se aplica ----
         # Cambio de nivel (v2.9): la ciega nueva se fija en la
@@ -2697,6 +3788,7 @@ class FeedHub:
         feed.players.update(players_capture)
         feed.known_cards = {}
         feed.hero_cards = []
+        feed.hero_actions_sin_cartas = []
         feed.reset_boards(num_boards)
         if hand_detail is None:
             self._reset_session(table_id)
@@ -2712,6 +3804,7 @@ class FeedHub:
         session.restore_hand_state(**hand_detail["restore"])
         feed.phase = "hand"
         feed.hand_id = hand_detail["hand_id"]
+        self._registrar_apertura_mano(feed, hand_detail["hand_id"])
         kind, raw_unknown = _resolve_hand_kind(
             hand.get("hand_kind"), feed.special_hands)
         feed.hand_kind = kind
@@ -3059,8 +4152,34 @@ class FeedHub:
         feed.hand_kind = None
         feed.hand_kind_raw = None
         feed.hero_cards = []
+        feed.hero_actions_sin_cartas = []
         feed.reset_boards(num_boards)
         feed.known_cards = {}
+        # El cierre forzado también entierra el estado de la
+        # UNIÓN de la mano cerrada (hallazgo β, ronda 4,
+        # 2026-12-05): el cierre natural ya lo hace al aplicar
+        # el hand_end (``_union_despues_de_aplicar``), pero el
+        # forzado nace dentro del receptor y no pasaba por ahí
+        # — las cartas fusionadas sobrevivían y, con el hand_id
+        # REUTILIZADO entre visitas a la misma sala, la mano
+        # siguiente heredaba el conflicto: su hero_cards moría
+        # con CARTAS_YA_DECLARADAS contra las cartas de la mano
+        # muerta. Se limpian las cartas fusionadas y los slots
+        # SIN APLICAR de la mano cerrada (zombis: su mano ya no
+        # existe y frenarían la cadena de la siguiente). El
+        # slot que se está aplicando en este instante (el que
+        # trajo el hand_end inválido o el hand_start que forzó
+        # el cierre) no se toca: su aplicación está en curso y
+        # su contabilidad corre por el camino de siempre.
+        union = feed.union
+        if union.active:
+            union.merged_cards.clear()
+            en_curso = union.aplicando_slot
+            for key, slot in list(union.slots.items()):
+                if key[0] == old \
+                        and slot.applied_fingerprint is None \
+                        and slot is not en_curso:
+                    union.slots.pop(key, None)
         return {"hand_end": "forced_close", "mano": old,
                 "motivo": reason}
 
@@ -3093,11 +4212,44 @@ class FeedHub:
                         "boards": [list(b) for b in feed.boards],
                         "hand_kind": feed.hand_kind,
                         "already_open": True}
+            if self._es_mano_retrocedida(feed, hand_id):
+                # Retroceso de hand_id (ronda 6, 2026-12-05): el
+                # hand_start nombra una mano ANTERIOR a la viva —
+                # es el flujo de una pantalla que volvió con su
+                # contador reiniciado, no una mano nueva. Cerrar
+                # la viva para abrir la vieja es el envenenamiento
+                # de la resistencia final (la mesa murió desde la
+                # mano 49): la mano viva MANDA y la vieja se
+                # rechaza; el flujo rezagado se realinea en la
+                # unión (sus datos se re-etiquetan a la mano en
+                # curso) o resincroniza con un snapshot de la
+                # mano vigente.
+                raise FeedError(
+                    "MANO_RETROCEDIDA",
+                    f"El hand_start trae hand_id={hand_id!r}, una "
+                    f"mano anterior a la que está en curso "
+                    f"({feed.hand_id!r}): ninguna mano entrante "
+                    "puede retroceder la mano canónica de la mesa.",
+                    status=409)
             self._force_close_hand(
                 table_id, table, feed,
                 reason="nueva mano sin cierre previo",
                 hand_id=feed.hand_id, event=event)
             session = self._get_session(table)
+        elif self._es_mano_retrocedida(feed, hand_id):
+            # Sin mano viva, el retroceso se juzga contra la
+            # ÚLTIMA mano abierta: un hand_start rezagado que
+            # llega entre manos tampoco puede abrir su mano
+            # vieja como si fuera nueva (la fantasma nacería
+            # entre manos y los eventos reales de la siguiente
+            # mano chocarían contra ella igual).
+            raise FeedError(
+                "MANO_RETROCEDIDA",
+                f"El hand_start trae hand_id={hand_id!r}, una "
+                f"mano anterior a la última abierta "
+                f"({feed.last_hand_id!r}): ninguna mano entrante "
+                "puede retroceder la mano canónica de la mesa.",
+                status=409)
         button = event.get("button")
         occupied = [s["seat"] for s in table["seats"] if s["kind"] != "empty"]
         num_seats = int(table.get("num_seats") or 6)
@@ -3154,7 +4306,9 @@ class FeedHub:
             raise FeedError("MANO_ACTIVA", str(exc), status=409) from exc
         feed.phase = "hand"
         feed.hand_id = hand_id
+        self._registrar_apertura_mano(feed, hand_id)
         feed.hero_cards = []
+        feed.hero_actions_sin_cartas = []
         feed.reset_boards(num_boards)
         feed.known_cards = {}
         # Tipo de mano (v2.5): la etiqueta del hand_start manda;
@@ -3201,7 +4355,81 @@ class FeedHub:
         self._check_no_duplicates(groups)
         feed.hero_cards = cards
         feed.known_cards[hero] = cards
-        return {"hero_cards": "registered", "seat": hero}
+        out = {"hero_cards": "registered", "seat": hero}
+        # Cartas tardías (Fase 1 del diagnóstico CC): si el
+        # héroe ya había actuado y su acción se rechazó por
+        # CARTAS_HEROE_AUSENTES, se reaplica AHORA — el estado
+        # queda curado antes de que el payload de esta misma
+        # respuesta evalúe el consejo, y ningún consejo calculado
+        # sin cartas sobrevive a este momento.
+        reaplicadas = self._replay_hero_actions(table_id, table, feed)
+        if reaplicadas:
+            out["hero_action_replayed"] = reaplicadas
+        return out
+
+    def _accion_ya_en_log(self, session, entrada: dict) -> bool:
+        """True si el log de la sesión ya trae la acción anotada
+        (el emisor la reintentó tras las cartas y ya entró): no
+        se reaplica dos veces."""
+        for e in session.action_log:
+            if e.get("seat") != entrada["seat"]:
+                continue
+            if e.get("action") != entrada["action"]:
+                continue
+            if e.get("street") != entrada.get("street"):
+                continue
+            if entrada["action"] == "call":
+                if _money(e.get("amount") or 0) == \
+                        _money(entrada.get("amount") or 0):
+                    return True
+            elif entrada["action"] in ("bet", "raise"):
+                if _money(e.get("raise_to") or 0) == \
+                        _money(entrada.get("amount") or 0):
+                    return True
+            else:  # fold / check: asiento+acción+calle bastan
+                return True
+        return False
+
+    def _replay_hero_actions(self, table_id: int, table: dict,
+                             feed: _TableFeed) -> list:
+        """Reaplica las acciones del héroe que se rechazaron por
+        CARTAS_HEROE_AUSENTES ahora que las cartas ya están.
+
+        Devuelve las acciones reaplicadas (para el detalle del
+        evento hero_cards). Las de otra mano se descartan
+        (rancias); las que ya entraron por reintento del emisor
+        no se duplican. Si una reaplicación falla, se anota y
+        se para: las siguientes dependían de ella.
+        """
+        pendientes = feed.hero_actions_sin_cartas
+        if not pendientes:
+            return []
+        feed.hero_actions_sin_cartas = []
+        session = self._get_session(table)
+        aplicadas = []
+        for entrada in pendientes:
+            if entrada.get("hand_id") != feed.hand_id:
+                continue  # de otra mano: rancia, se descarta
+            if self._accion_ya_en_log(session, entrada):
+                continue  # ya entró por reintento del emisor
+            ev = {"type": "action", "seat": entrada["seat"],
+                  "action": entrada["action"],
+                  "amount": entrada.get("amount"),
+                  "hand_id": entrada.get("hand_id")}
+            try:
+                self._ev_action(table_id, table, feed, ev)
+            except FeedError as exc:
+                feed.note("accion_heroe_replay_falla", {
+                    "seat": entrada["seat"],
+                    "action": entrada["action"],
+                    "code": exc.code})
+                break
+            aplicadas.append(entrada["action"])
+            feed.note("accion_heroe_reaplicada", {
+                "seat": entrada["seat"],
+                "action": entrada["action"],
+                "hand_id": entrada.get("hand_id")})
+        return aplicadas
 
     def _parse_board_event(self, event: dict, num_boards: int,
                            street: str) -> list[list[str]]:
@@ -3661,6 +4889,29 @@ class FeedHub:
                 and action != "post":
             # Un posteo no es una decisión: no necesita las cartas
             # del héroe (el FORCE_BB se postea ANTES de repartir).
+            if not feed.union.active:
+                # Camino de UN alimentador: el rechazo no deja
+                # rastro en ningún otro sitio y la acción ES la
+                # verdad (el héroe ya actuó en la realidad: sin
+                # este apunte, al llegar las cartas el cerebro
+                # aconsejaría sobre un turno que ya no existe —
+                # el FOLD rancio de la Fase 1 del diagnóstico
+                # CC). Se anota para reaplicarla en cuanto las
+                # cartas aterricen (_replay_hero_actions). En la
+                # unión no hace falta: la acción vive en su slot
+                # de voto, que queda diferido.
+                entrada = {
+                    "seat": seat, "action": action,
+                    "amount": event.get("amount"),
+                    "hand_id": feed.hand_id,
+                    "street": session.snapshot()["street"],
+                }
+                if entrada not in feed.hero_actions_sin_cartas:
+                    feed.hero_actions_sin_cartas.append(entrada)
+                    feed.note("accion_heroe_sin_cartas", {
+                        "seat": seat, "action": action,
+                        "amount": event.get("amount"),
+                        "hand_id": feed.hand_id})
             raise FeedError(
                 "CARTAS_HEROE_AUSENTES",
                 "Es acción del héroe y el programa no conoce sus "
@@ -3969,6 +5220,7 @@ class FeedHub:
         feed.hand_kind = None
         feed.hand_kind_raw = None
         feed.hero_cards = []
+        feed.hero_actions_sin_cartas = []
         feed.reset_boards(num_boards_end)
         feed.known_cards = {}
         return {"hand_end": result["awards"], "total": result["total"]}
@@ -3991,6 +5243,9 @@ class FeedHub:
         """
         table = self._get_table(int(table_id))
         if table is None:
+            self._registrar_puerta_consejo(
+                table_id, None, hero_seat, "MESA_NO_EXISTE",
+                "La mesa no existe.")
             return {"available": False, "note": "La mesa no existe."}
         feed = self._feed(int(table_id))
         # Barrido de vencidos en cada lectura de consejo (redisparo
@@ -4001,10 +5256,18 @@ class FeedHub:
         # el consejo con el turno congelado devolvería siempre
         # «no es el turno del héroe». `_advice_for_stream` pasa
         # por aquí, así que la lectura por pantalla también barre.
-        self.resolver_slots_vencidos(table_id)
+        # Durante el refresco de consejos de la unión el barrido
+        # ya ocurrió (es quien disparó esta evaluación): no se
+        # reentra.
+        if not self._en_refresco_consejos:
+            self.resolver_slots_vencidos(table_id)
         try:
             hero = self._hero_seat(table)
         except FeedError as exc:
+            self._registrar_puerta_consejo(
+                table_id, feed, hero_seat,
+                "HEROE_PRIMARIO_NO_RESUELTO", exc.message,
+                error_code=exc.code)
             return {"available": False, "note": exc.message}
         target = hero if hero_seat is None else int(hero_seat)
         target_cards = list(feed.hero_cards) if target == hero \
@@ -4012,13 +5275,32 @@ class FeedHub:
         session = self._get_session(table)
         snap = session.snapshot()
         if not snap["hand_active"]:
+            self._registrar_puerta_consejo(
+                table_id, feed, target, "SIN_MANO_ACTIVA",
+                "No hay mano activa en la sesión.",
+                phase=feed.phase)
             return {"available": False,
                     "note": "No hay mano activa en la sesión."}
         if snap["turn_seat"] != target:
+            self._registrar_puerta_consejo(
+                table_id, feed, target, "NO_ES_SU_TURNO",
+                f"Es el turno del asiento {snap['turn_seat']}, "
+                "no el del héroe.",
+                turn_seat=snap["turn_seat"],
+                street=snap.get("street"))
             return {"available": False,
                     "note": f"Es el turno del asiento {snap['turn_seat']}, "
                             "no el del héroe."}
         if feed.phase != "hand" or not target_cards:
+            self._registrar_puerta_consejo(
+                table_id, feed, target, "SIN_CARTAS_DEL_HEROE",
+                "El programa no conoce las cartas del héroe "
+                "en esta mano (falta «hero_cards»).",
+                phase=feed.phase,
+                es_primario=(target == hero),
+                cartas_conocidas=sorted(feed.known_cards),
+                cartas_fusionadas=sorted(feed.union.merged_cards),
+                cartas_primario=len(feed.hero_cards))
             return {"available": False,
                     "note": "El programa no conoce las cartas del héroe "
                             "en esta mano (falta «hero_cards»)."}
@@ -4033,8 +5315,32 @@ class FeedHub:
         # registrado o el turno se desincronizó, el turno puede
         # volver al héroe y el consejo saldría igual sin esta guarda.
         if hero_row.get("folded"):
+            self._registrar_puerta_consejo(
+                table_id, feed, target, "HEROE_YA_FOLDEO",
+                "El héroe ya se retiró en esta mano.",
+                street=snap.get("street"))
             return {"available": False,
                     "note": "El héroe ya se retiró en esta mano."}
+        # Puerta de la unión (cartas tardías, Fases 1/2 del
+        # diagnóstico CC): si hay un slot pendiente con una
+        # acción YA RECIBIDA de este asiento, el estado canónico
+        # aún no la refleja — el consejo saldría sobre un estado
+        # incompleto (el patrón del consejo rancio: calculado
+        # para un turno que la acción pendiente ya movió). No se
+        # aconseja hasta que el slot se aplique.
+        if feed.union.active and \
+                self._union_accion_pendiente(feed, target) is not None:
+            self._registrar_puerta_consejo(
+                table_id, feed, target, "ACCION_PROPIA_PENDIENTE_UNION",
+                "Hay una acción de este asiento ya recibida y "
+                "pendiente de aplicar en la unión: el estado aún "
+                "no la refleja y el consejo saldría rancio.",
+                street=snap.get("street"))
+            return {"available": False,
+                    "note": "Hay una acción de este asiento ya "
+                            "recibida y pendiente de aplicar en "
+                            "la unión: el estado aún no la refleja "
+                            "y el consejo saldría rancio."}
         limits = hero_row["limits"] or session.legal_limits(target)
         occupied = [s["seat"] for s in snap["seats"] if s["kind"] != "empty"]
         # Rivales en la mano: solo asientos con fichas. Un asiento
@@ -4104,6 +5410,39 @@ class FeedHub:
                     partner_actives_list.append(not s["folded"])
         partner_hand = partner_hands_list[0] if partner_hands_list else None
         n_active_partners = sum(1 for a in partner_actives_list if a)
+        # Caché del consejo por firma de estado (falla 4a del
+        # diagnóstico CC, integración 2026-12-05): las puertas
+        # baratas de arriba ya corrieron sobre el estado VIVO
+        # (turno, fold, acción pendiente de la unión); si la
+        # firma del estado canónico coincide con la del último
+        # consejo calculado para este asiento, el Monte Carlo
+        # daría el mismo resultado (misma semilla) y se sirve el
+        # guardado SIN recalcular. Un cambio de marcha/modelo
+        # cambia la firma (gear_id) y fuerza el recálculo.
+        _gear_id_firma = None
+        if self._gear_store is not None:
+            _gear_id_firma, _pol_firma = \
+                self._gear_store.policy_for_seat(
+                    int(table_id), target, table["seats"])
+        if num_boards == 2:
+            _boards_firma = (
+                tuple(boards_state[0]), tuple(boards_state[1]))
+        else:
+            _boards_firma = tuple(boards_state)
+        _firma_consejo = _firma_estado_consejo(
+            feed=feed, snap=snap, target=target,
+            target_cards=target_cards, boards_firma=_boards_firma,
+            hero_row=hero_row, limits=limits,
+            num_opponents=num_opponents, ctx=ctx,
+            partner_hands_list=partner_hands_list,
+            partner_actives_list=partner_actives_list,
+            gear_id=_gear_id_firma, variant=_variant,
+            num_boards=num_boards,
+            n_sims=sims if sims else self._advice_sims,
+            vista_companeros=self.vista_companeros())
+        _cache_hit = feed.advice_cache.get(target)
+        if _cache_hit is not None and _cache_hit[0] == _firma_consejo:
+            return copy.deepcopy(_cache_hit[1])
         # Mano bomba (Hugo 2026-12-03, mesa 11 PLO6_DB): en mesa
         # bomba la mano arranca en el flop — no hay decisión
         # preflop. El ante es forzado (lo postean todos) y el
@@ -4117,6 +5456,10 @@ class FeedHub:
         # de la mesa (special_hands bomba every=todas).
         if feed.hand_kind == "bomba" \
                 and snap.get("street") == "preflop":
+            self._registrar_puerta_consejo(
+                table_id, feed, target, "BOMBA_PREFLOP_SIN_DECISION",
+                "Mano bomba: no hay decisión preflop "
+                "(la mano arranca en el flop).")
             return {"available": False,
                     "note": "Mano bomba: no hay decisión preflop "
                             "(la mano arranca en el flop)."}
@@ -4126,7 +5469,8 @@ class FeedHub:
         # mesa no permite. Va por su propio camino, con la
         # cuenta del formato explicada en el propio consejo.
         if feed.hand_kind == "pozo_fold":
-            return self._pozo_advice(
+            _res_pozo = self._pozo_advice(
+                table_id=table_id,
                 feed=feed, snap=snap, hero=target, hero_row=hero_row,
                 limits=limits, boards_state=boards_state,
                 num_boards=num_boards,
@@ -4134,6 +5478,9 @@ class FeedHub:
                 partner_actives_list=partner_actives_list,
                 sims=sims,
                 hero_cards=(None if target == hero else target_cards))
+            self._guardar_cache_consejo(
+                feed, target, _firma_consejo, _res_pozo)
+            return _res_pozo
         # Hold'em (v2.9): la mesa HOLDEM la aconseja SU cerebro
         # (holdem_brain), con su estado propio — 2 cartas, un
         # board, no-limit — y las cartas de los compañeros como
@@ -4141,12 +5488,15 @@ class FeedHub:
         # _pozo_advice calcula su equity con el simulador de la
         # variante de la mesa.
         if _variant == "HOLDEM":
-            return self._holdem_advice(
+            _res_holdem = self._holdem_advice(
                 feed=feed, snap=snap, table=table, target=target,
                 hero_row=hero_row, limits=limits,
                 bet_limit=session.bet_limit,
                 partner_hands_list=partner_hands_list,
                 sims=sims, target_cards=target_cards)
+            self._guardar_cache_consejo(
+                feed, target, _firma_consejo, _res_holdem)
+            return _res_holdem
         state = DecisionState(
             hand=list(target_cards),
             boards=boards_state,
@@ -4192,6 +5542,10 @@ class FeedHub:
                 and snap.get("big_blind")
                 and snap.get("current_bet")
                 == snap["big_blind"] / 2):
+            self._registrar_puerta_consejo(
+                table_id, feed, target, "BB_AUN_SIN_POSTEAR",
+                "La BB aún no ha posteado (solo la SB); "
+                "el posteo es forzado, sin decisión.")
             return {"available": False,
                     "note": "La BB aún no ha posteado (solo la SB); "
                             "el posteo es forzado, sin decisión."}
@@ -4323,6 +5677,62 @@ class FeedHub:
             cap_note = (
                 "FOLD con to_call==0 convertido a CHECK "
                 "(pasar es gratis)")
+        # Validación de emisión (hallazgo A del diagnóstico CC,
+        # 2026-12-04: el primer consejo de la mano salió CALL
+        # 14.0 cuando igualar costaba 49 — tasado sobre un
+        # estado anterior): el consejo se contrasta contra el
+        # estado canónico VIGENTE al salir, no solo contra el
+        # snapshot con el que se decidió. Si el turno ya no es
+        # del héroe o la calle cambió, el consejo es rancio y
+        # se descarta (quien pregunta, vuelve a preguntar); si
+        # es un CALL, el monto es el call_amount vigente; si es
+        # FOLD y ya no hay nada que igualar, es CHECK.
+        fresh = session.snapshot()
+        if not fresh["hand_active"] \
+                or fresh["turn_seat"] != target \
+                or fresh["street"] != snap["street"]:
+            self._registrar_puerta_consejo(
+                table_id, feed, target,
+                "ESTADO_CAMBIO_TRAS_EL_CALCULO",
+                "El estado cambió tras el cálculo: "
+                "el consejo sería rancio y se descarta.",
+                street=snap.get("street"))
+            return {"available": False,
+                    "note": "El estado cambió tras el cálculo: "
+                            "el consejo sería rancio y se "
+                            "descarta."}
+        fresh_limits = session.legal_limits(target)
+        if action == "CALL":
+            vigente = float(fresh_limits["call_amount"])
+            if _money(amount) != _money(vigente):
+                cap_note = (
+                    f"monto del CALL corregido al vigente: "
+                    f"{float(amount):.2f} -> {vigente:.2f} "
+                    f"(el cálculo traía el de un estado anterior)")
+                amount = vigente
+        elif action == "FOLD" \
+                and float(fresh_limits["to_call"]) <= 0:
+            action = "CHECK"
+            amount = 0.0
+            cap_note = (
+                "FOLD con to_call==0 convertido a CHECK "
+                "(pasar es gratis)")
+        if action in ("RAISE", "BET"):
+            # Re-recorte contra el estado VIGENTE (ronda 6,
+            # 2026-12-05): el primer recorte juzgó contra los
+            # límites del snapshot de decisión; si entre el
+            # cálculo y la emisión el mínimo legal se movió, la
+            # subida se re-recorta contra los límites frescos —
+            # ningún consejo sale bajo el mínimo vigente ni sobre
+            # el tope vigente.
+            fresh_row = next(
+                (s for s in fresh["seats"]
+                 if s.get("seat") == target), {})
+            action, amount, nota_fresca = clip_raise_to_legal(
+                action, amount, limits=fresh_limits,
+                street_bet=float(fresh_row.get("street_bet") or 0))
+            if nota_fresca is not None:
+                cap_note = nota_fresca
         ex = decision.explanation
         if cap_note is not None:
             ex = dict(ex)
@@ -4371,6 +5781,8 @@ class FeedHub:
             from gear_core import gear_label
             result["gear"] = gear_id
             result["gear_label"] = gear_label(gear_id)
+        self._guardar_cache_consejo(
+            feed, target, _firma_consejo, result)
         return result
 
     def _holdem_advice(self, *, feed, snap, table, target,
@@ -4397,6 +5809,12 @@ class FeedHub:
         # hace el juego, no el cerebro.
         if float(snap["pot_total"]) <= 0 \
                 and float(limits["to_call"]) <= 0:
+            self._registrar_puerta_consejo(
+                table["id"], feed, target,
+                "HOLDEM_SIN_BOTE_NI_POR_IGUALAR",
+                "Aún no hay bote ni cantidad por igualar: "
+                "la ciega es un posteo forzado, no una "
+                "decisión.")
             return {"available": False,
                     "note": "Aún no hay bote ni cantidad por igualar: "
                             "la ciega es un posteo forzado, no una "
@@ -4501,6 +5919,54 @@ class FeedHub:
             cap_note = (
                 "FOLD con to_call==0 convertido a CHECK "
                 "(pasar es gratis)")
+        # Validación de emisión (hallazgo A, igual que en
+        # Omaha): el consejo se contrasta contra el estado
+        # VIGENTE al salir; turno movido o calle cambiada =
+        # consejo rancio, se descarta; un CALL sale con el
+        # call_amount vigente.
+        session = self._get_session(table)
+        fresh = session.snapshot()
+        if not fresh["hand_active"] \
+                or fresh["turn_seat"] != target \
+                or fresh["street"] != snap["street"]:
+            self._registrar_puerta_consejo(
+                table["id"], feed, target,
+                "ESTADO_CAMBIO_TRAS_EL_CALCULO",
+                "El estado cambió tras el cálculo: "
+                "el consejo sería rancio y se descarta.",
+                street=snap.get("street"), variante="HOLDEM")
+            return {"available": False,
+                    "note": "El estado cambió tras el cálculo: "
+                            "el consejo sería rancio y se "
+                            "descarta."}
+        fresh_limits = session.legal_limits(target)
+        if action == "CALL":
+            vigente = float(fresh_limits["call_amount"])
+            if _money(amount) != _money(vigente):
+                cap_note = (
+                    f"monto del CALL corregido al vigente: "
+                    f"{float(amount):.2f} -> {vigente:.2f} "
+                    f"(el cálculo traía el de un estado anterior)")
+                amount = vigente
+        elif action == "FOLD" \
+                and float(fresh_limits["to_call"]) <= 0:
+            action = "CHECK"
+            amount = 0.0
+            cap_note = (
+                "FOLD con to_call==0 convertido a CHECK "
+                "(pasar es gratis)")
+        if action in ("RAISE", "BET"):
+            # Re-recorte contra el estado VIGENTE (ronda 6,
+            # 2026-12-05): igual que en Omaha — ningún consejo
+            # sale bajo el mínimo legal vigente ni sobre el tope.
+            fresh_row = next(
+                (s for s in fresh["seats"]
+                 if s.get("seat") == target), {})
+            action, amount, nota_fresca = clip_raise_to_legal(
+                action, amount, limits=fresh_limits,
+                street_bet=float(fresh_row.get("street_bet") or 0))
+            if nota_fresca is not None:
+                cap_note = nota_fresca
         if cap_note is not None:
             ex = dict(ex)
             ex["raise_capado"] = cap_note
@@ -4539,7 +6005,8 @@ class FeedHub:
 
     def _pozo_advice(self, *, feed, snap, hero, hero_row, limits,
                      boards_state, num_boards, partner_hands_list,
-                     partner_actives_list, sims, hero_cards=None) -> dict:
+                     partner_actives_list, sims, hero_cards=None,
+                     table_id=None) -> dict:
         """Consejo del modo pozo o fold (v2.5).
 
         La mano tiene UNA decisión: en el flop, pagar el pozo o
@@ -4569,6 +6036,9 @@ class FeedHub:
                 "Mano pozo o fold: pagado el flop, el turn y el "
                 "river se abren solos; no hay decisión en esta "
                 "calle.")
+            self._registrar_puerta_consejo(
+                table_id, feed, hero, "POZO_SIN_DECISION_EN_ESTA_CALLE",
+                note, street=street)
             return {"available": False, "note": note, **base}
         from plo6_engine.simulator import simulate_equity
 
@@ -4577,6 +6047,10 @@ class FeedHub:
         bet_level = float(snap["current_bet"])
         price = to_call if to_call > 0 else pot_now
         if price <= 0:
+            self._registrar_puerta_consejo(
+                table_id, feed, hero, "POZO_SIN_PRECIO",
+                "Mano pozo o fold: no hay bote que pagar en el "
+                "flop (el bote está en 0).", street=street)
             return {"available": False,
                     "note": "Mano pozo o fold: no hay bote que "
                             "pagar en el flop (el bote está en 0).",
@@ -4719,7 +6193,12 @@ class FeedHub:
     def _advice_if_hero_turn(self, table_id: int):
         try:
             result = self.advice(table_id)
-        except Exception:
+        except Exception as exc:
+            self._registrar_puerta_consejo(
+                table_id, self._feeds.get(int(table_id)), None,
+                "EXCEPCION_AL_CONSEJAR",
+                f"advice() lanzó {type(exc).__name__}: {exc}",
+                stream="primario")
             return None
         if result.get("available"):
             self._record_last_advice(table_id, result)

@@ -104,6 +104,25 @@ MAJORITY_VOTES = 2
 #: llegue nada (ver ``FeedHub.resolver_slots_vencidos``).
 UNION_PENDING_TIMEOUT_S = 5.0
 
+#: Tope de CADENA (ronda 8, 2026-12-06; candidato E-1 de la
+#: resistencia final 2): cuando la cabeza de la cadena de una
+#: mano ya se resolvió POR VENCIMIENTO en un barrido, los slots
+#: siguientes de ESA mano no vuelven a esperar el tope entero:
+#: les basta este tope menor con ≥1 voto. Sin esta regla, en un
+#: tramo degradado (votos divididos o flujos desalineados que
+#: nunca votan esos slots) cada acción de la cadena pagaba sus
+#: 5 s completos EN SERIE y el estado canónico corría 10–15 s
+#: detrás de la mesa real: el turno del reingresado tras la
+#: recompra (actor temprano del preflop, ventana de 8 s)
+#: expiraba antes de que la cadena lo alcanzara, dos sesiones
+#: seguidas (resistencia final 2, manos 127–129 de los intentos
+#: 2 y 4). La espera larga ya cumplió su función en la cabeza
+#: (dar tiempo a los votos discrepantes de la mano); las
+#: reglas de aplicación no cambian — mayoría si la hay, si no
+#: la primera versión, con las mismas alarmas — y un slot más
+#: joven que este tope sigue frenando la cadena igual que hoy.
+UNION_CHAIN_TIMEOUT_S = 2.0
+
 
 def source_screen_of(event: dict):
     """La identidad de pantalla del evento, o None si no la trae.
@@ -363,6 +382,223 @@ def snapshot_is_roster_replacement(old_fingerprint: str, event: dict) -> bool:
     return True
 
 
+def snapshot_is_roster_permutation(old_fingerprint: str,
+                                   event: dict) -> bool:
+    """True si el snapshot PERMUTA el elenco respecto a la huella
+    pública ya aplicada: mismo descriptor, los MISMOS asientos y
+    los MISMOS nombres, pero al menos un nombre en otro asiento
+    — dos jugadores que intercambiaron asientos (o una rotación
+    del elenco entre los mismos asientos).
+
+    Resistencia final (2026-12-05), cash 1c: tras el intercambio
+    de asientos de las manos 70/77, la atribución canónica
+    asiento↔pantalla quedó divergente de la mesa repartida PARA
+    SIEMPRE: la permutación no es crecimiento (mismo nº de
+    asientos), ni encogida, ni reemplazo (la mayoría del elenco
+    conserva su asiento: un intercambio de 2 en 6-max deja 4
+    nombres en su sitio, y el reemplazo exige que la mayoría
+    cambie), así que cada snapshot caía en discrepancia y la
+    atribución nunca se realineaba — cascada de
+    ACCION_NO_COINCIDE y atascos preflop en todos los asientos
+    (manos 76–81, hasta 0/5 consejos).
+
+    «Permutación» significa, con precisión:
+      * mismo descriptor (ver ``_snapshot_rosters``);
+      * el MISMO conjunto de asientos y el MISMO multiconjunto
+        de nombres;
+      * al menos un asiento con un nombre distinto del aplicado.
+
+    Cualquier otra diferencia — asiento añadido o quitado,
+    nombre que entra o sale, descriptor distinto — NO es
+    permutación: la cubren las demás reglas o sigue siendo
+    alarma, como antes.
+    """
+    rosters = _snapshot_rosters(old_fingerprint, event)
+    if rosters is None:
+        return False
+    old_seats, new_seats = rosters
+    if old_seats == new_seats:
+        return False
+    if set(old_seats) != set(new_seats):
+        return False
+    if sorted(old_seats.values()) != sorted(new_seats.values()):
+        return False
+    return True
+
+
+def snapshot_is_stack_resync(old_fingerprint: str,
+                             event: dict) -> bool:
+    """True si el snapshot es una RESINCRONIZACIÓN DE STACKS
+    respecto a la huella pública ya aplicada: mismo descriptor,
+    mismo elenco (asiento -> nombre), la misma mano pública, y
+    la ÚNICA diferencia son los stacks de los asientos.
+
+    Ronda 7 (2026-12-05): es el snapshot que el traductor reemite
+    en cada mano con los stacks vivos de la mesa (recompra tras
+    quebrar, fichas devueltas, rebuy de torneo). En la unión no
+    encajaba en NINGUNA categoría de aplicación: la huella
+    pública incluye los stacks, así que no era «la misma
+    huella»; y crecer/encoger/reemplazar/permutar comparan el
+    elenco SIN stacks, así que un cambio solo de stacks tampoco
+    era ninguna de ellas — caía en discrepancia y NO se aplicaba
+    nunca, ni entre manos. La sesión canónica se quedaba con su
+    propia contabilidad: el jugador que quebraba y recompraba
+    seguía en 0 para el cerebro, la sesión nunca le daba el
+    turno (``_next_actor`` exige stack > 0) y su pantalla quedaba
+    muda con la mesa viva, sin rechazo firmado ni rastro.
+
+    «Solo stacks» significa, con precisión:
+      * mismo descriptor (ver ``_snapshot_rosters``);
+      * el MISMO mapa asiento -> nombre;
+      * la misma mano pública (``hand`` de la huella, incluidos
+        sus stacks por asiento: si la mano difiere, no es un
+        resync de stacks);
+      * al menos un stack de asiento distinto (si ninguno
+        difiere, la huella sería la misma y manda la rama de
+        huella idéntica).
+    """
+    rosters = _snapshot_rosters(old_fingerprint, event)
+    if rosters is None:
+        return False
+    old_seats, new_seats = rosters
+    if old_seats != new_seats:
+        return False
+    try:
+        old = json.loads(old_fingerprint)
+        new = json.loads(public_fingerprint(event))
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return False
+    if old.get("hand") != new.get("hand"):
+        return False
+    old_stacks = {row.get("seat"): _norm_amount(row.get("stack"))
+                  for row in old.get("seats") or []
+                  if isinstance(row, dict)}
+    new_stacks = {row.get("seat"): _norm_amount(row.get("stack"))
+                  for row in new.get("seats") or []
+                  if isinstance(row, dict)}
+    if set(old_stacks) != set(new_stacks):
+        return False
+    return old_stacks != new_stacks
+
+
+def snapshot_change_facets(old_fingerprint: str,
+                           event: dict) -> dict | None:
+    """Las FACETAS del cambio de un snapshot respecto a la huella
+    aplicada, o None si el cambio NO es una combinación segura
+    de las conocidas.
+
+    Ronda 7 (2026-12-05), Forma A: las categorías de
+    ``_union_snapshot`` son de UN solo cambio (crecer, subir de
+    nivel, solo stacks...), y un snapshot que cambia DOS cosas a
+    la vez no encaja en ninguna: cae en discrepancia y, como la
+    huella solo se actualiza al aplicar, la divergencia se
+    autobloquea PARA SIEMPRE. El caso cazado: en un torneo, los
+    entrantes llegan AL INICIO DE UN NIVEL (así son las
+    entradas), así que su primer snapshot difiere del canónico
+    en el elenco (crecimiento) Y en las ciegas (subida de nivel)
+    a la vez — ni crecimiento (exige el mismo descriptor, con
+    las ciegas viejas) ni subida de nivel (exige el mismo
+    elenco). La mesa canónica se quedó congelada en la foto
+    anterior a la entrada: los entrantes no existían en la
+    sesión, nunca les tocaba el turno y su pantalla quedaba
+    muda con la mesa viva; y desde ese momento TAMPOCO
+    aplicaba ningún snapshot de los titulares (su elenco ya
+    incluía a los entrantes y sus ciegas ya eran las nuevas:
+    el mismo cambio compuesto, para siempre).
+
+    Esta función clasifica el cambio por DIMENSIONES, cada una
+    con el criterio exacto de su regla de un solo cambio:
+      * descriptor núcleo (variant, boards, format,
+        special_hands): debe ser IDÉNTICO, si no -> None;
+      * mano pública: debe ser la misma, si no -> None;
+      * ciegas: iguales, o subida de nivel con el criterio de
+        ``snapshot_is_level_up`` (torneo y bb estrictamente
+        mayor, sb no menor) -> faceta ``level_up``; cualquier
+        otra diferencia -> None;
+      * elenco (asiento -> nombre): igual, crecimiento,
+        encogida, permutación o reemplazo, cada uno con el
+        criterio de su regla; una mezcla (p. ej. crecer Y
+        renombrar) o un renombre suelto -> None;
+      * stacks: cualquier diferencia -> faceta
+        ``stack_resync`` (nunca bloquea por sí sola).
+
+    Devuelve el dict de facetas si al menos una dimensión
+    cambió por una vía conocida; None en cualquier otro caso
+    (la discrepancia de siempre sigue mandando ahí).
+    """
+    try:
+        old = json.loads(old_fingerprint)
+        new = json.loads(public_fingerprint(event))
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return None
+    if old.get("type") != "snapshot" or new.get("type") != "snapshot":
+        return None
+    for field in ("variant", "boards", "format", "special_hands"):
+        if old.get(field) != new.get(field):
+            return None
+    if old.get("hand") != new.get("hand"):
+        return None
+    facets = {"growth": False, "shrink": False,
+              "replacement": False, "permutation": False,
+              "level_up": False, "stack_resync": False}
+    # Ciegas.
+    old_bb = _norm_amount(old.get("bb"))
+    new_bb = _norm_amount(new.get("bb"))
+    old_sb = _norm_amount(old.get("sb"))
+    new_sb = _norm_amount(new.get("sb"))
+    if old_bb != new_bb or old_sb != new_sb:
+        if old.get("format") != "torneo" \
+                or new.get("format") != "torneo":
+            return None
+        if old_bb is None or new_bb is None or not new_bb > old_bb:
+            return None
+        if old_sb is not None and new_sb is not None \
+                and not new_sb >= old_sb:
+            return None
+        facets["level_up"] = True
+    # Elenco.
+    old_seats = {row.get("seat"): row.get("name")
+                 for row in old.get("seats") or []
+                 if isinstance(row, dict)}
+    new_seats = {row.get("seat"): row.get("name")
+                 for row in new.get("seats") or []
+                 if isinstance(row, dict)}
+    if old_seats != new_seats:
+        if all(new_seats.get(s) == n for s, n in old_seats.items()) \
+                and len(new_seats) > len(old_seats):
+            facets["growth"] = True
+        elif all(old_seats.get(s) == n
+                 for s, n in new_seats.items()) \
+                and len(new_seats) < len(old_seats):
+            facets["shrink"] = True
+        elif set(old_seats) == set(new_seats) \
+                and sorted(old_seats.values()) \
+                == sorted(new_seats.values()):
+            facets["permutation"] = True
+        else:
+            kept = sum(1 for s, n in old_seats.items()
+                       if new_seats.get(s) == n)
+            if kept * 2 >= len(old_seats):
+                return None
+            facets["replacement"] = True
+    # Stacks.
+    old_stacks = {row.get("seat"): _norm_amount(row.get("stack"))
+                  for row in old.get("seats") or []
+                  if isinstance(row, dict)}
+    new_stacks = {row.get("seat"): _norm_amount(row.get("stack"))
+                  for row in new.get("seats") or []
+                  if isinstance(row, dict)}
+    if old_stacks != new_stacks:
+        facets["stack_resync"] = True
+    if not any(facets.values()):
+        return None
+    return facets
+
+
 def snapshot_is_level_up(old_fingerprint: str, event: dict) -> bool:
     """True si el snapshot es una SUBIDA DE NIVEL de torneo
     respecto a la huella pública ya aplicada: la misma mesa, el
@@ -478,6 +714,20 @@ class StreamState:
         #: dato entre flujos, decisión 4 del módulo).
         self.public_index = 0
         self.hand_id = None
+        #: Etiqueta de mano REZAGADA (ronda 6, 2026-12-05): el
+        #: último hand_id viejo que este flujo nombró tras volver
+        #: de una reconexión con su contador de mano reiniciado.
+        #: Sus datos no nombran la mano canónica, pero SON de la
+        #: mano en curso: la unión los re-etiqueta al entrar
+        #: (``FeedHub._union_reescribir_rezago``) en vez de dejar
+        #: que arrastren la mesa a la mano vieja.
+        self.hand_id_rezagado = None
+        #: El flujo rezagado ya «abrió» su mano vieja entre manos
+        #: y espera la apertura canónica: cuando el hand_start
+        #: canónico se aplique, su índice público avanza como si
+        #: lo hubiera votado (su primer dato real cae en el slot
+        #: que le toca, no en el del hand_start).
+        self.esperando_apertura = False
 
     @property
     def key(self) -> str:
@@ -520,6 +770,20 @@ class VoteSlot:
         #: huellas ya anotadas como alarma (para no repetir la
         #: misma alarma cuando la votación se resuelve).
         self.alarmed_fingerprints: set = set()
+        #: El receptor rechazó la versión ganadora con
+        #: CARTAS_HEROE_AUSENTES (la acción es del héroe y sus
+        #: cartas aún no llegaban): el slot queda DIFERIDO, no
+        #: descartado — se aplica cuando las cartas aterricen
+        #: (drenaje en hero_cards, avance o vencimiento).
+        self.diferido_sin_cartas: bool = False
+        #: La versión ganadora se está aplicando AHORA MISMO al
+        #: estado canónico (la huella ya está marcada pero la
+        #: sesión aún no refleja la acción). Mientras dure, el
+        #: consejo para el asiento de ESA acción no puede salir:
+        #: saldría calculado sobre el estado previo a la acción
+        #: (la costura del FOLD rancio de las cartas tardías y
+        #: del monto viejo del hallazgo A, ronda 2, 2026-12-05).
+        self.aplicando: bool = False
 
     def add_vote(self, fingerprint: str, event: dict,
                  stream_key: str) -> dict:
@@ -553,6 +817,7 @@ class VoteSlot:
             "hand_id": self.hand_id,
             "index": self.index,
             "applied": self.applied_fingerprint is not None,
+            "diferido_sin_cartas": self.diferido_sin_cartas,
             "age_s": round(self.age_seconds(), 2),
             "versions": [
                 {"voters": list(v["voters"]),
@@ -597,6 +862,18 @@ class UnionTableState:
         self.last_snapshot_apply_seq = -1
         #: Último evento canónico aplicado (para el grabador).
         self.last_canonical_event: dict | None = None
+        #: Aplicación canónica EN CURSO (ronda 2, 2026-12-05):
+        #: el slot que se está aplicando y el hilo que lo aplica.
+        #: Mientras dure, el estado de la sesión está a mitad de
+        #: actualizar (p. ej. el turno ya saltó al héroe pero la
+        #: subida aún no entra: el to_call que se lee es el de
+        #: ANTES de la subida — el monto viejo del hallazgo A).
+        #: Un lector del consejo de OTRO hilo no debe juzgar
+        #: hasta que la aplicación aterrice; el hilo que aplica
+        #: sí puede (su consejo del payload se calcula con la
+        #: acción ya cometida, al final de la aplicación).
+        self.aplicando_slot = None
+        self.aplicando_hilo: int | None = None
 
     @property
     def active(self) -> bool:
@@ -612,6 +889,37 @@ class UnionTableState:
                 self.primary_session = session
                 self.primary_source_screen = source_screen
         return found
+
+    def migrar_flujo(self, session: str, alias: str,
+                     nueva: str) -> StreamState | None:
+        """Re-clavea el flujo de ``alias`` a ``nueva`` dentro de
+        la MISMA sesión (A-115, ronda 5): la identidad efectiva
+        de la pantalla cambió a media sesión — fluía con su
+        clave de dispositivo y el resolutor del servidor empezó
+        a firmar sus eventos con su letra al aparecer (o cambiar)
+        su asignación del panel — y sin migración la unión abría
+        un flujo virgen con esa letra que rechazaba TODO lo que
+        no fuera un snapshot con seq=1 (SESION_DISTINTA para el
+        resto de la sesión: la pantalla quedaba muda).
+
+        El flujo conserva su ``last_seq``, su héroe y sus votos:
+        es la misma pantalla con otro nombre. Si el destino ya
+        existe o el origen no, no se toca nada y se devuelve
+        None (el camino de siempre decide)."""
+        if not alias or alias == nueva:
+            return None
+        clave_vieja = f"{session}@{alias}"
+        clave_nueva = f"{session}@{nueva}"
+        if clave_nueva in self.streams:
+            return None
+        flujo = self.streams.pop(clave_vieja, None)
+        if flujo is None:
+            return None
+        flujo.source_screen = nueva
+        self.streams[clave_nueva] = flujo
+        if self.primary_source_screen == alias:
+            self.primary_source_screen = nueva
+        return flujo
 
     def team_seats(self) -> list[int]:
         return sorted({s.hero_seat for s in self.streams.values()
@@ -637,6 +945,7 @@ class UnionTableState:
         for stream in self.streams.values():
             stream.public_index = 0
             stream.hand_id = None
+            stream.esperando_apertura = False
 
     def status(self) -> dict:
         return {

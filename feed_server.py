@@ -74,6 +74,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import ssl
 import sys
 import threading
@@ -112,7 +113,7 @@ from cc_server import (  # noqa: E402
     CCBridge,
     delay_desde_turno,
 )
-from feed_core import FeedHub  # noqa: E402
+from feed_core import FeedHub, clip_raise_to_legal  # noqa: E402
 from feed_keys import (  # noqa: E402
     check_feed_key,
     default_keys_path,
@@ -130,6 +131,7 @@ from mesas_dinamicas import (  # noqa: E402
 )
 from panel_core import (  # noqa: E402
     LETRAS,
+    OMAHA_VARIANTS,
     PanelError,
     PanelStore,
     composition_default_model,
@@ -177,8 +179,26 @@ def _get_table(table_id):
         store.close()
 
 
+#: Candado HOJA de las sesiones (A-117, ronda 5): solo protege
+#: el dict ``_SESSIONS`` y nunca se retiene mientras se llama al
+#: hub ni a ningún otro módulo. Antes ``_get_session`` y
+#: ``_reset_session`` tomaban el ``_LOCK`` global del servidor,
+#: y el ciclo se cerraba así (probado con el volcado
+#: faulthandler del proceso congelado, 2026-12-05): un hilo
+#: lector CC con ``_LOCK`` esperaba el candado del hub (en
+#: ``_panel_sync_gears`` -> ``_screen_seats`` -> ``hub.status()``)
+#: mientras el hilo de empuje, CON el candado del hub (en
+#: ``advice()`` -> ``resolver_slots_vencidos`` -> aplicación
+#: canónica de un slot), esperaba ``_LOCK`` en
+#: ``_ev_action`` -> ``_get_session``. AB-BA: el feed entero se
+#: congelaba con /salud y el panel vivos. Con el candado hoja,
+#: quien trae el candado del hub nunca espera el global: el
+#: ciclo no puede cerrarse.
+_SESSIONS_LOCK = threading.Lock()
+
+
 def _get_session(table):
-    with _LOCK:
+    with _SESSIONS_LOCK:
         session = _SESSIONS.get(table["id"])
         if session is None:
             session = TableSession(table)
@@ -187,7 +207,7 @@ def _get_session(table):
 
 
 def _reset_session(table_id):
-    with _LOCK:
+    with _SESSIONS_LOCK:
         _SESSIONS.pop(int(table_id), None)
 
 
@@ -637,6 +657,32 @@ def _resolver_evento(body, headers, usuario=None, dispositivo=None):
                     or (dispositivo is not None
                         and screen == dispositivo)):
                 body["source_screen"] = letra
+        if dispositivo is not None and table_id is not None:
+            # A-115 (ronda 5): la identidad efectiva de la
+            # pantalla en la unión puede cambiar a media sesión
+            # por DOS escritores — este resolutor (reescribe la
+            # firma del dispositivo a la letra de su asignación)
+            # y el propio traductor (adopta la letra del veredicto
+            # y firma con ella los eventos siguientes) — y cuando
+            # el panel cambia la letra (asignación manual, PR
+            # #33), el flujo vivo queda bajo la identidad vieja y
+            # la unión abría uno virgen con la nueva que rechazaba
+            # todo con SESION_DISTINTA. Se lleva la cuenta de la
+            # ÚLTIMA identidad efectiva por (mesa, dispositivo):
+            # si la de este evento difiere, viaja como
+            # «screen_alias» y la unión MIGRA el flujo (mismo
+            # last_seq, mismo héroe) en vez de abrir otro.
+            efectivo = body.get("source_screen")
+            if isinstance(efectivo, str) and efectivo:
+                previo = _PANTALLA_EFECTIVA.get(
+                    (int(table_id), dispositivo))
+                if previo is not None and previo != efectivo:
+                    body["screen_alias"] = previo
+            # El registro SOLO se actualiza tras una aplicación
+            # exitosa (en los llamadores): si este evento se
+            # rechaza antes de llegar a la unión, el flujo sigue
+            # bajo la identidad previa y el alias debe repetirse
+            # en el siguiente evento.
     elif isinstance(body.get("source_screen"), str) \
             and body["source_screen"] in ("A", "B", "C"):
         letra = body["source_screen"]
@@ -969,7 +1015,7 @@ def _composiciones_view(table):
         "sin_medir": None,
     }
     variant = table["variant"] if table else None
-    if variant is not None and variant not in ("PLO5", "PLO6"):
+    if variant is not None and variant not in OMAHA_VARIANTS:
         view["sin_medir"] = (
             f"En {variant} no hay medición por composición: "
             "el modelo automático es el neutro de la variante "
@@ -1152,6 +1198,17 @@ def _panel_block_advice(payload, table_id, screen):
         if _PANEL.assignment_for_letter(
                 int(table_id), str(screen)) is None:
             if payload.get("advice") is not None:
+                if payload["advice"].get("available"):
+                    # Que no sea silencioso (ronda 7): había un
+                    # consejo DISPONIBLE y se sustituye porque
+                    # la pantalla no tiene letra en esta mesa —
+                    # sin esta línea, la pantalla quedaba muda
+                    # sin un solo rastro en ningún log.
+                    print(f"PANEL: consejo DISPONIBLE bloqueado "
+                          f"en mesa {table_id}: la pantalla "
+                          f"{screen} no tiene letra asignada en "
+                          f"el panel (sin letra no hay consejo "
+                          f"en la mesa del equipo)", flush=True)
                 payload = dict(payload)
                 payload["advice"] = dict(_SIN_LETRA_ADVICE)
     except Exception:
@@ -1192,6 +1249,12 @@ def _start_cc(host):
         # mismo usuario no se tocan).
         _CC.on_device_disconnect = _cc_device_disconnect
         _CC.start()
+        # El vigilante en su propio hilo (falla 7): revisa
+        # aunque no llegue ni un paquete.
+        _vigilante_asegurar_hilo()
+        # El empuje de consejos sin evento (integración
+        # 2026-12-05): su propio hilo, misma razón.
+        _empuje_asegurar_hilo()
         print(f"Puente CC activo en {host}:{port} "
               "(el consejo llega a la APK como SCAction).")
         return _CC
@@ -1218,7 +1281,64 @@ def _cc_device_disconnect(device_key):
         pass
 
 
-def _cc_send_advice(table_id, screen, advice):
+def _registrar_decision_enviada(table_id, screen, advice, decision,
+                                firma, asign, foto):
+    """Captura del historial (etapa 1.5): deja en el grabador el
+    consejo que SÍ se envió (ver ``HandRecorder.record_decision``).
+
+    Se arma con lo que el envío ya tiene en la mano: el consejo
+    final (el corregido al envío, que es el que el jugador vio),
+    su equity y sims, el modelo vigente (el de la asignación del
+    panel; si no, la marcha del consejo) y el por igualar / bote
+    de la foto viva. NUNCA lanza ni frena un envío: es captura
+    pura, posterior al envío, y cualquier hueco queda en NULL en
+    la fila en vez de inventarse."""
+    if _RECORDER is None or not isinstance(advice, dict):
+        return
+    try:
+        seat = advice.get("seat")
+        if seat is None or table_id is None:
+            return
+        if not isinstance(foto, dict):
+            foto = _foto_viva_envio(table_id)
+        por_igualar = None
+        bote = None
+        hand = foto.get("hand") if isinstance(foto, dict) else None
+        if isinstance(hand, dict):
+            bote = hand.get("pot_total")
+            for row in hand.get("seats") or []:
+                if isinstance(row, dict) and row.get("seat") == seat:
+                    por_igualar = row.get("to_call")
+                    break
+        modelo = None
+        if isinstance(asign, dict):
+            modelo = asign.get("modelo")
+        if not modelo:
+            modelo = advice.get("gear")
+        ex = decision.get("explanation") or {}
+        _RECORDER.record_decision(int(table_id), {
+            "seat": seat,
+            "street": advice.get("street"),
+            "action": decision.get("action"),
+            "amount": decision.get("amount"),
+            "equity": advice.get("equity"),
+            "adjusted_equity": advice.get("adjusted_equity"),
+            "sims": advice.get("num_simulations"),
+            "modelo": modelo,
+            "por_igualar": por_igualar,
+            "bote_antes": bote,
+            "pot_odds": ex.get("pot_odds"),
+            "firma": firma,
+            "letra": screen,
+            "perfil": ex.get("profile")
+            or advice.get("holdem_profile"),
+            "razon": ex.get("reason"),
+        })
+    except Exception:
+        pass
+
+
+def _cc_send_advice(table_id, screen, advice, firma=None):
     """Manda el consejo de ESTE evento a la APK de la pantalla
     que lo provocó, como SCAction por el canal CC.
 
@@ -1241,6 +1361,121 @@ def _cc_send_advice(table_id, screen, advice):
         return
     if _PANEL is None or not screen:
         return
+    # Guarda dura (ronda 2, 2026-12-05): un FOLD con to_call
+    # vigente ≤ 0 NO sale jamás — con 0 por igualar la jugada
+    # es CHECK, y un FOLD así solo puede venir de un estado
+    # anterior en el que sí había algo que igualar (el FOLD
+    # rancio de la sonda de cartas tardías llegó con el turno
+    # del flop ya gratis). Se juzga contra la foto anotada del
+    # último evento aplicado; sin foto no se puede juzgar y el
+    # envío sigue su curso.
+    if str(decision.get("action") or "") == "FOLD" \
+            and advice.get("seat") is not None:
+        # Foto VIVA primero (ronda 6): la anotada puede ser la
+        # que el empuje resucitó de antes del cierre de la mano.
+        foto = _foto_viva_envio(table_id) \
+            or _foto_envio_vigente(table_id)
+        hand = (foto or {}).get("hand")
+        if isinstance(hand, dict):
+            for row in hand.get("seats") or []:
+                if isinstance(row, dict) \
+                        and row.get("seat") == advice.get("seat"):
+                    to_call = row.get("to_call")
+                    if to_call is not None and float(to_call) <= 0:
+                        print(f"CC: consejo FOLD "
+                              f"{decision.get('amount')} mesa "
+                              f"{table_id} letra {screen} NO "
+                              f"enviado: el to_call vigente del "
+                              f"héroe es {to_call} (un FOLD no "
+                              f"sale con to_call ≤ 0; sería CHECK)")
+                        return
+                    break
+    # Anti-duplicado y consejo rancio (falla 5, diagnóstico CC
+    # fases 1 y 2, 2026-12-04): con la firma del estado material
+    # del consejo (la calculan los caminos de eventos desde la
+    # foto del propio payload), aquí se frenan dos cosas antes
+    # de tocar el socket:
+    #  - el consejo RANCIO: la foto vigente de la mesa ya dejó
+    #    atrás a este consejo (el héroe se retiró en esta mano,
+    #    la mano cerró o ya es otra mano) — se mata, no se
+    #    entrega (en vivo era el FOLD/CHECK que llegaba DESPUÉS
+    #    del fold del héroe y la APK lo ejecutaba igual);
+    #  - el consejo DUPLICADO: esta pantalla ya recibió un
+    #    consejo con exactamente esta firma (mismo turno, mismo
+    #    estado) — en la APK el segundo consejo cancela al
+    #    primero, así que el reenvío es daño, no redundancia.
+    # Sin firma (llamadas directas antiguas) el comportamiento
+    # es el de siempre.
+    reservado = False
+    clave_curso = None
+    foto_viva = None
+    if firma is not None and table_id is not None:
+        # La validación se juzga contra la foto VIVA de la mesa
+        # (ronda 6, 2026-12-05): entre el cálculo del consejo y
+        # este envío la mano pudo CERRAR (el consejo
+        # fuera_de_contexto de la resistencia final, en fase
+        # fin_de_mano) y la foto anotada no siempre lo sabe —
+        # el empuje anota la suya y puede resucitar la de la
+        # mano viva sobre la del cierre. Sin foto viva (no se
+        # pudo leer), manda la anotada de siempre.
+        foto_viva = _foto_viva_envio(table_id)
+        motivo = _consejo_bloqueado_por_foto(
+            table_id, firma, foto=foto_viva)
+        if motivo is not None:
+            print(f"CC: consejo {decision.get('action')} "
+                  f"{decision.get('amount')} mesa {table_id} "
+                  f"letra {screen} NO enviado: {motivo}")
+            return
+        # Validación contra la firma VIGENTE (ronda 2,
+        # 2026-12-05): la firma del consejo describe el estado
+        # al calcularse; si el estado material ya cambió (otro
+        # evento aterrizó entre el cálculo y este envío), el
+        # consejo trae el monto/la acción de un estado anterior
+        # y no sale — el fresco lo trae el siguiente evento o
+        # el empuje. Era el residuo del hallazgo A a 3 pantallas
+        # (CALL 0.14 calculado antes de la subida que dejó el
+        # to_call en 0.49) y la vía de salida del FOLD rancio
+        # de las cartas tardías a 1 pantalla.
+        vigente = _firma_vigente_envio(table_id, advice,
+                                       foto=foto_viva)
+        if vigente is not None and vigente != firma:
+            print(f"CC: consejo {decision.get('action')} "
+                  f"{decision.get('amount')} mesa {table_id} "
+                  f"letra {screen} NO enviado: el estado cambió "
+                  f"desde el cálculo (firma distinta: el consejo "
+                  f"saldría con datos de un estado anterior)")
+            return
+        # Anti-duplicado CON RESERVA (ronda 2, 2026-12-05): la
+        # lectura de la firma enviada y el registro tras enviar
+        # dejaban una ventana por la que el camino del evento y
+        # el empuje mandaban el MISMO consejo dos veces el mismo
+        # instante. El primer hilo reserva la firma aquí, antes
+        # de enviar; el segundo la ve reservada y se frena.
+        with _ENVIO_LOCK:
+            previa = _valor_vigente(
+                _CONSEJOS_ENVIADOS, (int(table_id), str(screen)))
+            clave_curso = (int(table_id), str(screen), firma)
+            if previa is not None and previa == firma:
+                duplicado = "ya se envió"
+            elif clave_curso in _ENVIOS_EN_CURSO:
+                duplicado = "otro hilo ya lo está enviando"
+            else:
+                duplicado = None
+                _ENVIOS_EN_CURSO.add(clave_curso)
+                reservado = True
+        if duplicado is not None:
+            print(f"CC: consejo {decision.get('action')} "
+                  f"{decision.get('amount')} mesa {table_id} "
+                  f"letra {screen} NO enviado: duplicado del "
+                  f"mismo turno y estado ({duplicado})")
+            return
+    # Puerta de legalidad AL ENVÍO (ronda 8, 2026-12-06): la
+    # última corrección antes del socket — el consejo se juzga
+    # contra los límites legales del estado VIVO, no solo
+    # contra los del cálculo ni contra la firma (que no cubre
+    # el tope efectivo). Ver _corregir_consejo_al_envio.
+    decision = _corregir_consejo_al_envio(
+        table_id, advice, decision, foto=foto_viva)
     # Números en pantalla: el consejo ya trae su
     # ``display_factor`` cuando el snapshot lo declaró (lo pone
     # feed_core al armar la decisión); si aún no lo trae, se
@@ -1285,15 +1520,36 @@ def _cc_send_advice(table_id, screen, advice):
         hero_seat = advice.get("seat")
         if hero_seat is not None and screen in screen_seat \
                 and int(screen_seat[screen]) != int(hero_seat):
+            # Que no sea silencioso (ronda 7): el consejo es de
+            # OTRO asiento, no del que esta pantalla declaró
+            # como suyo — mandarlo sería darle la jugada de otro.
+            print(f"CC: consejo {decision.get('action')} "
+                  f"{decision.get('amount')} mesa {table_id} "
+                  f"letra {screen} NO enviado: el consejo es "
+                  f"del asiento {hero_seat} y esta pantalla "
+                  f"declaró el {screen_seat[screen]} como suyo",
+                  flush=True)
+            _liberar_envio_en_curso(clave_curso)
             return
         asign = _PANEL.assignment_for_letter(int(table_id),
                                              str(screen))
         if asign is None:
+            print(f"CC: consejo {decision.get('action')} "
+                  f"{decision.get('amount')} mesa {table_id} "
+                  f"letra {screen} NO enviado: la pantalla no "
+                  f"tiene asignación en el panel para esta mesa",
+                  flush=True)
+            _liberar_envio_en_curso(clave_curso)
             return
         # La clave de dispositivo de la asignación (o el usuario,
         # si la asignación es vieja y aún no trae dispositivo).
         dispositivo = asign.get("dispositivo") or asign.get("usuario")
         if not dispositivo:
+            print(f"CC: consejo {decision.get('action')} "
+                  f"{decision.get('amount')} mesa {table_id} "
+                  f"letra {screen} NO enviado: la asignación "
+                  f"no trae dispositivo ni usuario", flush=True)
+            _liberar_envio_en_curso(clave_curso)
             return
         # Retardo desde que empezó el turno (cambio de Hugo
         # 2026-12-04): la acción debe caer 1-3 s después de que
@@ -1318,6 +1574,10 @@ def _cc_send_advice(table_id, screen, advice):
             delay_ms = None
         sent = _CC.send_decision(dispositivo, decision,
                                  delay_ms=delay_ms)
+        # La reserva en curso se libera en cualquier desenlace:
+        # si el consejo salió, manda el registro de enviados; si
+        # no salió, la firma no debe quedar frenada.
+        _liberar_envio_en_curso(clave_curso)
         # El vigilante usa este sello: si el consejo se envió,
         # la mesa no está atorada.
         if sent:
@@ -1325,6 +1585,42 @@ def _cc_send_advice(table_id, screen, advice):
                 _ULTIMO_CONSEJO[int(table_id)] = time.monotonic()
             except Exception:
                 pass
+            # Sellos POR PANTALLA (falla 7): el sello de mesa ya
+            # no basta — el consejo a la pantalla A tapaba el
+            # silencio de B y C. Se estampa la letra y el
+            # dispositivo, y se registra la firma enviada (el
+            # anti-duplicado de la falla 5 y la prueba del
+            # vigilante de que ESTA pantalla ya tiene su
+            # consejo vigente).
+            if firma is not None:
+                try:
+                    ahora_m = time.monotonic()
+                    with _ENVIO_LOCK:
+                        _CONSEJOS_ENVIADOS[
+                            (int(table_id), str(screen))] = \
+                            (_FEED, firma)
+                        _ULTIMO_CONSEJO_PANTALLA[
+                            (int(table_id), str(screen))] = \
+                            (_FEED, ahora_m)
+                        if dispositivo:
+                            _CONSEJOS_ENVIADOS[
+                                (int(table_id),
+                                 str(dispositivo))] = (_FEED, firma)
+                            _ULTIMO_CONSEJO_PANTALLA[
+                                (int(table_id),
+                                 str(dispositivo))] = \
+                                (_FEED, ahora_m)
+                except Exception:
+                    pass
+            # Captura del historial (etapa 1.5, 2026-12-06): el
+            # consejo que SÍ salió queda registrado en el grabador
+            # (tabla decisiones: consejo, equity, sims, modelo
+            # vigente). Es SOLO captura — va tras el envío, envuelto
+            # y sin tocar una sola decisión — y el grabador aparea
+            # la fila con la acción real cuando el jugador actúe.
+            _registrar_decision_enviada(
+                table_id, screen, advice, decision, firma, asign,
+                foto_viva)
         # «enviado» = los bytes entraron al buffer del socket
         # (sendall sin error). «SIN CONEXIÓN CC» = el dispositivo
         # no tiene conexión CC viva. «ERROR envío» = estaba
@@ -1344,6 +1640,7 @@ def _cc_send_advice(table_id, screen, advice):
               f"{decision.get('amount')} mesa {table_id} letra "
               f"{screen} dispositivo {dispositivo} -> {estado}")
     except Exception:
+        _liberar_envio_en_curso(clave_curso)
         pass
 
 
@@ -1418,11 +1715,474 @@ def _drain_pending_advice():
     """Manda los consejos acumulados por este hilo (fuera de _LOCK)."""
     lst = _pending_advice()
     while lst:
-        table_id, screen, advice = lst.pop(0)
+        table_id, screen, advice, firma = lst.pop(0)
         try:
-            _cc_send_advice(table_id, screen, advice)
+            _cc_send_advice(table_id, screen, advice, firma=firma)
         except Exception:
             pass
+
+
+# ---------------------------------------------------------------------
+# Registros del envío (correcciones del diagnóstico CC, 2026-12-04:
+# fallas 5 y 7 y hallazgo C). Todo en memoria y con su propio
+# candado — el envío corre FUERA de _LOCK a propósito y estos
+# dicts no deben reintroducirlo.
+# ---------------------------------------------------------------------
+
+_ENVIO_LOCK = threading.Lock()
+
+# Cada registro guarda, junto a su valor, el FeedHub que lo
+# produjo: los registros describen el mundo de UN hub (en
+# producción el hub es único y vive lo que el proceso; si el
+# hub cambia, los registros del mundo anterior quedan inertes
+# y nunca frenan un consejo del mundo nuevo).
+# (mesa, pantalla) y (mesa, dispositivo) -> (hub, firma del
+# último consejo EFECTIVAMENTE enviado a ese destino).
+_CONSEJOS_ENVIADOS: dict = {}
+# (mesa, pantalla, firma) con un envío EN CURSO (ronda 2,
+# 2026-12-05): el anti-duplicado leía la firma enviada y el
+# envío registraba DESPUÉS de mandar — dos hilos a la vez (el
+# camino del evento y el empuje) pasaban la lectura a la vez y
+# el consejo salía DOS VECES el mismo instante. Ahora el
+# primer hilo RESERVA la firma antes de enviar y el segundo
+# se frena como duplicado; la reserva se libera si el envío
+# no sale (sin asignación, sin dispositivo o socket roto).
+_ENVIOS_EN_CURSO: set = set()
+# (mesa, pantalla) y (mesa, dispositivo) -> (hub, monotonic
+# del último envío): los sellos POR PANTALLA del vigilante
+# (falla 7). El sello histórico por mesa (_ULTIMO_CONSEJO) se
+# mantiene.
+_ULTIMO_CONSEJO_PANTALLA: dict = {}
+#: A-115 (ronda 5): última identidad efectiva (source_screen ya
+#: resuelto) por (mesa, dispositivo) — la memoria que permite
+#: migrar el flujo de la unión cuando la identidad cambia.
+_PANTALLA_EFECTIVA: dict = {}
+# mesa -> (hub, {"hand_number", "hand_active",
+# "folded": {seat: bool}}): la foto mínima que el envío
+# consulta para matar el consejo rancio (el héroe ya foldeó /
+# la mano ya cerró o avanzó).
+_FOTO_ENVIO: dict = {}
+# mesa -> (hub, {"causa", "device", "cuando", "hand_id"}):
+# mesas marcadas para re-sincronización tras una acción
+# rechazada (hallazgo C); las procesa el vigilante.
+_RESYNC_PENDIENTE: dict = {}
+
+
+def _valor_vigente(registro, clave):
+    """El valor de un registro si pertenece al hub actual;
+    None si no está o es de un mundo anterior."""
+    entrada = registro.get(clave)
+    if entrada is None:
+        return None
+    hub, valor = entrada
+    if hub is not _FEED:
+        return None
+    return valor
+
+
+def _firma_consejo(advice, photo):
+    """Firma del estado material en el que se calculó un
+    consejo: (mano, calle, asiento del héroe, su to_call, su
+    apuesta de calle, su stack, bote, apuesta vigente, boards,
+    nº de acciones de la mano, acción y monto del consejo).
+
+    Dos consejos con la misma firma son EL MISMO consejo para
+    el mismo estado: reenviarlo es el duplicado de la falla 5.
+    Cualquier cambio material (un rival apuesta, el héroe paga,
+    cambia la calle o el board) cambia la firma y el consejo
+    nuevo SÍ se envía — el re-disparo tras el check queda
+    intacto porque el to_call del héroe cambia con la subida
+    que le llega. Sin consejo disponible no hay firma."""
+    if not isinstance(advice, dict) or not advice.get("available"):
+        return None
+    hand = {}
+    if isinstance(photo, dict):
+        hand = photo.get("hand") or {}
+    if not isinstance(hand, dict):
+        hand = {}
+    seat = advice.get("seat")
+    fila = {}
+    for row in hand.get("seats") or []:
+        if isinstance(row, dict) and row.get("seat") == seat:
+            fila = row
+            break
+    decision = advice.get("decision") or {}
+    boards = []
+    for b in hand.get("boards") or []:
+        boards.append(tuple(b) if isinstance(b, (list, tuple))
+                      else b)
+    return (
+        hand.get("hand_number"),
+        advice.get("street") or hand.get("street"),
+        seat,
+        fila.get("to_call"),
+        fila.get("street_bet"),
+        fila.get("stack"),
+        hand.get("pot_total"),
+        hand.get("current_bet"),
+        tuple(boards),
+        len(hand.get("action_log") or []),
+        str(decision.get("action") or ""),
+        float(decision.get("amount") or 0.0),
+    )
+
+
+def _entrada_foto(photo):
+    """La entrada de foto mínima (mano en curso, retirados, la
+    mano completa) desde una foto de estado, o None si la foto
+    no trae mano utilizable."""
+    if not isinstance(photo, dict):
+        return None
+    hand = photo.get("hand")
+    if not isinstance(hand, dict):
+        return None
+    folded = {}
+    for row in hand.get("seats") or []:
+        if isinstance(row, dict) and row.get("seat") is not None:
+            try:
+                folded[int(row["seat"])] = bool(row.get("folded"))
+            except (TypeError, ValueError):
+                continue
+    return {
+        "hand_number": hand.get("hand_number"),
+        "hand_active": bool(hand.get("hand_active")),
+        "folded": folded,
+        # La mano completa de la foto: la validación de la
+        # firma al enviar (ronda 2, 2026-12-05) reconstruye
+        # con ella la firma del estado VIGENTE y la compara
+        # con la del consejo — si el estado material cambió
+        # desde el cálculo (subió el to_call, entró la acción
+        # del héroe), el consejo no sale con datos viejos.
+        "hand": hand,
+    }
+
+
+def _anotar_foto_envio(table_id, photo):
+    """Actualiza la foto mínima de la mesa que el envío
+    consulta (quién ya se retiró y en qué mano va la mesa).
+    La foto sale del payload del propio evento aplicado: no
+    cuesta ninguna lectura extra."""
+    if table_id is None:
+        return
+    entrada = _entrada_foto(photo)
+    if entrada is None:
+        return
+    try:
+        clave = int(table_id)
+    except (TypeError, ValueError):
+        return
+    with _ENVIO_LOCK:
+        _FOTO_ENVIO[clave] = (_FEED, entrada)
+
+
+def _foto_viva_envio(table_id):
+    """La foto mínima de la mesa leída EN VIVO ahora mismo
+    (ronda 6, 2026-12-05), o None si no se puede leer.
+
+    La foto ANOTADA tiene un punto ciego: la anota quien pasa
+    por el camino de eventos — y el empuje anota LA SUYA antes
+    de enviar. Si la mano cerró entre la foto del empuje y su
+    envío, su anotación RESUCITABA la foto de la mano viva
+    sobre la del cierre que el evento hand_end acababa de
+    anotar, y las guardas juzgaban contra la foto resucitada:
+    el consejo salía con la mano ya cerrada (resistencia
+    final: consejos ``fuera_de_contexto`` en fase fin_de_mano
+    en el tramo heads-up del torneo). La validación al enviar
+    lee la foto viva y la anotada queda de respaldo para
+    cuando la viva no se puede leer.
+
+    La foto viva se pide al MISMO callback con el que el hub
+    arma los payloads (``_FEED._get_photo``): es la fuente
+    autoritativa del estado que la firma describe — leerla de
+    otro sitio podría mezclar dos registros de sesiones."""
+    if table_id is None:
+        return None
+    photo = None
+    try:
+        get_photo = getattr(_FEED, "_get_photo", None)
+        if get_photo is not None:
+            photo = get_photo(int(table_id))
+    except Exception:
+        photo = None
+    if photo is None:
+        try:
+            photo = _photo(int(table_id))
+        except Exception:
+            return None
+    return _entrada_foto(photo)
+
+
+def _consejo_bloqueado_por_foto(table_id, firma, foto=None):
+    """Motivo para NO enviar un consejo, según la foto vigente
+    de su mesa — o None si el consejo sigue vivo. El consejo
+    rancio se mata aquí, no se entrega: si la mano ya avanzó,
+    si la mano ya no está activa, o si el héroe del consejo ya
+    se retiró en esta mano, mandarlo es el daño de la falla 5
+    en su forma rancia (el CHECK/FOLD que la APK ejecutaba
+    después del fold del héroe).
+
+    ``foto`` permite juzgar contra una foto dada (la VIVA que
+    el envío lee al momento, ronda 6); sin ella se usa la
+    anotada de siempre."""
+    if firma is None or table_id is None:
+        return None
+    try:
+        clave = int(table_id)
+    except (TypeError, ValueError):
+        return None
+    if foto is None:
+        with _ENVIO_LOCK:
+            foto = _valor_vigente(_FOTO_ENVIO, clave)
+    if not foto:
+        return None
+    if foto.get("hand_number") != firma[0]:
+        return "la mano ya avanzó (consejo rancio)"
+    if not foto.get("hand_active"):
+        return "la mano ya no está activa"
+    seat = firma[2]
+    if seat is not None:
+        try:
+            if foto.get("folded", {}).get(int(seat)):
+                return "el héroe ya se retiró en esta mano"
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def _liberar_envio_en_curso(clave):
+    """Retira la reserva de un envío en curso (ronda 2): se
+    libera cuando el envío ya quedó registrado como enviado
+    (manda el registro) o cuando no salió por cualquier vía
+    (sin asignación, sin dispositivo, socket roto), para que
+    un consejo legítimo posterior con la misma firma no quede
+    frenado por una reserva muerta."""
+    if clave is None:
+        return
+    with _ENVIO_LOCK:
+        _ENVIOS_EN_CURSO.discard(clave)
+
+
+def _foto_envio_vigente(table_id):
+    """La foto mínima anotada de la mesa (la del último evento
+    aplicado), o None si aún no hay ninguna."""
+    if table_id is None:
+        return None
+    try:
+        clave = int(table_id)
+    except (TypeError, ValueError):
+        return None
+    with _ENVIO_LOCK:
+        return _valor_vigente(_FOTO_ENVIO, clave)
+
+
+def _firma_vigente_envio(table_id, advice, foto=None):
+    """La firma del estado VIGENTE de la mesa para ESTE consejo,
+    reconstruida con la mano de la foto anotada del último evento
+    aplicado — o None si aún no hay foto con mano (no se puede
+    validar: el envío sigue su curso de siempre).
+
+    Ronda 2 (2026-12-05): la firma con la que un consejo se
+    calculó describe el estado de ESE momento; si entre el
+    cálculo y el envío el estado material cambió (la subida del
+    rival aterrizó y el to_call subió — residuo del hallazgo A a
+    3 pantallas —, o la acción del héroe entró y su turno se
+    cerró — el FOLD rancio de las cartas tardías —), la firma
+    vigente difiere y el consejo NO sale: saldría con el monto o
+    la acción de un estado anterior. El consejo fresco lo
+    entrega el siguiente evento o el empuje, que recalcula
+    sobre el estado vigente.
+
+    ``foto`` (ronda 6): la foto VIVA leída al enviar manda
+    sobre la anotada — la anotada la puede resucitar el empuje
+    con una foto anterior al cierre de la mano."""
+    if foto is None:
+        foto = _foto_envio_vigente(table_id)
+    if not foto:
+        return None
+    hand = foto.get("hand")
+    if not isinstance(hand, dict):
+        return None
+    return _firma_consejo(advice, {"hand": hand})
+
+
+def _corregir_consejo_al_envio(table_id, advice, decision,
+                               foto=None):
+    """Puerta de legalidad AL ENVÍO (ronda 8, 2026-12-06;
+    candidato E-3 de la resistencia final 2).
+
+    Todo lo anterior juzga el consejo contra el estado del
+    CÁLCULO (el recorte de ``advice()`` y su re-recorte contra
+    la foto fresca de ese instante) o contra la FIRMA material
+    (que no cubre los límites legales completos: el tope
+    efectivo depende de los stacks y apuestas de calle de los
+    rivales, que la firma no firma). Entre el cálculo y este
+    envío el estado pudo moverse por un camino que la firma no
+    ve — un resync de solo-stacks que encoge lo que un rival
+    puede igualar, el post del rival que aterriza tras el
+    cálculo — y el consejo salía ILEGAL contra el estado
+    vigente: subidas sobre el máximo pot-limit del spot o bajo
+    el mínimo, y CHECK con algo por igualar, que el propio
+    receptor rechazaba SUBIDA_ILEGAL o la APK no podía
+    ejecutar (resistencia final 2, cash intento 4: 14 consejos
+    ilegales y SUBIDA_ILEGAL ×20 pese al piso de la ronda 6).
+
+    Esta puerta es la ÚLTIMA antes del socket y juzga contra
+    los límites legales del estado VIVO (la foto leída al
+    enviar, la misma fuente de las demás guardas): un CHECK
+    con algo por igualar sale CALL por el importe vigente; un
+    CALL sale con el ``call_amount`` vigente (y con 0 por
+    igualar sale CHECK); una subida se re-recorta con
+    ``clip_raise_to_legal`` contra los límites vivos. No
+    debilita ninguna guarda: lo que no se puede juzgar (sin
+    foto viva, sin fila del héroe, sin límites en la foto)
+    sale como venía, y el modo pozo o fold no se toca (su
+    precio es el de su formato, no el de los límites de la
+    sesión). Si corrige, el ``display_amount`` se descarta
+    para que el mensaje se recalcule del factor con el monto
+    nuevo."""
+    if table_id is None or not isinstance(decision, dict):
+        return decision
+    if not isinstance(advice, dict) \
+            or advice.get("hand_kind") == "pozo_fold":
+        return decision
+    seat = advice.get("seat")
+    if seat is None:
+        return decision
+    if foto is None:
+        foto = _foto_viva_envio(table_id)
+    if not foto:
+        return decision
+    hand = foto.get("hand")
+    if not isinstance(hand, dict) or not hand.get("hand_active"):
+        return decision
+    row = None
+    for r in hand.get("seats") or []:
+        if isinstance(r, dict) and r.get("seat") == seat:
+            row = r
+            break
+    if row is None:
+        return decision
+    limits = row.get("limits")
+    if not isinstance(limits, dict) or not limits:
+        return decision
+    action = str(decision.get("action") or "").upper()
+    amount = float(decision.get("amount") or 0.0)
+    to_call = float(limits.get("to_call") or 0.0)
+    call_amount = float(limits.get("call_amount") or 0.0)
+    nueva = None
+    motivo = None
+    if action == "CHECK" and to_call > 0:
+        nueva = ("CALL", call_amount)
+        motivo = (f"CHECK con {to_call:.2f} por igualar en el "
+                  f"estado vigente: sale CALL")
+    elif action == "CALL" and to_call <= 0:
+        nueva = ("CHECK", 0.0)
+        motivo = ("CALL sin nada por igualar en el estado "
+                  "vigente: sale CHECK")
+    elif action == "CALL" \
+            and round(amount, 2) != round(call_amount, 2):
+        nueva = ("CALL", call_amount)
+        motivo = (f"CALL con monto {amount:.2f} distinto del "
+                  f"vigente {call_amount:.2f}: se corrige")
+    elif action in ("RAISE", "BET"):
+        street_bet = float(row.get("street_bet") or 0.0)
+        try:
+            a2, m2, nota = clip_raise_to_legal(
+                action, amount, limits=limits,
+                street_bet=street_bet)
+        except Exception:
+            return decision
+        if a2 != action or round(float(m2), 2) != round(amount, 2):
+            nueva = (a2, float(m2))
+            motivo = ("re-recorte al envío contra los límites "
+                      f"vivos: {nota}")
+    if nueva is None:
+        return decision
+    corregida = dict(decision)
+    corregida["action"] = nueva[0]
+    corregida["amount"] = nueva[1]
+    corregida.pop("display_amount", None)
+    print(f"CC: consejo {action} {amount} mesa {table_id} "
+          f"asiento {seat} CORREGIDO al envío -> "
+          f"{nueva[0]} {nueva[1]} ({motivo})", flush=True)
+    return corregida
+    if not foto:
+        return None
+    hand = foto.get("hand")
+    if not isinstance(hand, dict):
+        return None
+    return _firma_consejo(advice, {"hand": hand})
+
+
+def _marcar_resync(table_id, causa, device_key=None, hand_id=None):
+    """Hallazgo C (diagnóstico CC fase 1): una acción rechazada
+    (p. ej. SUBIDA_ILEGAL) dejaba la mano sin consejos EN
+    SILENCIO — el cerebro no se reponía dentro de la mano y
+    nada lo anunciaba. Ahora la mesa queda marcada para
+    re-sincronización (la procesa el vigilante) y el hecho se
+    registra al momento con la mesa y la causa."""
+    if table_id is None:
+        return
+    try:
+        clave = int(table_id)
+    except (TypeError, ValueError):
+        return
+    with _ENVIO_LOCK:
+        _RESYNC_PENDIENTE[clave] = (_FEED, {
+            "causa": causa, "device": device_key,
+            "cuando": time.monotonic(), "hand_id": hand_id})
+    print(f"RESYNC mesa {clave}: marcada para "
+          f"re-sincronización — acción rechazada ({causa})"
+          + (f" en la mano {hand_id}" if hand_id else "")
+          + "; el vigilante pedirá el snapshot de la mesa.",
+          flush=True)
+
+
+def _notar_resultado_evento(table_id, event, status, payload,
+                            device_key=None):
+    """Punto de paso común de los DOS caminos de eventos (la
+    ingesta CC y el POST /api/feed/event) tras aplicar un
+    evento: anota la foto para el envío y aplica el hallazgo C.
+
+    - La foto del payload alimenta ``_FOTO_ENVIO`` (la guarda
+      contra el consejo rancio no cuesta lecturas extra).
+    - Una ACCIÓN rechazada (status != 200: el receptor la
+      devolvió con código, p. ej. SUBIDA_ILEGAL) marca la mesa
+      para resync con su causa.
+    - Un snapshot o un hand_start aplicados limpian la marca:
+      el estado fresco ya llegó por el camino normal. Y
+      renuevan el registro de envíos de la mesa: tras una
+      re-sincronización (o en una mano nueva) el consejo debe
+      salir AUNQUE el estado se vea idéntico al de antes del
+      atasco — es el caso de la mano atorada que se destraba:
+      mismos stacks, mismo spot, pero el héroe necesita su
+      consejo OTRA vez."""
+    if table_id is None or not isinstance(event, dict):
+        return
+    if isinstance(payload, dict):
+        _anotar_foto_envio(table_id, payload.get("state"))
+    if status == 200:
+        if event.get("type") in ("snapshot", "hand_start"):
+            try:
+                clave = int(table_id)
+            except (TypeError, ValueError):
+                clave = None
+            if clave is not None:
+                with _ENVIO_LOCK:
+                    _RESYNC_PENDIENTE.pop(clave, None)
+                    for k in [k for k in _CONSEJOS_ENVIADOS
+                              if k[0] == clave]:
+                        _CONSEJOS_ENVIADOS.pop(k, None)
+        return
+    if event.get("type") == "action":
+        error = {}
+        if isinstance(payload, dict):
+            error = payload.get("error") or {}
+        _marcar_resync(
+            table_id,
+            error.get("code") or f"status {status}",
+            device_key=device_key,
+            hand_id=event.get("hand_id"))
 
 
 def _cc_apply_event(device_key, event):
@@ -1448,6 +2208,7 @@ def _cc_apply_event(device_key, event):
     por dispositivo se mantiene (la ingesta de una pantalla es
     secuencial en su propio hilo de conexión)."""
     to_send = None
+    to_send_extra = []
     try:
         with _LOCK:
             try:
@@ -1471,16 +2232,66 @@ def _cc_apply_event(device_key, event):
                 _panel_apply_pending_models(table_id, event)
                 _panel_sync_gears(table_id)
             status, payload = _FEED.apply_event(event)
+            if status == 200 and table_id is not None:
+                # A-115 (ronda 5): la identidad efectiva de esta
+                # pantalla queda registrada SOLO si el evento se
+                # aplicó — es la memoria de la migración de
+                # flujo (ver _resolver_evento).
+                efectivo = event.get("source_screen")
+                if isinstance(efectivo, str) and efectivo:
+                    _PANTALLA_EFECTIVA[(int(table_id),
+                                         device_key)] = efectivo
+            # Hallazgo C + foto del envío: una acción rechazada
+            # marca la mesa para resync (no más manos mudas en
+            # silencio) y la foto del payload alimenta la guarda
+            # contra el consejo rancio.
+            if table_id is not None:
+                _notar_resultado_evento(table_id, event, status,
+                                        payload,
+                                        device_key=device_key)
             if _PANEL is not None and table_id is not None \
                     and status == 200:
-                _panel_apply_pending_models(table_id, event)
-                _panel_sync_gears(table_id)
+                # Falla 4 (parte segura): el sync de panel se
+                # hace UNA vez por evento — el par de ANTES de
+                # aplicar, que es el que hace que el consejo de
+                # ESTE evento ya salga con el modelo recién
+                # asignado. El segundo par (después de aplicar)
+                # repetía las mismas lecturas SQLite bajo _LOCK
+                # y solo adelantaba lo que el siguiente evento
+                # sincroniza igual antes de aconsejar; fuera.
                 if event.get("type") == "hand_end" \
                         and payload.get("applied"):
                     _panel_attribute(table_id)
                 screen = _panel_screen_of({}, event, table_id)
                 payload = _panel_block_advice(payload, table_id, screen)
-                to_send = (table_id, screen, payload.get("advice"))
+                to_send = (table_id, screen, payload.get("advice"),
+                           _firma_consejo(payload.get("advice"),
+                                          payload.get("state")))
+                # Integración de las correcciones (2026-12-05): el
+                # refresco de la unión (rama del camino del consejo)
+                # calcula en ESTE payload los consejos de las OTRAS
+                # pantallas cuyo turno abrió la aplicación canónica
+                # (``advice_streams``) — pero el envío CC solo
+                # reenviaba ``advice`` (el de la pantalla firmante) y
+                # esos consejos nunca salían por el socket: el
+                # cerebro los tenía «disponibles» (lo vio el
+                # vigilante por pantalla: «consejo disponible pero
+                # sin enviar a esta pantalla desde hace nunca») y la
+                # pantalla dueña del turno se quedaba muda hasta
+                # actuar por su cuenta. Aquí se encola UN envío por
+                # pantalla de ``advice_streams``, con su firma: el
+                # anti-duplicado y la muerte del consejo rancio de
+                # _cc_send_advice se aplican igual, por pantalla.
+                streams = payload.get("advice_streams") or {}
+                if isinstance(streams, dict):
+                    for otra_screen, otro_advice in streams.items():
+                        if otro_advice is None or \
+                                not otro_advice.get("available"):
+                            continue
+                        to_send_extra.append(
+                            (table_id, str(otra_screen), otro_advice,
+                             _firma_consejo(otro_advice,
+                                            payload.get("state"))))
             if resuelto is not None:
                 payload = dict(payload)
                 payload["letra"] = resuelto[3]
@@ -1495,6 +2306,8 @@ def _cc_apply_event(device_key, event):
         # (lo hace _cc_ingest_packet al terminar el paquete).
         if to_send is not None:
             _pending_advice().append(to_send)
+        for extra_send in to_send_extra:
+            _pending_advice().append(extra_send)
         return result
     except Exception as exc:
         return {"ok": False,
@@ -1508,63 +2321,372 @@ def _cc_apply_event(device_key, event):
 # pero no se ha enviado consejo en N segundos, registra el
 # diagnóstico (qué falta, desde cuándo) y dispara una
 # re-sincronización de esa mesa (reintentar el snapshot del
-# traductor), sin reiniciar el servicio. Corre en el finally de
-# _cc_ingest_packet (con cada paquete, fuera de _LOCK) con
-# throttle: el trabajo real solo se hace cada 15 s. LÍMITES: la
-# re-sincronización del traductor solo reemite el snapshot si
-# no se ha enviado o si no hay mano activa; con mano activa en
-# curso es no-op y el vigilante solo deja el diagnóstico (la
-# recuperación real es que llegue el siguiente evento de la
-# mesa). El vigilante no toca el loop de ingesta ni añade hilos.
+# traductor), sin reiniciar el servicio.
+#
+# Corrección de la falla 7 (diagnóstico CC fase 2, 2026-12-04):
+# el vigilante original solo corría en el finally de
+# _cc_ingest_packet — si el tráfico se detenía, el vigilante
+# también — y su sello era POR MESA: el consejo enviado a la
+# pantalla A tapaba el silencio de B y C, y en toda la fase 2
+# no dejó ni una línea con una pantalla >25 s sin consejo.
+# Ahora:
+#  - corre en su PROPIO HILO temporizador (arranca con el
+#    puente CC en _start_cc), llegue o no tráfico; la llamada
+#    desde la ingesta queda como respaldo con su throttle;
+#  - los sellos son POR PANTALLA (letra y dispositivo, en
+#    _ULTIMO_CONSEJO_PANTALLA): cada pantalla se juzga por SU
+#    último consejo, y si ya recibió exactamente el consejo
+#    hoy disponible (su firma está en _CONSEJOS_ENVIADOS) no
+#    está atorada — está esperando al jugador;
+#  - el diagnóstico y el intento de resync son POR PANTALLA
+#    afectada: aunque el resync del traductor no pueda
+#    reemitir con la mano activa, la línea queda registrada
+#    con la pantalla, su dispositivo y desde cuándo;
+#  - procesa además las marcas de resync del hallazgo C
+#    (mesas cuya acción fue rechazada).
+# El sello histórico por mesa (_ULTIMO_CONSEJO) se mantiene y
+# solo se usa de respaldo cuando la pantalla no se puede
+# identificar (sin asignación en el panel).
 _VIGILANTE_UMBRAL_S = 25.0
 _VIGILANTE_CADA_S = 15.0
 _ULTIMO_CONSEJO: dict = {}
 _ULTIMA_VIGILANCIA = 0.0
 _VIGILANTE_LOCK = threading.Lock()
+_VIGILANTE_HILO = None
+_VIGILANTE_HILO_LOCK = threading.Lock()
 
 
-def _vigilante():
-    """Revisa las mesas con mano activa: consejo disponible pero
-    sin enviar en _VIGILANTE_UMBRAL_S. Registra el diagnóstico
-    y dispara una re-sincronización por mesa atorada. Devuelve
-    la lista de mesas atoradas (para /salud y tests). Nunca
-    lanza: un fallo aquí no debe tumbar la ingesta."""
+def _vigilante_loop():
+    """El temporizador del vigilante: despierta cada
+    _VIGILANTE_CADA_S y revisa, haya o no haya tráfico. El
+    bucle vive mientras este hilo sea EL hilo registrado en
+    _VIGILANTE_HILO (ponerlo a None lo retira en su siguiente
+    despertar)."""
+    yo = threading.current_thread()
+    while _VIGILANTE_HILO is yo:
+        time.sleep(_VIGILANTE_CADA_S)
+        if _VIGILANTE_HILO is not yo:
+            break
+        try:
+            _vigilante(force=True)
+        except Exception:
+            pass
+
+
+def _vigilante_asegurar_hilo():
+    """Arranca el hilo del vigilante si no está corriendo
+    (idempotente). Lo llama _start_cc: en producción el
+    vigilante vive con el puente, no con el tráfico."""
+    global _VIGILANTE_HILO
+    hilo = _VIGILANTE_HILO
+    if hilo is not None and hilo.is_alive():
+        return hilo
+    with _VIGILANTE_HILO_LOCK:
+        hilo = _VIGILANTE_HILO
+        if hilo is not None and hilo.is_alive():
+            return hilo
+        hilo = threading.Thread(target=_vigilante_loop,
+                                name="vigilante-consejo",
+                                daemon=True)
+        # Se registra ANTES de arrancar: el bucle vive solo
+        # mientras sea el hilo registrado, y si arrancara
+        # antes de la asignación se vería huérfano y moriría.
+        _VIGILANTE_HILO = hilo
+        hilo.start()
+        return hilo
+
+
+# ---------------------------------------------------------------------
+# Empuje de consejos sin evento (integración de las correcciones,
+# 2026-12-05). Quedaba un hueco entre las dos ramas: cuando un
+# slot de la unión se resuelve por VENCIMIENTO (votó una sola
+# pantalla de tres; el voto mayoritario nunca llegó), la
+# aplicación canónica la hace el hilo barredor del hub y NO hay
+# payload de evento que transporte el consejo — el héroe se
+# quedaba esperando un evento que solo él podía provocar
+# actuando (batería Fase 2, escenario v2_voto_solitario: el
+# turno del flop no recibió consejo). El vigilante detectaba el
+# hueco a los 25 s, pero detectar no es entregar.
+#
+# Este empuje corre en su propio hilo cada _EMPUJE_CADA_S y hace
+# lo que el camino de eventos hace cuando puede: por cada
+# pantalla con mano activa, si el cerebro tiene consejo
+# disponible para SU héroe y esta pantalla aún no recibió ESE
+# consejo (su firma no está en _CONSEJOS_ENVIADOS), lo envía
+# con _cc_send_advice — que reaplica el anti-duplicado y la
+# muerte del consejo rancio. Con la caché de la falla 4a, pedir
+# el consejo de un estado sin cambios no repaga el Monte Carlo.
+# ---------------------------------------------------------------------
+
+_EMPUJE_CADA_S = 2.0
+_EMPUJE_HILO = None
+_EMPUJE_HILO_LOCK = threading.Lock()
+
+
+def _empuje_consejos_pendientes():
+    """Envía los consejos disponibles que ningún evento
+    transportó. Nunca lanza: un fallo aquí no debe tumbar la
+    ingesta ni el vigilante."""
+    if _FEED is None or _PANEL is None or _CC is None:
+        return
+    try:
+        pares = list(_CC_TRANSLATORS.items())
+    except Exception:
+        return
+    ahora = time.monotonic()
+    for device_key, tr in pares:
+        if tr is None:
+            continue
+        try:
+            if not getattr(tr, "hand_active", False):
+                continue
+            table_raw = getattr(tr, "table", None)
+            if table_raw is None:
+                continue
+            table_id = int(table_raw)
+            asign = _PANEL.assignment_for_device_on(
+                str(device_key), table_id)
+            letra = asign.get("letra") if asign else None
+            if letra is None:
+                continue
+            letra = str(letra)
+            seat = _screen_seats(table_id).get(letra)
+            if seat is None:
+                continue
+            # Si esta pantalla recibió consejo hace menos de un
+            # ciclo, no se paga ni la consulta.
+            with _ENVIO_LOCK:
+                ultimo = _valor_vigente(
+                    _ULTIMO_CONSEJO_PANTALLA, (table_id, letra))
+                if ultimo is None:
+                    ultimo = _valor_vigente(
+                        _ULTIMO_CONSEJO_PANTALLA,
+                        (table_id, str(device_key)))
+            if ultimo is not None \
+                    and ahora - ultimo < _EMPUJE_CADA_S:
+                continue
+            consejo = _FEED.advice(table_id, hero_seat=int(seat))
+            if not consejo or not consejo.get("available"):
+                continue
+            photo = _photo(table_id)
+            firma = _firma_consejo(consejo, photo)
+            if firma is None:
+                continue
+            with _ENVIO_LOCK:
+                ya = _valor_vigente(_CONSEJOS_ENVIADOS,
+                                     (table_id, letra))
+            if ya == firma:
+                continue
+            # La foto del empuje ES el estado vigente: se anota
+            # antes de enviar para que la validación de la firma
+            # al enviar (ronda 2, 2026-12-05) juzgue contra ella
+            # y no contra la foto del último EVENTO — un slot
+            # resuelto por el barredor no deja evento y la foto
+            # vieja bloquearía este consejo fresco para siempre.
+            _anotar_foto_envio(table_id, photo)
+            _cc_send_advice(table_id, letra, consejo, firma=firma)
+        except Exception:
+            continue
+
+
+def _empuje_loop():
+    """Temporizador del empuje: despierta cada _EMPUJE_CADA_S,
+    llegue o no tráfico. Vive mientras sea el hilo registrado
+    en _EMPUJE_HILO."""
+    yo = threading.current_thread()
+    while _EMPUJE_HILO is yo:
+        time.sleep(_EMPUJE_CADA_S)
+        if _EMPUJE_HILO is not yo:
+            break
+        try:
+            _empuje_consejos_pendientes()
+        except Exception:
+            pass
+
+
+def _empuje_asegurar_hilo():
+    """Arranca el hilo del empuje si no está corriendo
+    (idempotente). Lo llama _start_cc: el empuje vive con el
+    puente, no con el tráfico."""
+    global _EMPUJE_HILO
+    hilo = _EMPUJE_HILO
+    if hilo is not None and hilo.is_alive():
+        return hilo
+    with _EMPUJE_HILO_LOCK:
+        hilo = _EMPUJE_HILO
+        if hilo is not None and hilo.is_alive():
+            return hilo
+        hilo = threading.Thread(target=_empuje_loop,
+                                name="empuje-consejo",
+                                daemon=True)
+        _EMPUJE_HILO = hilo
+        hilo.start()
+        return hilo
+
+
+def _procesar_resync_pendientes(por_mesa, ahora):
+    """Intenta la re-sincronización de las mesas marcadas por
+    el hallazgo C (acción rechazada) y deja el resultado por
+    mesa en el log. La marca se limpia solo si el resync se
+    hizo o si un snapshot/hand_start posterior ya la limpió
+    (ver _notar_resultado_evento); si el traductor no puede
+    reemitir con la mano activa, la marca queda y el intento
+    se repite en la siguiente pasada — con su línea en el log,
+    nunca en silencio.
+
+    Solo se procesan las marcas con al menos
+    _VIGILANTE_UMBRAL_S de edad: la mano recién marcada tiene
+    su oportunidad de curarse sola con el siguiente evento
+    (el snapshot que la propia captura reemite), y el intento
+    del vigilante es para la que nadie curó — la atorada de
+    verdad, con el mismo umbral que define «atorada»."""
+    with _ENVIO_LOCK:
+        marcas = {}
+        for tid, entrada in list(_RESYNC_PENDIENTE.items()):
+            hub, marca = entrada
+            if hub is _FEED:
+                marcas[tid] = marca
+            else:
+                # Marca de un mundo anterior: se descarta.
+                _RESYNC_PENDIENTE.pop(tid, None)
+    for table_id, marca in marcas.items():
+        if ahora - (marca.get("cuando") or ahora) \
+                < _VIGILANTE_UMBRAL_S:
+            continue
+        tr = por_mesa.get(int(table_id))
+        if tr is None:
+            continue
+        resync = False
+        try:
+            resync = bool(tr._resync_snapshot())
+        except Exception:
+            resync = False
+        try:
+            resync = bool(tr._ensure_snapshot(force=True)) or resync
+        except Exception:
+            pass
+        print(f"RESYNC mesa {table_id}: intento de "
+              f"re-sincronización por acción rechazada "
+              f"({marca.get('causa')}): "
+              f"{'hecho' if resync else 'no (mano activa)'}",
+              flush=True)
+        if resync:
+            with _ENVIO_LOCK:
+                _RESYNC_PENDIENTE.pop(int(table_id), None)
+
+
+def _vigilante(force=False):
+    """Revisa las pantallas con mano activa: consejo disponible
+    para SU héroe pero sin enviar a ESA pantalla en
+    _VIGILANTE_UMBRAL_S. Registra el diagnóstico por pantalla
+    y dispara una re-sincronización por pantalla atorada.
+    Devuelve la lista de pantallas atoradas (para /salud y
+    tests). Nunca lanza: un fallo aquí no debe tumbar la
+    ingesta."""
     global _ULTIMA_VIGILANCIA
     ahora = time.monotonic()
     with _VIGILANTE_LOCK:
-        if ahora - _ULTIMA_VIGILANCIA < _VIGILANTE_CADA_S:
+        if not force \
+                and ahora - _ULTIMA_VIGILANCIA < _VIGILANTE_CADA_S:
             return []
         _ULTIMA_VIGILANCIA = ahora
     if _FEED is None:
         return []
     atoradas = []
-    # Mesas con pantalla conectada y mano activa (el traductor
-    # de cada dispositivo sabe su mesa y si hay mano).
-    mesas = {}
+    # Pantallas con mano activa (el traductor de cada
+    # dispositivo sabe su mesa y si hay mano).
     try:
-        traductores = list(_CC_TRANSLATORS.values())
+        pares = list(_CC_TRANSLATORS.items())
     except Exception:
         return []
-    for tr in traductores:
+    por_mesa = {}
+    for device_key, tr in pares:
         try:
             if tr is not None and getattr(tr, "hand_active", False) \
                     and getattr(tr, "table", None) is not None:
-                mesas[int(tr.table)] = tr
+                por_mesa.setdefault(int(tr.table), tr)
         except Exception:
             continue
-    for table_id, tr in mesas.items():
-        # Si se envió consejo hace poco, no hay nada que
-        # revisar (y no se paga el cálculo del consejo).
-        ultimo = _ULTIMO_CONSEJO.get(int(table_id))
+    # Las marcas de resync las procesa el hilo temporizador
+    # (force=True): la pasada de respaldo que corre en el
+    # finally de la ingesta no debe meter re-sincronizaciones
+    # en mitad del tráfico que está aplicando.
+    if force:
+        _procesar_resync_pendientes(por_mesa, ahora)
+    for device_key, tr in pares:
+        if tr is None:
+            continue
+        try:
+            if not getattr(tr, "hand_active", False):
+                continue
+            table_raw = getattr(tr, "table", None)
+            if table_raw is None:
+                continue
+            table_id = int(table_raw)
+        except Exception:
+            continue
+        # La pantalla (letra) y el asiento de ESTE dispositivo
+        # en ESTA mesa, si el panel los sabe.
+        letra = None
+        seat = None
+        if _PANEL is not None:
+            try:
+                asign = _PANEL.assignment_for_device_on(
+                    str(device_key), table_id)
+            except Exception:
+                asign = None
+            if asign is not None:
+                letra = asign.get("letra")
+        if letra is not None:
+            try:
+                seat = _screen_seats(table_id).get(str(letra))
+            except Exception:
+                seat = None
+        # El sello de ESTA pantalla (falla 7): si recibió
+        # consejo hace poco, no hay nada que revisar (y no se
+        # paga el cálculo del consejo). El sello de la mesa
+        # solo vale de respaldo cuando la pantalla no se puede
+        # identificar — con sellos por pantalla, el consejo a A
+        # ya no tapa el silencio de B y C.
+        with _ENVIO_LOCK:
+            sellos = [
+                _valor_vigente(_ULTIMO_CONSEJO_PANTALLA,
+                               (table_id, str(k)))
+                for k in (letra, device_key) if k is not None]
+        sellos = [s for s in sellos if s is not None]
+        if sellos:
+            ultimo = max(sellos)
+        elif letra is None:
+            ultimo = _ULTIMO_CONSEJO.get(table_id)
+        else:
+            ultimo = None
         if ultimo is not None \
                 and ahora - ultimo < _VIGILANTE_UMBRAL_S:
             continue
         try:
-            consejo = _FEED.advice(int(table_id))
+            if seat is not None:
+                consejo = _FEED.advice(table_id,
+                                        hero_seat=int(seat))
+            else:
+                consejo = _FEED.advice(table_id)
         except Exception:
             continue
         if not consejo.get("available"):
             continue
+        # Si ESTA pantalla ya recibió exactamente el consejo
+        # hoy disponible (misma firma), no está atorada: el
+        # consejo llegó y está esperando al jugador.
+        try:
+            firma = _firma_consejo(consejo, _photo(table_id))
+        except Exception:
+            firma = None
+        if firma is not None:
+            with _ENVIO_LOCK:
+                ya = [_valor_vigente(_CONSEJOS_ENVIADOS,
+                                      (table_id, str(k)))
+                      for k in (letra, device_key) if k is not None]
+            if firma in ya:
+                continue
         hace = (ahora - ultimo) if ultimo is not None else None
         resync = False
         try:
@@ -1576,18 +2698,22 @@ def _vigilante():
         except Exception:
             pass
         decision = consejo.get("decision") or {}
-        print(f"VIGILANTE mesa {table_id} ATORADA: consejo "
-              f"disponible ({decision.get('action')}) pero sin "
-              f"enviar desde hace "
+        print(f"VIGILANTE mesa {table_id} ATORADA: pantalla "
+              f"{letra or device_key} (dispositivo {device_key}) "
+              f"con consejo disponible ({decision.get('action')}) "
+              f"pero sin enviar a esta pantalla desde hace "
               f"{('%.0f s' % hace) if hace is not None else 'nunca'}; "
               f"nota: {consejo.get('note') or ''}; resync: "
               f"{'sí' if resync else 'no (mano activa)'}",
               flush=True)
         atoradas.append({
-            "table_id": int(table_id),
+            "table_id": table_id,
             "hace_s": hace,
             "note": consejo.get("note"),
             "resync": resync,
+            "screen": letra,
+            "device": str(device_key),
+            "seat": seat,
         })
     return atoradas
 
@@ -2254,18 +3380,28 @@ class Handler(BaseHTTPRequestHandler):
                         404, {"error": f"No existe la mesa nº "
                                        f"{table_id}."})
                     return
-                asign = _PANEL.assign(
-                    table_id, int(body.get("user_id") or 0),
-                    str(body.get("letra") or ""),
-                    body.get("modelo"),
-                    variant=table["variant"])
+                try:
+                    asign = _PANEL.assign(
+                        table_id, int(body.get("user_id") or 0),
+                        str(body.get("letra") or ""),
+                        body.get("modelo"),
+                        variant=table["variant"])
+                except sqlite3.Error as exc:
+                    # A-116 (ronda 5): la asignación NUNCA debe
+                    # dejar la petición sin respuesta — un error
+                    # de base inesperado se devuelve como JSON
+                    # 500, no como conexión cortada.
+                    self._send_json(
+                        500, {"error": "Error de base al asignar: "
+                                       "%s" % exc})
+                    return
                 # Sin sincronización inmediata de marchas (2026-12-04,
                 # cambio de modelo en el panel): _PANEL.assign ya deja
                 # el modelo guardado, y el camino de eventos aplica
                 # la marcha ( _panel_apply_pending_models +
-                # _panel_sync_gears) antes y después de CADA evento,
-                # así que el modelo nuevo entra en el siguiente
-                # evento/consejo sin tocar nada aquí. La sincronización
+                # _panel_sync_gears) una vez por evento, ANTES de
+                # aplicarlo, así que el modelo nuevo entra en el
+                # siguiente evento/consejo sin tocar nada aquí. La sincronización
                 # inmediata era redundante (re-escribía la marcha
                 # vigente) y hacía E/S de disco (GearStore) y lectura
                 # del estado del feed dentro de la petición HTTP del
@@ -2477,10 +3613,22 @@ class Handler(BaseHTTPRequestHandler):
                     _panel_apply_pending_models(table_id, body)
                     _panel_sync_gears(table_id)
                 status, payload = _FEED.apply_event(body)
+                # Hallazgo C + foto del envío (ver
+                # _notar_resultado_evento): acción rechazada
+                # -> la mesa queda marcada para resync.
+                if table_id is not None:
+                    _notar_resultado_evento(table_id, body,
+                                            status, payload)
                 if _PANEL is not None and table_id is not None \
                         and status == 200:
-                    _panel_apply_pending_models(table_id, body)
-                    _panel_sync_gears(table_id)
+                    # Falla 4 (parte segura): UNA sola
+                    # sincronización de panel por evento — la de
+                    # ANTES de aplicar (la que hace que el
+                    # consejo de este evento salga con el modelo
+                    # asignado). El segundo par repetía las
+                    # lecturas SQLite bajo _LOCK tras aplicar;
+                    # lo que adelantaba lo sincroniza el
+                    # siguiente evento antes de aconsejar.
                     if body.get("type") == "hand_end" \
                             and payload.get("applied"):
                         _panel_attribute(table_id)
@@ -2489,7 +3637,9 @@ class Handler(BaseHTTPRequestHandler):
                     payload = _panel_block_advice(
                         payload, table_id, screen)
                     to_send = (table_id, screen,
-                               payload.get("advice"))
+                               payload.get("advice"),
+                               _firma_consejo(payload.get("advice"),
+                                              payload.get("state")))
                     user = _panel_token_user(self.headers, body)
                     if user is not None:
                         try:
