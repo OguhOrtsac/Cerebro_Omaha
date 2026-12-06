@@ -72,7 +72,13 @@ verificar_salud() {
     paso "salud" "Comprobando GET /salud"
     SALUD="$(curl -sk https://127.0.0.1:8765/salud)"
     echo "   $SALUD"
-    echo "$SALUD" | grep -q '"ok": *true' || { echo "   ERROR: /salud no dice ok" >&2; return 1; }
+    # Sin tubería echo|grep: con pipefail, grep -q cierra al primer
+    # acierto y echo muere por SIGPIPE — la tubería devuelve 141 y el
+    # paso falla en falso en la caja cargada (visto 2026-12-06).
+    case "$SALUD" in
+        *'"ok": true'*|*'"ok":true'*) ;;
+        *) echo "   ERROR: /salud no dice ok" >&2; return 1 ;;
+    esac
 }
 
 verificar_handshake() {
@@ -94,8 +100,17 @@ verificar_handshake() {
 verificar_panel() {
     paso "panel" "Comprobando que el panel servido es el Super Panel actual"
     PANEL="$(curl -sk https://127.0.0.1:8765/panel)"
-    echo "$PANEL" | grep -q "Super Panel" || { echo "   ERROR: el panel no contiene 'Super Panel'" >&2; return 1; }
-    echo "$PANEL" | grep -q "Mesas activas" || { echo "   ERROR: el panel no contiene 'Mesas activas'" >&2; return 1; }
+    # case en vez de echo|grep -q: misma carrera SIGPIPE/pipefail que
+    # en verificar_salud — la página capturada SÍ traía los dos
+    # marcadores en la corrida que marcó FALLO (2026-12-06).
+    case "$PANEL" in
+        *"Super Panel"*) ;;
+        *) echo "   ERROR: el panel no contiene 'Super Panel'" >&2; return 1 ;;
+    esac
+    case "$PANEL" in
+        *"Mesas activas"*) ;;
+        *) echo "   ERROR: el panel no contiene 'Mesas activas'" >&2; return 1 ;;
+    esac
     echo "   panel servido contiene el Super Panel (título, tarjeta Mesas activas)"
 }
 
