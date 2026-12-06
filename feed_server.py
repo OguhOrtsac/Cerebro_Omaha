@@ -211,6 +211,25 @@ def _reset_session(table_id):
         _SESSIONS.pop(int(table_id), None)
 
 
+def _sesion_del_trafico(table_id):
+    """La sesión de la mesa SI el tráfico ya la creó, o None.
+
+    Mirar NO crea nada: es la diferencia con ``_get_session``,
+    que la crea sobre la marcha. Las LECTURAS de estado (la
+    foto) usan esta vía: una lectura no debe fabricar la
+    sesión que dice estar leyendo (corrección post-despliegue,
+    2026-12-06: la foto «viva» de una sesión recién nacida por
+    la propia lectura era la mano fantasma nº 1 contra la que
+    juzgaban las guardas de envío — ver ``_photo``). Quien
+    aplica eventos sigue con ``_get_session``, intacto."""
+    try:
+        clave = int(table_id)
+    except (TypeError, ValueError):
+        return None
+    with _SESSIONS_LOCK:
+        return _SESSIONS.get(clave)
+
+
 def _reseat(table_id, cast):
     store = _open_store()
     try:
@@ -338,6 +357,28 @@ _FEED = FeedHub(
 
 
 def _photo(table_id):
+    """La foto de la mesa, o None si la mesa no existe O si
+    aún no tiene sesión nacida del tráfico.
+
+    Hasta la corrección post-despliegue (2026-12-06) la foto
+    pedía la sesión a ``_get_session``, que la CREA sobre la
+    marcha, y una sesión recién nacida trae ``hand_number=1``
+    y ``hand_active=True`` sin que nadie haya jugado. Con la
+    mesa declarada en el almacén — en producción siempre: son
+    las mesas del equipo —, la foto de una mesa sin jugar era
+    esa mano fantasma nº 1, y las guardas de envío, que juzgan
+    contra esta misma foto vía ``_foto_viva_envio``, la
+    tomaban por el estado vivo: el CALL salía «corregido» a
+    CHECK (to_call 0 del fantasma), los envíos morían como
+    «consejo rancio» (mano 1 ≠ mano real) y la guarda del
+    FOLD callaba con el asiento vacío en la mesa declarada
+    (las 11 fallas de la caja; en el árbol de desarrollo el
+    almacén está vacío y la foto salía None por
+    ``TableNotFoundError``). Ahora la foto mira sin crear
+    (``_sesion_del_trafico``): sin sesión del tráfico no hay
+    foto, y cada llamador cae a su respaldo de siempre (las
+    guardas, a la foto anotada; el panel/estado, a «sin
+    estado todavía»)."""
     store = _open_store()
     try:
         table = store.get_table(int(table_id))
@@ -345,7 +386,9 @@ def _photo(table_id):
         return None
     finally:
         store.close()
-    session = _get_session(table)
+    session = _sesion_del_trafico(table["id"])
+    if session is None:
+        return None
     photo = build_table_state(table, session.snapshot())
     try:
         photo["feed"] = _FEED.status(table_id)
