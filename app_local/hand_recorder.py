@@ -16,6 +16,18 @@ no escribe en la sesión ni decide nada; si algo falla dentro de
 try/except). Si la base no se puede abrir, nace «roto» y observar
 es un no-op que solo cuenta el fallo.
 
+CAPTURA DEL HISTORIAL (etapa 1.5, 2026-12-06): el grabador además
+persiste lo que la etapa 1 del historial declaró hueco —
+(a) cada consejo ENVIADO, en la tabla ``decisiones`` (método
+``record_decision``, llamado desde el camino de envío: consejo,
+equity, sims, modelo/marcha vigente y, cuando el jugador actúa en
+esa calle, si lo siguió); (b) los stats de sala por rival y por
+mano en ``rival_stats_mano``, con el ``player_id`` de sala como
+identidad estable; (c) las cartas MOSTRADAS de los rivales en
+showdown, que llegan en el evento ``hand_end`` (``shown_cards``)
+y se guardan en su asiento. Todo es captura: nada de esto altera
+una decisión del cerebro.
+
 Sin dependencias nuevas: solo la librería estándar, como el resto
 de ``app_local``.
 """
@@ -63,8 +75,64 @@ def _money(value) -> float:
     return round(float(value), 2)
 
 
+def _opt_money(value):
+    """Como ``_money`` pero tolerante: lo ausente queda NULL."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return round(float(value), 2)
+    except (TypeError, ValueError):
+        return None
+
+
+def _opt_float(value):
+    """Un float o None: para campos de captura que pueden faltar."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _player_id_text(value):
+    """El ``player_id`` de sala como texto (la identidad estable
+    del rival): la sala lo manda como entero o como cadena; en la
+    base manda una sola forma para que el historial acumule al
+    mismo rival entre sesiones."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return str(int(value)) if float(value).is_integer() \
+            else str(value)
+    text = str(value).strip()
+    return text or None
+
+
+#: Claves con las que un dict de stats de sala puede traer el
+#: número de manos que lo respalda (el contrato pide los stats
+#: «tal cual los muestra la sala», con su etiqueta y ese número;
+#: la forma exacta la pone la sala, así que se busca con
+#: tolerancia y lo que no se reconozca queda solo en el JSON).
+_STATS_N_KEYS = ("hands", "manos", "n_hands", "num_hands",
+                 "manos_respaldo", "hands_played", "total_hands",
+                 "n", "hand_count")
+
+
+def _stats_n_manos(stats):
+    """El nº de manos que respalda los stats, si viene dentro."""
+    if not isinstance(stats, dict):
+        return None
+    for key, value in stats.items():
+        if str(key).strip().lower() in _STATS_N_KEYS \
+                and isinstance(value, (int, float)) \
+                and not isinstance(value, bool):
+            return int(value)
+    return None
 
 
 SCHEMA = """
@@ -109,6 +177,7 @@ CREATE TABLE IF NOT EXISTS mano_asientos (
     cartas_json TEXT,
     mostrado INTEGER NOT NULL DEFAULT 0,
     foldeado INTEGER NOT NULL DEFAULT 0,
+    player_id TEXT,
     PRIMARY KEY (mano_id, seat)
 );
 CREATE TABLE IF NOT EXISTS mano_acciones (
@@ -140,9 +209,23 @@ CREATE TABLE IF NOT EXISTS decisiones (
     equity_exacta REAL,
     veredicto_exacto TEXT,
     sims INTEGER,
-    detalle_json TEXT
+    detalle_json TEXT,
+    modelo TEXT,
+    seguida INTEGER,
+    accion_real TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_decisiones_mano ON decisiones (mano_id);
+CREATE TABLE IF NOT EXISTS rival_stats_mano (
+    mano_id INTEGER NOT NULL REFERENCES manos (id),
+    seat INTEGER NOT NULL,
+    player_id TEXT,
+    name TEXT,
+    stats_json TEXT,
+    n_manos INTEGER,
+    PRIMARY KEY (mano_id, seat)
+);
+CREATE INDEX IF NOT EXISTS idx_rival_stats_player
+    ON rival_stats_mano (player_id);
 CREATE TABLE IF NOT EXISTS registro_errores (
     id INTEGER PRIMARY KEY,
     at TEXT NOT NULL,
@@ -204,11 +287,33 @@ class HandRecorder:
             self._conn.row_factory = sqlite3.Row
             with self._lock:
                 self._conn.executescript(SCHEMA)
+                self._migrar()
                 self._conn.commit()
         except Exception as exc:  # la base no manda: nace roto y calla
             self.broken = True
             self.broken_reason = f"{type(exc).__name__}: {exc}"
             self._conn = None
+
+    def _migrar(self) -> None:
+        """Migración de la captura (etapa 1.5): las bases creadas
+        con el esquema anterior (la del servidor en vivo incluida)
+        ganan las columnas nuevas sin perder una fila — el CREATE
+        de arriba solo cubre bases nuevas, así que aquí se añade
+        lo que falte, columna a columna, solo si falta."""
+        def columnas(tabla: str) -> set:
+            return {r[1] for r in self._conn.execute(
+                f"PRAGMA table_info({tabla})")}
+
+        faltan = (
+            ("mano_asientos", "player_id", "TEXT"),
+            ("decisiones", "modelo", "TEXT"),
+            ("decisiones", "seguida", "INTEGER"),
+            ("decisiones", "accion_real", "TEXT"),
+        )
+        for tabla, columna, tipo in faltan:
+            if columna not in columnas(tabla):
+                self._conn.execute(
+                    f"ALTER TABLE {tabla} ADD COLUMN {columna} {tipo}")
 
     # ------------------------------------------------------------------
     # estado / cierre
@@ -243,6 +348,93 @@ class HandRecorder:
                 except Exception:
                     pass
                 self._conn = None
+
+    # ------------------------------------------------------------------
+    # captura del historial (etapa 1.5): el consejo enviado
+    # ------------------------------------------------------------------
+    def record_decision(self, table_id: int, datos: dict) -> bool:
+        """Registra un consejo que SÍ se envió, en ``decisiones``.
+
+        Lo llama el camino de envío (feed_server) tras un envío
+        bueno — nunca el cálculo: un consejo calculado y frenado
+        (duplicado, rancio, ilegal) no es un consejo dado y no se
+        graba. ``datos``: seat, street, action, amount, equity,
+        adjusted_equity, sims, modelo, por_igualar, bote_antes,
+        pot_odds, firma, letra, perfil, razon. La fila nace sin
+        marca; cuando el jugador actúa en esa calle, ``_on_action``
+        la aparea (ver ``_marcar_decision``). Como todo el
+        grabador: NUNCA lanza — devuelve False si no se pudo.
+        """
+        try:
+            if self.broken or self._conn is None:
+                return False
+            seat = datos.get("seat")
+            action = str(datos.get("action") or "").strip()
+            if seat is None or not action:
+                return False
+            with self._lock:
+                track = self._tracks.get(int(table_id))
+                hand = track.hand if track is not None else None
+                if hand is None or hand.mano_id is None:
+                    return False
+                detalle = {
+                    "origen": "consejo_vivo",
+                    "accion": action.upper(),
+                    "monto": datos.get("amount"),
+                    "letra": datos.get("letra"),
+                    "perfil": datos.get("perfil"),
+                    "razon": datos.get("razon"),
+                }
+                firma = datos.get("firma")
+                self._conn.execute(
+                    "INSERT INTO decisiones (mano_id, seat, calle, "
+                    "tipo, por_igualar, bote_antes, pot_odds, "
+                    "equity, equity_ajustada, firma, sims, "
+                    "detalle_json, modelo) VALUES (?, ?, ?, ?, ?, "
+                    "?, ?, ?, ?, ?, ?, ?, ?)",
+                    (hand.mano_id, int(seat),
+                     str(datos.get("street") or hand.street),
+                     action.lower(),
+                     _opt_money(datos.get("por_igualar")),
+                     _opt_money(datos.get("bote_antes")),
+                     _opt_float(datos.get("pot_odds")),
+                     _opt_float(datos.get("equity")),
+                     _opt_float(datos.get("adjusted_equity")),
+                     json.dumps(firma, default=str)
+                     if firma is not None else None,
+                     datos.get("sims"),
+                     json.dumps(detalle, ensure_ascii=False),
+                     datos.get("modelo")))
+                self._conn.commit()
+                return True
+        except Exception as exc:
+            self.errors += 1
+            self._log_error(table_id, exc)
+            return False
+
+    def _marcar_decision(self, hand: _HandTrack, seat: int,
+                         tipo_real: str) -> None:
+        """Aparea la acción real con el ÚLTIMO consejo sin marca
+        de este asiento en esta calle: ``seguida`` = 1 si el
+        jugador hizo lo aconsejado (misma familia de acción),
+        0 si hizo otra cosa, y ``accion_real`` guarda lo que hizo.
+        Sin consejo previo (actuó antes de que llegara, o nadie le
+        aconsejó), no hay nada que marcar."""
+        if hand.mano_id is None:
+            return
+        row = self._conn.execute(
+            "SELECT id, tipo FROM decisiones WHERE mano_id = ? "
+            "AND seat = ? AND calle = ? AND seguida IS NULL "
+            "ORDER BY id DESC LIMIT 1",
+            (hand.mano_id, seat, hand.street)).fetchone()
+        if row is None:
+            return
+        self._conn.execute(
+            "UPDATE decisiones SET seguida = ?, accion_real = ? "
+            "WHERE id = ?",
+            (1 if row["tipo"] == tipo_real else 0, tipo_real,
+             row["id"]))
+        self._conn.commit()
 
     # ------------------------------------------------------------------
     # entrada del hub (NUNCA lanza)
@@ -360,13 +552,45 @@ class HandRecorder:
             row = hand.seats[seat]
             self._conn.execute(
                 "INSERT INTO mano_asientos (mano_id, seat, kind, name, "
-                "posicion, stack_inicio, aportado, cartas_json) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "posicion, stack_inicio, aportado, cartas_json, "
+                "player_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (hand.mano_id, seat, row["kind"], row["name"],
                  position_name(sorted(hand.seats), hand.button, seat),
                  row["stack_start"], row["aportado"],
                  json.dumps(hand.known_cards.get(seat)) if
-                 hand.known_cards.get(seat) else None))
+                 hand.known_cards.get(seat) else None,
+                 _player_id_text(row.get("player_id"))))
+        self._conn.commit()
+        self._persist_rival_stats(hand)
+
+    # ------------------------------------------------------------------
+    # captura del historial (etapa 1.5): stats de sala por rival
+    # ------------------------------------------------------------------
+    def _persist_rival_stats(self, hand: _HandTrack) -> None:
+        """Una fila por rival y mano con sus stats de sala.
+
+        Solo se escribe cuando hay algo que guardar (stats o, al
+        menos, la identidad de sala): sin dato no se inventa fila.
+        Un snapshot posterior dentro de la misma mano refresca la
+        fila (INSERT OR REPLACE): manda el dato más fresco."""
+        if hand.mano_id is None:
+            return
+        for seat in sorted(hand.seats):
+            row = hand.seats[seat]
+            if row.get("kind") != "rival":
+                continue
+            stats = row.get("stats")
+            player_id = _player_id_text(row.get("player_id"))
+            if stats is None and player_id is None:
+                continue
+            self._conn.execute(
+                "INSERT OR REPLACE INTO rival_stats_mano (mano_id, "
+                "seat, player_id, name, stats_json, n_manos) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (hand.mano_id, seat, player_id, row.get("name"),
+                 json.dumps(stats) if stats is not None else None,
+                 _stats_n_manos(stats)))
         self._conn.commit()
 
     def _insert_action(self, hand: _HandTrack, *, seat, calle, tipo,
@@ -409,10 +633,16 @@ class HandRecorder:
         cast: dict[int, dict] = {}
         for entry in seats_raw:
             if isinstance(entry, dict) and entry.get("seat") is not None:
+                # Datos lentos del jugador (v2.5 del contrato):
+                # identidad de sala y stats CRUDAS tal como la
+                # sala las muestra — el grabador los conserva en
+                # el elenco para persistirlos por mano (etapa 1.5).
                 cast[int(entry["seat"])] = {
                     "kind": entry.get("kind"),
                     "name": entry.get("name"),
                     "stack": _money(entry.get("stack") or 0),
+                    "player_id": entry.get("player_id"),
+                    "stats": entry.get("stats"),
                 }
         if cast:
             track.cast = cast
@@ -482,6 +712,8 @@ class HandRecorder:
                                     "stack", cast_row["stack"]) or 0)
                                 + _money(aportado or 0)),
                 "aportado": _money(aportado or 0),
+                "player_id": cast_row.get("player_id"),
+                "stats": cast_row.get("stats"),
             }
             if foto.get("folded") or live.get("folded"):
                 hand.folded.add(seat)
@@ -495,6 +727,9 @@ class HandRecorder:
         hand.current_bet = _money(hand_event.get("current_bet") or 0)
         if merge and hand.mano_id is not None:
             self._touch_boards_cards(hand)
+            # El snapshot también puede traer stats de sala más
+            # frescos para la mano en curso: se refresca la fila.
+            self._persist_rival_stats(hand)
 
     def _on_hand_start(self, table_id: int, event: dict,
                        payload: dict) -> None:
@@ -519,7 +754,9 @@ class HandRecorder:
             seats[seat] = {"kind": cast_row["kind"],
                            "name": cast_row["name"],
                            "stack_start": _money(stack or 0),
-                           "aportado": 0.0}
+                           "aportado": 0.0,
+                           "player_id": cast_row.get("player_id"),
+                           "stats": cast_row.get("stats")}
         hand.seats = seats
         hand.equipo = sum(1 for r in seats.values()
                           if r["kind"] in TEAM_KINDS) or 1
@@ -595,6 +832,10 @@ class HandRecorder:
             hand.current_bet = total_calle
         if tipo == "fold":
             hand.folded.add(seat)
+        if tipo in ("fold", "check", "call", "bet", "raise"):
+            # La acción real del jugador apareada con el consejo
+            # que se le envió en esta calle (etapa 1.5).
+            self._marcar_decision(hand, seat, tipo)
 
     def _on_hand_end(self, table_id: int, event: dict,
                      payload: dict) -> None:
@@ -602,6 +843,32 @@ class HandRecorder:
         hand = track.hand
         if hand is None:
             return
+        # Cartas MOSTRADAS de rivales en el showdown (etapa 1.5):
+        # el evento las trae en ``shown_cards`` (el traductor CC
+        # las recoge de ShowHandRSP; un emisor del enchufe puede
+        # mandarlas igual). Se funden en las cartas conocidas
+        # ANTES del cierre para que el asiento quede con sus
+        # cartas y ``mostrado`` = 1. Solo rivales vivos que no
+        # foldearon y cuyas cartas aún no se conocen: lo que ya
+        # se sabe no se pisa.
+        shown_raw = event.get("shown_cards") or {}
+        if isinstance(shown_raw, dict) and shown_raw:
+            cambio = False
+            for key, cards in shown_raw.items():
+                try:
+                    seat = int(key)
+                except (TypeError, ValueError):
+                    continue
+                row = hand.seats.get(seat)
+                if row is None or row.get("kind") != "rival" \
+                        or seat in hand.folded \
+                        or seat in hand.known_cards \
+                        or not isinstance(cards, list) or not cards:
+                    continue
+                hand.known_cards[seat] = list(cards)
+                cambio = True
+            if cambio:
+                self._touch_boards_cards(hand)
         detail = payload.get("detail") or {}
         awards_raw = detail.get("hand_end") or {}
         awards = {int(s): _money(a) for s, a in awards_raw.items()}

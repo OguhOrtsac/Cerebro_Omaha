@@ -1143,10 +1143,22 @@ class TestMesasDinamicasServidor(unittest.TestCase):
         self.assertTrue(p2.get("union_discrepancy"), p2)
         self.assertEqual(self._tabla(table_id)["num_seats"], 5)
 
-    def test_solo_cambio_de_stacks_sigue_siendo_alarma(self):
-        # Mismo elenco y mismo descriptor, solo stacks movidos:
-        # NO es crecimiento (no se añade ningún asiento) y la
-        # parte pública ya aplicada manda.
+    def test_solo_cambio_de_stacks_es_resync_y_se_aplica(self):
+        # Mismo elenco y mismo descriptor, solo stacks movidos.
+        # CONTRATO SUPERSEDIDO en la ronda 7 (2026-12-05): esta
+        # prueba nació con mesas dinámicas y fijaba que el cambio
+        # de solo-stacks «sigue siendo alarma» (la parte pública
+        # aplicada manda). Esa regla ES el hueco de la pantalla
+        # muda: el snapshot de resync del traductor (recompra
+        # tras quebrar, fichas devueltas) no encajaba en ninguna
+        # categoría — la huella incluye los stacks y las de
+        # elenco no los comparan — y no se aplicaba nunca, ni
+        # entre manos; el recomprado quedaba en 0 en la sesión
+        # canónica, sin turno ni consejo, con la mesa viva. El
+        # contrato nuevo: entre manos, el solo-stacks es
+        # RESINCRONIZACIÓN y se aplica (rama stack_resync de
+        # _union_snapshot, con el guarda de no rebobinar de
+        # crecer/encoger); a media mano espera, como las demás.
         status, p1 = self._post(
             snapshot(table_key=562, num_seats=5, seats=asientos(5),
                      session="ses-st", seq=1), "jugador1")
@@ -1159,9 +1171,16 @@ class TestMesasDinamicasServidor(unittest.TestCase):
             snapshot(table_key=562, seats=seats,
                      session="ses-st", seq=2), "jugador1")
         self.assertEqual(status, 200, p2)
-        self.assertFalse(p2.get("applied"), p2)
-        self.assertTrue(p2.get("union_discrepancy"), p2)
+        self.assertTrue(p2.get("applied"), p2)
+        self.assertFalse(p2.get("union_discrepancy"), p2)
+        detail = p2.get("detail") or {}
+        self.assertTrue(detail.get("stack_resync"), detail)
         self.assertEqual(self._tabla(table_id)["num_seats"], 5)
+        stacks = {row["seat"]: row["stack_bb"]
+                  for row in self._tabla(table_id)["seats"]
+                  if row["kind"] != "empty"}
+        self.assertEqual(stacks[1], 1500.0)
+        self.assertEqual(stacks[5], 2600.0)
 
     def test_crecimiento_en_medio_de_mano_espera(self):
         # El crecimiento no rebobina la mano: si llega en medio

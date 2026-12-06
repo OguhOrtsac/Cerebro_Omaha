@@ -55,6 +55,18 @@ Protocolo (verificado en estático contra el DEX decompilado;
   No hay ACK: el APK ejecuta y confirma solo en su overlay
   («Applied action: ...»).
 
+Vida de la conexión: como no hay ACK, un «enviado» no
+prueba llegada, y una pantalla que muere en silencio (sin
+FIN) dejaba su entrada en el registro para siempre — se la
+contaba como conectada y su consejo ni se generaba (falla 1
+del diagnóstico CC, Fase 2). El puente lo vigila con
+keepalive TCP en cada socket aceptado, SO_RCVTIMEO en la
+lectura y un barredor propio que expulsa y registra las
+conexiones sin señal de vida por más de
+``PING_SILENCE_LIMIT_S`` (el CSPing llega cada 3 s): lo
+«conectado» del puente es vida reciente comprobada, no
+pertenencia histórica a un diccionario.
+
 Identidad: el ``deviceId`` del ``CSLogin`` es el usuario del
 panel (la APK modificada escribe
 ``config = "45.32.207.189:19001:<usuario>:cc"`` tras su login).
@@ -128,6 +140,39 @@ _HEADER_SIZE = _HEADER.size
 
 DEFAULT_PORT = 19001
 DEFAULT_FUEL_COINS = 1_000_000  # Alto a propósito: sin etiqueta «LB».
+
+# Vida de la conexión (falla 1 del diagnóstico CC, Fase 2:
+# el socket medio muerto). El protocolo no trae ACK y un
+# ``sendall`` exitoso solo dice que los bytes entraron al
+# buffer del kernel: una pantalla que muere en silencio (APK
+# colgada, red caída sin FIN) quedaba en el registro para
+# siempre, contada como conectada, y su consejo ni se
+# generaba. Tres capas lo vigilan ahora, todas en el puente:
+# keepalive TCP en cada socket aceptado, un barredor que
+# expulsa las conexiones sin señal de vida, y SO_RCVTIMEO de
+# respaldo en la lectura. La señal de vida es la actividad
+# entrante del dispositivo; su piso garantizado es el CSPing,
+# que la APK manda cada 3 s aunque no haya juego.
+#
+# Límite de silencio: 20 s ≈ 6-7 pings seguidos perdidos. Muy
+# por encima de cualquier jitter o hipo de red de una APK sana
+# (que nunca calla más de ~3 s) y muy por debajo de los
+# 13-30 min que tardan las retransmisiones del kernel en
+# declarar muerta una conexión sin keepalive: la pantalla
+# muerta se detecta en ≤ ~22 s (límite + una pasada).
+PING_SILENCE_LIMIT_S = 20.0
+# Cadencia del barredor de conexiones muertas.
+SWEEP_INTERVAL_S = 2.0
+# Keepalive TCP (Linux): primera sonda a los 15 s sin datos
+# (una conexión sana recibe el ping cada 3 s, así que en
+# salud las sondas casi nunca salen), luego cada 5 s, y a la
+# 3ª sonda sin respuesta el kernel declara muerta la conexión
+# (~30 s de silencio total) y la lectura del hilo despierta
+# con error. Es el respaldo del barredor, no el mecanismo
+# principal: el que expulsa y REGISTRA es el barredor.
+KEEPALIVE_IDLE_S = 15
+KEEPALIVE_INTERVAL_S = 5
+KEEPALIVE_COUNT = 3
 
 # Pausa de meditación antes de ejecutar el SCAction (ms):
 # aleatoria POR DECISIÓN, para que el overlay se vea antes
@@ -605,7 +650,10 @@ class CCBridge:
                  port: int = DEFAULT_PORT, *,
                  fuel_coins: int = DEFAULT_FUEL_COINS,
                  action_delay_ms: int | None = None,
-                 settings: dict | None = None):
+                 settings: dict | None = None,
+                 ping_timeout_s: float | None =
+                     PING_SILENCE_LIMIT_S,
+                 sweep_interval_s: float = SWEEP_INTERVAL_S):
         self.host = host
         self.port = int(port)
         self.fuel_coins = int(fuel_coins)
@@ -623,6 +671,17 @@ class CCBridge:
         self._server: socketserver.ThreadingTCPServer | None = None
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        # Barredor de conexiones muertas (falla 1): cada
+        # ``sweep_interval_s`` expulsa y registra las
+        # conexiones cuya última señal de vida supere
+        # ``ping_timeout_s``. None en ``ping_timeout_s``
+        # desactiva el barredor Y el SO_RCVTIMEO de respaldo
+        # (el keepalive TCP queda siempre).
+        self.ping_timeout_s = (None if ping_timeout_s is None
+                               else float(ping_timeout_s))
+        self.sweep_interval_s = float(sweep_interval_s)
+        self._sweeper_thread: threading.Thread | None = None
+        self._sweeper_stop = threading.Event()
         # Contadores persistentes por dispositivo (para el estado
         # instantáneo: cc-estado y /salud). A diferencia del dict
         # de conexión (_clients), estos NO se reinician al
@@ -674,8 +733,15 @@ class CCBridge:
             target=server.serve_forever, daemon=True,
             name="puente-cc")
         self._thread.start()
+        if self.ping_timeout_s is not None:
+            self._sweeper_stop.clear()
+            self._sweeper_thread = threading.Thread(
+                target=self._sweeper_loop, daemon=True,
+                name="puente-cc-barredor")
+            self._sweeper_thread.start()
 
     def stop(self) -> None:
+        self._sweeper_stop.set()
         server, self._server = self._server, None
         if server is not None:
             server.shutdown()
@@ -926,9 +992,90 @@ class CCBridge:
         (socket abierto en _clients). Sirve para distinguir, al
         mandar un consejo, «sin conexión» (nunca estuvo o ya se
         cayó) de «escritura fallida» (estaba conectado y el
-        socket se rompió al escribir)."""
+        socket se rompió al escribir). La pertenencia al dict
+        ya no es histórica: el barredor expulsa las conexiones
+        sin señal de vida (ver ``_sweep_once``), así que True
+        significa socket con vida reciente comprobada."""
         with self._lock:
             return str(device_key) in self._clients
+
+    @staticmethod
+    def _last_life_epoch(info: dict) -> float | None:
+        """La época (time.time) de la última señal de vida de
+        una conexión: la más reciente entre su último ping, su
+        último paquete de mesa, su último login y su conexión.
+        Se toma la MÁS RECENTE a propósito: cualquier tráfico
+        entrante prueba vida, y el login de ESTA conexión
+        cuenta — el ``last_ping`` heredado del registro
+        persistente al reconectar puede ser viejísimo y no
+        debe condenar a la conexión nueva. Sin ninguna marca
+        parseable, None (nunca se expulsa por dato dudoso)."""
+        best = None
+        for key in ("last_ping", "last_packet", "last_login",
+                    "connected_at"):
+            stamp = info.get(key)
+            if not stamp:
+                continue
+            try:
+                epoch = datetime.fromisoformat(stamp).timestamp()
+            except (TypeError, ValueError):
+                continue
+            if best is None or epoch > best:
+                best = epoch
+        return best
+
+    def _sweep_once(self, now: float | None = None) -> list[str]:
+        """Una pasada del barredor: expulsa y registra cada
+        conexión cuya última señal de vida supere
+        ``ping_timeout_s``. Devuelve las claves expulsadas.
+
+        La expulsión pasa por ``_drop``: sale del dict (deja
+        de contar como conectada en ``stats()`` y en
+        ``is_connected``), su socket se cierra y el aviso de
+        caída libera la letra del dispositivo en feed_server,
+        igual que una desconexión limpia."""
+        if self.ping_timeout_s is None:
+            return []
+        if now is None:
+            now = time.time()
+        stale = []
+        with self._lock:
+            for clave, info in self._clients.items():
+                last = self._last_life_epoch(info)
+                if last is None:
+                    continue
+                age = now - last
+                if age > self.ping_timeout_s:
+                    stale.append((clave, info["conn"],
+                                  info.get("usuario") or clave,
+                                  age))
+        evicted = []
+        for clave, conn, usuario, age in stale:
+            print(f"Puente CC: conexión muerta expulsada: "
+                  f"{clave} (usuario {usuario}) — {age:.0f} s "
+                  f"sin señal de vida (límite "
+                  f"{self.ping_timeout_s:.0f} s; el CSPing "
+                  f"llega cada 3 s); socket cerrado, la "
+                  f"pantalla debe reconectarse", flush=True)
+            # _drop verifica que ESTA conexión siga siendo la
+            # viva del dispositivo: si reconectó entretanto,
+            # la nueva no se toca.
+            self._drop(clave, conn)
+            evicted.append(clave)
+        return evicted
+
+    def _sweeper_loop(self) -> None:
+        """El hilo del barredor. Nunca muere por una pasada
+        mala: un barredor muerto en silencio recrearía la
+        falla 1 (nadie vigila), así que el fallo se imprime
+        y la siguiente pasada sigue."""
+        while not self._sweeper_stop.wait(self.sweep_interval_s):
+            try:
+                self._sweep_once()
+            except Exception as exc:
+                print(f"Puente CC: el barredor falló una "
+                      f"pasada: {type(exc).__name__}: {exc}",
+                      flush=True)
 
     def _drop(self, device_key: str, conn) -> None:
         removed = False
@@ -941,6 +1088,15 @@ class CCBridge:
                 if stat is not None:
                     stat["connected"] = False
                     stat["connected_at"] = None
+        # shutdown antes de close: un close() ajeno no siempre
+        # despierta al hilo propio bloqueado en recv; el
+        # shutdown sí (su lectura vuelve con error y el hilo
+        # sale por su propio finally). Sin esto, la expulsión
+        # del barredor dejaba el hilo lector zombi.
+        try:
+            conn.shutdown(socket.SHUT_RDWR)
+        except (OSError, AttributeError):
+            pass
         try:
             conn.close()
         except OSError:
@@ -965,24 +1121,74 @@ class CCBridge:
             self._seq += 1
             conn.sendall(frame_package(pkg_type, data, self._seq))
 
-    def _handle(self, conn) -> None:
-        clave = ""
-        usuario = ""
-        lock = threading.Lock()
-        # Timeout de envío (2026-12-04, cuelgue al ver mesa en el
-        # panel): el socket CC es bloqueante y sin timeout; un
-        # cliente que deja de leer atasca ``sendall`` para siempre
-        # y ese hilo deja colgado _LOCK (y con él, la ingesta, el
-        # consejo y /salud). Con SO_SNDTIMEO el envío a un cliente
-        # parado falla en segundos y se le da de baja (send_action
-        # lo recoge como OSError). Solo el envío: la lectura sigue
-        # bloqueante (el hilo espera el siguiente paquete).
+    def _configure_client_socket(self, conn) -> None:
+        """Los timeouts y la vigilancia de vida del socket de
+        un APK, al aceptarlo. Cada opción va en su propio try:
+        que una no exista en la plataforma no tumba las demás
+        ni la conexión.
+
+        - SO_SNDTIMEO 5 s (2026-12-04, cuelgue al ver mesa en
+          el panel): el socket CC es bloqueante; un cliente
+          que deja de leer atascaba ``sendall`` para siempre y
+          ese hilo dejaba colgado _LOCK (y con él, la ingesta,
+          el consejo y /salud). Con el timeout el envío a un
+          cliente parado falla en segundos y se le da de baja
+          (send_action lo recoge como OSError).
+        - SO_KEEPALIVE con sondas 15/5/3 (falla 1): si el
+          camino muere en silencio, el kernel lo declara
+          muerto en ~30 s y la lectura bloqueante despierta
+          con error. Respaldo del barredor.
+        - SO_RCVTIMEO = el DOBLE del límite de silencio
+          (falla 1): si no llega NI UN byte en todo ese
+          tiempo, la lectura despierta con timeout y el hilo
+          da de baja la conexión por su finally. Va al doble
+          a propósito: la expulsión normal la hace el
+          barredor al llegar al límite, y es la que queda
+          REGISTRADA; el RCVTIMEO es solo el respaldo para
+          el caso de que el hilo barredor no exista o muera.
+          El barredor además expulsa aunque el hilo lector
+          esté ocupado en el callback de ingesta (donde no
+          hay lectura que pueda despertar). En salud nunca
+          salta: la APK pinguea cada 3 s, muy por debajo."""
         try:
             conn.setsockopt(
                 socket.SOL_SOCKET, socket.SO_SNDTIMEO,
                 struct.pack("ll", 5, 0))
         except OSError:
             pass
+        try:
+            conn.setsockopt(socket.SOL_SOCKET,
+                            socket.SO_KEEPALIVE, 1)
+            if hasattr(socket, "TCP_KEEPIDLE"):
+                conn.setsockopt(socket.IPPROTO_TCP,
+                                socket.TCP_KEEPIDLE,
+                                KEEPALIVE_IDLE_S)
+            if hasattr(socket, "TCP_KEEPINTVL"):
+                conn.setsockopt(socket.IPPROTO_TCP,
+                                socket.TCP_KEEPINTVL,
+                                KEEPALIVE_INTERVAL_S)
+            if hasattr(socket, "TCP_KEEPCNT"):
+                conn.setsockopt(socket.IPPROTO_TCP,
+                                socket.TCP_KEEPCNT,
+                                KEEPALIVE_COUNT)
+        except OSError:
+            pass
+        if self.ping_timeout_s is not None:
+            rcvtimeo_s = self.ping_timeout_s * 2
+            secs = int(rcvtimeo_s)
+            usecs = int(round((rcvtimeo_s - secs) * 1_000_000))
+            try:
+                conn.setsockopt(
+                    socket.SOL_SOCKET, socket.SO_RCVTIMEO,
+                    struct.pack("ll", secs, usecs))
+            except OSError:
+                pass
+
+    def _handle(self, conn) -> None:
+        clave = ""
+        usuario = ""
+        lock = threading.Lock()
+        self._configure_client_socket(conn)
         try:
             while True:
                 pkg_type, data = read_package(conn)

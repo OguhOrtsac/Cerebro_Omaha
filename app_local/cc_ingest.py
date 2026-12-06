@@ -401,15 +401,25 @@ def build_action_event(*, table, session, seq, hand_id, source_screen,
 
 
 def build_hand_end_event(*, table, session, seq, hand_id,
-                         source_screen, winners):
+                         source_screen, winners, shown_cards=None):
     """Evento hand_end: ganadores (lista de asientos que se llevan
-    el bote)."""
+    el bote).
+
+    ``shown_cards`` (captura del historial, etapa 1.5): las cartas
+    que los rivales MOSTRARON en el showdown, {asiento: [cartas]}
+    con la clave como texto (forma JSON). Es dato de captura para
+    el grabador — el receptor no lo usa para decidir nada — y solo
+    viaja cuando hay algo mostrado."""
     if not isinstance(winners, list) or not winners:
         raise IngestError(
             "hand_end requiere winners (lista no vacía de asientos)")
     ev = common_fields(table, session, seq, "hand_end", hand_id,
                        source_screen)
     ev["winners"] = list(winners)
+    if shown_cards:
+        ev["shown_cards"] = {
+            str(seat): list(cards)
+            for seat, cards in shown_cards.items() if cards}
     return ev
 
 
@@ -851,6 +861,25 @@ def _code_int(value):
         if num.is_integer():
             return int(num)
     return None
+
+
+def _es_letra_pantalla(letra) -> bool:
+    """¿Es una letra de pantalla del panel? Una sola mayúscula
+    A–Z. Hasta el cierre DB del 2026-12-06 la adopción solo
+    aceptaba («A», «B», «C») — la foto de cuando la unión tenía
+    tres pantallas — y una pantalla cuya letra del panel era
+    D/E/F NUNCA la adoptaba: si en la carrera de auto-asignación
+    por primer avistamiento había adoptado otra letra (una de
+    A/B/C), quedaba soldada a ese flujo toda la sesión y muda,
+    porque el resolutor no reescribe un ``source_screen`` que ya
+    es letra y la renovación por cambio de letra tampoco se
+    disparaba (sesiones DB 786603 y 786701: la pantalla de la
+    letra D recibió 1 consejo en 13 turnos con el consejo
+    «disponible» según el vigilante). Las mesas de 5–9 asientos
+    (PR #32) asignan letras más allá de C; la adopción manda
+    sobre lo que el panel asignó, sea la letra que sea."""
+    return isinstance(letra, str) and len(letra) == 1 \
+        and "A" <= letra <= "Z"
 
 
 def _asiento_contrato(seatid):
@@ -1722,7 +1751,8 @@ class CcTranslator:
         if not isinstance(payload, dict):
             return
         letra = payload.get("letra")
-        if isinstance(letra, str) and letra in ("A", "B", "C"):
+        letra_anterior = self.letra
+        if _es_letra_pantalla(letra):
             self.letra = letra
             self.source_screen = letra
         if payload.get("table") is not None:
@@ -1737,6 +1767,63 @@ class CcTranslator:
         avisos = payload.get("avisos")
         if isinstance(avisos, list):
             self.avisos = list(avisos)
+        # Cambio de letra EN LA MISMA MESA (ronda 3, 2026-12-05):
+        # la letra se libera al desconectarse el dispositivo y se
+        # reasigna por primer avistamiento al volver; si el orden
+        # de avistamiento cambia, ESTA pantalla recibe OTRA letra
+        # (en vivo: las pantallas que se quedaban mudas una sesión
+        # entera). La identidad del flujo en la unión es
+        # (sesión, letra): con la letra nueva, los eventos caen en
+        # un flujo virgen (last_seq=0) que solo se abre con un
+        # snapshot con seq=1 — y el snapshot de esta mesa ya se
+        # emitió (una sola vez por visita) con el seq ya avanzado,
+        # así que TODO lo demás se rechazaba con SESION_DISTINTA y
+        # la pantalla quedaba muda hasta reiniciar el proceso. Es
+        # la misma forma del cambio de mesa (ver _reset_mesa): la
+        # visita nueva es una sesión nueva. Se renueva la sesión
+        # aquí, al adoptarla, y el snapshot se reemite de inmediato
+        # para que ningún evento posterior salga sin snapshot
+        # previo en su sesión. La primera adopción (sin letra
+        # anterior) no renueva nada: la sesión aún no tiene flujo.
+        if letra_anterior is not None \
+                and _es_letra_pantalla(letra) \
+                and letra != letra_anterior \
+                and self.snapshot_sent:
+            self._renovar_sesion_por_letra(letra_anterior, letra)
+
+    def _renovar_sesion_por_letra(self, anterior, nueva):
+        """Renueva la sesión de feed al cambiar la letra en la
+        misma mesa: seq a 0, sesión nueva por visita
+        (cc:<device>:<n>) y snapshot por reemitir.
+
+        NO se toca el estado de mesa ni el de la mano en curso
+        (a diferencia de _reset_mesa): la mesa es la misma y la
+        mano sigue; lo único que cambió es la identidad del flujo
+        de esta pantalla en la unión. El snapshot se reemite de
+        inmediato (con force, como en los eventos de mano) para
+        que el flujo nuevo (sesión nueva, letra nueva) se abra
+        con su seq=1 ANTES de que salga cualquier otro evento de
+        esta pantalla — hero_cards y acciones no comprueban el
+        snapshot por su cuenta y saldrían huérfanos. Si la
+        reemisión queda retenida (faltan datos), snapshot_sent
+        queda en False y los caminos de siempre la reintentan en
+        el siguiente RoomInfo/TableStatus/DealerInfoRSP.
+        """
+        self.seq = 0
+        self._sesiones_mesa += 1
+        self.session_id = "cc:%s:%d" % (self.device_id,
+                                        self._sesiones_mesa)
+        self.snapshot_sent = False
+        self._estado_sucio = True
+        self._log_once(
+            "cambio_letra_%s_%s" % (anterior, nueva),
+            "CC ingest: la letra de %s cambió en la misma mesa "
+            "(%s -> %s): sesión de feed renovada (%s) y snapshot "
+            "por reemitir con seq=1; sin renovarla, la unión "
+            "rechazaba todo con SESION_DISTINTA y la pantalla "
+            "quedaba muda"
+            % (self.device_id, anterior, nueva, self.session_id))
+        self._ensure_snapshot(force=True)
 
     # ---------------------------------------------------------- emisión
     def _emit(self, build, *args, **kwargs):
@@ -2447,6 +2534,30 @@ class CcTranslator:
                 return True
         return False
 
+    def _hero_envejecido(self):
+        """¿El hero_uid fijado quedó envejecido? True si el Uuid
+        vivo de ESTA visita (el último visto en el tráfico de
+        este dispositivo, ``_last_uuid``) es el uid de exactamente
+        un asiento sentado DISTINTO del hero_uid. Es la forma de
+        la ronda 4/5: el uid heredado de una visita anterior (o
+        de un estado restaurado) sí está sentado — pero es el
+        asiento de un rival — y sin esta puerta el snapshot lo
+        marcaba «yo» con las cartas del héroe real. La identidad
+        manda del tráfico actual de la pantalla, no de la
+        herencia; ``_resolve_hero`` (vía 1) hace el reemplazo."""
+        if not self._last_uuid or not self.hero_uid:
+            return False
+        if self._last_uuid == self.hero_uid:
+            return False
+        ts = self.table_status or {}
+        coinc = 0
+        for s in ts.get("seat") or []:
+            if not isinstance(s, dict) or s.get("isEmpty"):
+                continue
+            if (s.get("player") or {}).get("uid") == self._last_uuid:
+                coinc += 1
+        return coinc == 1
+
     def _resolve_hero(self):
         """Re-resuelve hero_uid a partir de los asientos del
         TableStatus actual. Solo antes del primer snapshot (nada
@@ -2701,8 +2812,8 @@ class CcTranslator:
                    ).endswith("_DB"):
                 self._doble_board_visto = True
                 self._doble_board_roomid = guardado["roomid"]
-        if self.letra is None and guardado.get("letra") in (
-                "A", "B", "C"):
+        if self.letra is None and _es_letra_pantalla(
+                guardado.get("letra")):
             self.letra = guardado["letra"]
             self.source_screen = guardado["letra"]
         if self.table is None and guardado.get("table") is not None:
@@ -2827,8 +2938,12 @@ class CcTranslator:
         # de ningún asiento, el snapshot quedaría retenido para
         # siempre. Antes de retenerlo, re-resolverlo de los
         # asientos (último Uuid visto que coincida con un asiento,
-        # o el único asiento con isSeeCard).
-        if not self._hero_seated():
+        # o el único asiento con isSeeCard). Ronda 5: también se
+        # re-resuelve si el hero_uid quedó ENVEJECIDO — el Uuid
+        # vivo de esta visita (el último del tráfico de ESTE
+        # dispositivo) apunta a otro asiento: manda el tráfico
+        # actual, no el heredado.
+        if not self._hero_seated() or self._hero_envejecido():
             self._resolve_hero()
         if self.hero_uid is None or self.hero_uid == 0:
             self._log_once(
@@ -3062,6 +3177,37 @@ class CcTranslator:
         # compara ordenado — sin esto, el primer resync tras un
         # snapshot por indicios reemitía el snapshot entero.
         seats.sort(key=lambda s: s["seat"])
+        # El PROPIO asiento no depende del roster (ronda 7,
+        # 2026-12-05): el roster se siembra con los paquetes que
+        # HABLAN de un asiento (SitDownBRC, current_profit de
+        # WinnerRSP...), y el asiento del propio héroe puede no
+        # quedar sembrado nunca — el primero en sentarse no recibe
+        # su propio SitDownBRC y ningún paquete posterior lo
+        # nombra. Sin su entrada, _build_seats_pista marcaba al
+        # héroe como «rival», _resync_snapshot contaba 0 héroes y
+        # NO reemitía el snapshot jamás: tras quebrar y recomprar,
+        # el cerebro lo dejaba en 0 para siempre (la sesión nunca
+        # le da el turno a un asiento sin fichas) y su pantalla
+        # quedaba muda con la mesa viva. La identidad del propio
+        # asiento la sabe el traductor de primera mano (hero_seat,
+        # resuelto al emitir su snapshot desde TableStatus): si
+        # ningún asiento salió «yo» y el suyo está en la lista, ÉL
+        # es el «yo», y el roster queda sembrado con su uid para
+        # las próximas pasadas.
+        if self.hero_seat is not None and self.hero_uid is not None \
+                and not any(s["kind"] == "yo" for s in seats):
+            for s in seats:
+                if s["seat"] == self.hero_seat:
+                    s["kind"] = "yo"
+                    # seatid PPP = asiento del contrato - 1
+                    # (_asiento_contrato hace la conversión
+                    # inversa). Se siembra sin pisar el nombre que
+                    # el roster ya tenga para ese asiento.
+                    self._siembra_roster(
+                        self.hero_seat - 1, self.hero_uid,
+                        name=None if s["name"] == "seat%s" % s["seat"]
+                        else s["name"])
+                    break
         return seats
 
     def _ensure_snapshot_pista(self, force=False):
@@ -3317,8 +3463,16 @@ class CcTranslator:
         el feed, nueva letra). Solo se resetea SIN mano activa: con
         una mano en curso en la mesa anterior, se sigue ella.
 
-        Lo que NO se toca: el dispositivo (device_id, hero_uid),
-        la contabilidad (counts, sent) ni el codec.
+        Lo que NO se toca: el dispositivo (device_id), la
+        contabilidad (counts, sent) ni el codec. El hero_uid SÍ
+        se limpia (ronda 5): la identidad del héroe es DE LA
+        VISITA — el tráfico de la mesa nueva lo vuelve a fijar
+        con su primer Uuid. Antes sobrevivía al reset y, si el
+        uid viejo era el de otro asiento de la mesa nueva (el
+        laboratorio deriva los uid del asiento; en vivo basta
+        cambiar de cuenta en el mismo emulador), el snapshot
+        marcaba «yo» al asiento equivocado con las cartas del
+        héroe real (reproducido: salas 778421/778422, ronda 4).
 
         El seq SÍ se resetea (a 0) y se abre una sesión nueva por
         visita (cc:<device>:<n>): la unión es POR MESA y la mesa
@@ -3360,6 +3514,7 @@ class CcTranslator:
         self.snapshot_seats = []
         self.snapshot_roomid = None
         self.snapshot_num_seats = None
+        self.hero_uid = None
         self.hero_seat = None
         self.hero_cards_sent = False
         self._roster = {}
@@ -3565,6 +3720,40 @@ class CcTranslator:
             self._warn("TableStatus posterior al snapshot: asientos "
                        "actualizados en caché, sin resync (snapshot es "
                        "seq=1 y solo se emite una vez)")
+        # El roster TAMBIÉN se siembra desde TableStatus (ronda 8,
+        # 2026-12-06; candidato E-2 de la resistencia final 2): el
+        # TableStatus trae el elenco completo y vigente (seatid +
+        # player.uid por asiento) y llega entre manos, pero hasta
+        # hoy solo actualizaba la caché. Tras un INTERCAMBIO de
+        # asientos sin SitDownBRC ni currentProfit en WinnerRSP
+        # (la sesión DB de la resistencia: ni un SitDown en 70
+        # manos y la sala no manda currentProfit), el roster
+        # quedaba con el mapeo del arranque: _build_seats_pista
+        # seguía marcando al héroe y a los rivales en el asiento
+        # viejo, el resync no detectaba cambio de identidad (su
+        # clave es seat/kind/stack) y ningún snapshot permutado
+        # llegaba al hub — la foto del panel conservaba la
+        # etiqueta de asiento original, con las cartas y los
+        # nombres cruzados de la misma manera. Sembrar aquí (la
+        # misma función de SitDownBRC y WinnerRSP, que ya descarta
+        # la entrada vieja cuando un asiento cambia de uid)
+        # mantiene el roster al día: el resync existente detecta
+        # el cruce y reemite, y la rama de permutación del hub
+        # (ronda 6) reasienta el resto en cadena.
+        for s in js.get("seat") or []:
+            if not isinstance(s, dict) or s.get("isEmpty"):
+                continue
+            seatid = _as_int(s.get("seatid"))
+            player = s.get("player") or {}
+            uid = _as_int(player.get("uid"))
+            if seatid is None or uid is None:
+                continue
+            chips = s.get("handChips")
+            if chips is None:
+                chips = s.get("destopChips")
+            self._siembra_roster(seatid, uid,
+                                 name=player.get("name"),
+                                 chips=chips)
         # Cartas del héroe visibles en su asiento (respaldo si no llega
         # HandCardRSP): solo si isSeeCard y hay códigos no nulos.
         if self.pending_hero_cards is None:
@@ -3745,6 +3934,10 @@ class CcTranslator:
         self.hero_cards_sent = False
         self.pending_hero_actions = []
         self._codec_pending_seen.clear()
+        # Las mostradas de ESTA mano tampoco sobreviven al cierre
+        # local: sin WinnerRSP no hay hand_end que las lleve, y
+        # dejarlas las pegaría a la mano siguiente (etapa 1.5).
+        self._shown_cards = {}
         self._mano_atorada = True
         # La línea base del board y el board parcial son DE ESTA
         # mano: sin limpiarlos, las cartas de la mano anterior
@@ -4714,8 +4907,18 @@ class CcTranslator:
                 "reason": "sin codec para traducirlas al cerrar la mano "
                           "(o HandCardRSP sin mano activa)"})
             self.pending_hero_cards = None
+        # Las cartas mostradas del showdown (ShowHandRSP) viajan
+        # CON el hand_end hacia el grabador (etapa 1.5): hasta
+        # ahora se quedaban en memoria y se perdían. Se consumen
+        # aquí — lo no emitido no debe filtrarse a la mano
+        # siguiente.
+        shown = None
+        if self._shown_cards:
+            shown = {seat: list(cards)
+                     for seat, cards in self._shown_cards.items()}
         ok = self._emit(build_hand_end_event, hand_id=self.hand_id,
-                        winners=winners)
+                        winners=winners, shown_cards=shown)
+        self._shown_cards = {}
         # La mano terminó en la realidad aunque el receptor rechazara
         # el hand_end: se limpia el estado local para no bloquear la
         # mano siguiente (el rechazo ya quedó registrado). Si el
