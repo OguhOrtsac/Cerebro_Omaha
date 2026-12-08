@@ -185,14 +185,14 @@ KEEPALIVE_COUNT = 3
 # cuando la decisión está tomada — el texto llega rápido —
 # y el campo delay retrasa solo el CLIC en semi/automático;
 # en MANUAL el consejo llega sin retraso y Hugo decide si
-# lo sigue. SIN RETARDO (cambio de Hugo 2026-12-04): el
-# retardo se quita por completo, la acción es inmediata
-# (0 ms) — el retardo seguía fallando y a Hugo ya no le
-# gustó que se retarde. El viejo ``DEFAULT_ACTION_DELAY_MS
-# = 800`` fijo se eliminó: ya no hay un retardo único por
-# defecto.
-ACTION_DELAY_MIN_MS = 0
-ACTION_DELAY_MAX_MS = 0
+# lo sigue. RETARDO 2-5 s (cambio de Hugo 2026-12-07): el
+# consejo llega rápido en cuanto está listo, pero la acción
+# espera 2-5 s desde que empezó el turno, para que la
+# apuesta se registre y el jugador tenga tiempo de verla.
+# El viejo ``DEFAULT_ACTION_DELAY_MS = 800`` fijo se
+# eliminó: ya no hay un retardo único por defecto.
+ACTION_DELAY_MIN_MS = 2000
+ACTION_DELAY_MAX_MS = 5000
 
 
 def screen_amount(amount: float, decision: dict) -> float | None:
@@ -245,28 +245,41 @@ def decision_delay_ms(action: str,
                       rng: random.Random | None = None) -> int:
     """Pausa aleatoria (ms) antes de ejecutar una decisión.
 
-    SIN RETARDO (cambio de Hugo 2026-12-04): la acción es
-    inmediata (0 ms) — el retardo seguía fallando y el consejo
-    llegaba tarde, así que cuando querían mover ya se les había
-    pasado el turno. ``rng`` solo existe para semillar la
-    prueba; sin él se usa el generador global de ``random``. Un
-    retardo explícito del llamador (parámetro ``delay_ms`` de
-    ``send_decision``/``send_action``) no pasa por aquí: se usa
-    tal cual, sin aleatoriedad ni tope.
+    RETARDO 2-5 s (cambio de Hugo 2026-12-07): la acción
+    espera 2-5 s para que la apuesta se registre y el jugador
+    tenga tiempo de ver el consejo. ``rng`` solo existe para
+    semillar la prueba; sin él se usa el generador global de
+    ``random``. Un retardo explícito del llamador (parámetro
+    ``delay_ms`` de ``send_decision``/``send_action``) no pasa
+    por aquí: se usa tal cual, sin aleatoriedad ni tope.
     """
     rand = rng if rng is not None else random
     return rand.randint(ACTION_DELAY_MIN_MS, ACTION_DELAY_MAX_MS)
 
 
 def delay_desde_turno(turn_started_at, now=None, rng=None):
-    """Retardo (ms) para que la acción caiga 1-3 s después de
+    """Retardo (ms) para que la acción caiga 2-5 s después de
     que empezó el turno, no después de que llega el consejo.
 
-    SIN RETARDO (cambio de Hugo 2026-12-04): devuelve 0
-    siempre — la acción es inmediata. Se conserva la función
-    (y el sello de turno) por si el retardo vuelve algún día.
+    ``turn_started_at`` es el sello monotónico (segundos) de
+    cuando le tocó el turno al héroe; ``now`` es el momento
+    actual (por defecto, ahora). Se sortea un objetivo total
+    de 2-5 s desde el inicio del turno y se descuenta lo ya
+    transcurrido; si ya pasaron más de 5 s, el clic es
+    inmediato (0 ms). Sin sello de turno (None), se devuelve
+    el aleatorio normal (``decision_delay_ms``).
+
+    El consejo llega rápido en cuanto está listo (Hugo
+    2026-12-07); solo el CLIC espera 2-5 s.
     """
-    return 0
+    if turn_started_at is None:
+        return decision_delay_ms("CALL", rng)
+    if now is None:
+        now = time.monotonic()
+    transcurrido = (now - turn_started_at) * 1000.0
+    objetivo = (rng if rng is not None else random).randint(
+        ACTION_DELAY_MIN_MS, ACTION_DELAY_MAX_MS)
+    return max(0, int(objetivo - transcurrido))
 
 
 def device_key(usuario: str, serial: str = "") -> str:

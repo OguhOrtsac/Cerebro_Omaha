@@ -485,18 +485,17 @@ class TestEnvioConsejo(unittest.TestCase):
             a.close()
             b.close()
 
-    def test_delay_accion_es_cero_sin_retardo(self):
-        # Cambio de Hugo 2026-12-04: SIN RETARDO — la acción es
-        # inmediata (0 ms). El retardo seguía fallando y el
-        # consejo llegaba tarde, así que cuando querían mover ya
-        # se les había pasado el turno.
+    def test_delay_accion_dos_a_cinco_segundos(self):
+        # Cambio de Hugo 2026-12-07: RETARDO 2-5 s — el consejo
+        # llega rápido en cuanto está listo, pero la acción
+        # espera 2-5 s desde que empezó el turno.
         from cc_server import (  # noqa: E402
             ACTION_DELAY_MAX_MS,
             ACTION_DELAY_MIN_MS,
             decision_delay_ms,
         )
-        self.assertEqual(ACTION_DELAY_MIN_MS, 0)
-        self.assertEqual(ACTION_DELAY_MAX_MS, 0)
+        self.assertEqual(ACTION_DELAY_MIN_MS, 2000)
+        self.assertEqual(ACTION_DELAY_MAX_MS, 5000)
         import random as _random
         rng = _random.Random(1234)
         for _ in range(200):

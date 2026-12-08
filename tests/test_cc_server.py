@@ -415,7 +415,7 @@ class TestDemoraPorDecision(unittest.TestCase):
         finally:
             apk.close()
 
-    def test_sin_retardo_todas_en_cero_y_no_800(self):
+    def test_delay_dos_a_cinco_segundos_y_no_800(self):
         for action in ("CALL", "CHECK", "RAISE", "BET", "FOLD"):
             for _ in range(5):
                 delay = self._delay_enviado(action, 20.0)
@@ -427,7 +427,7 @@ class TestDemoraPorDecision(unittest.TestCase):
 
     def test_fold_en_el_mismo_rango_que_las_demas(self):
         # Sin distinción por acción: FOLD cae en el mismo
-        # retardo 0 ms que CALL, CHECK, RAISE y BET.
+        # retardo 2-5 s que CALL, CHECK, RAISE y BET.
         for _ in range(10):
             delay = self._delay_enviado("FOLD", 0.0)
             self.assertGreaterEqual(
@@ -447,26 +447,38 @@ class TestDemoraPorDecision(unittest.TestCase):
             delay = self._delay_enviado("FOLD", 0.0)
             self.assertLessEqual(delay, ACTION_DELAY_MAX_MS)
 
-    def test_delay_por_defecto_es_cero_siempre(self):
-        # SIN RETARDO (Hugo 2026-12-04): la acción es
-        # inmediata, sin aleatoriedad.
+    def test_delay_por_defecto_dos_a_cinco_segundos(self):
+        # RETARDO 2-5 s (Hugo 2026-12-07): la acción espera
+        # 2-5 s; el consejo llega rápido, solo el clic tarda.
         delays = [self._delay_enviado("CALL", 20.0)
                   for _ in range(10)]
-        self.assertTrue(all(d == 0 for d in delays))
+        self.assertTrue(all(
+            ACTION_DELAY_MIN_MS <= d <= ACTION_DELAY_MAX_MS
+            for d in delays))
+        self.assertEqual(ACTION_DELAY_MIN_MS, 2000)
+        self.assertEqual(ACTION_DELAY_MAX_MS, 5000)
 
-    def test_delay_desde_turno_es_cero_siempre(self):
-        # SIN RETARDO (Hugo 2026-12-04): la acción es
-        # inmediata, sin importar cuánto lleve el turno.
+    def test_delay_desde_turno_dos_a_cinco_segundos(self):
+        # RETARDO 2-5 s desde que empezó el turno (Hugo
+        # 2026-12-07): el objetivo es 2-5 s desde el inicio
+        # del turno, menos lo ya transcurrido; si ya pasaron
+        # más de 5 s, el clic es inmediato (0 ms).
         import time as _time
         from cc_server import delay_desde_turno
-        rng = random.Random(20261204)
-        inicio = _time.monotonic() - 1.5
+        rng = random.Random(20261207)
+        inicio = _time.monotonic() - 0.5
         for _ in range(20):
-            self.assertEqual(delay_desde_turno(inicio, rng=rng), 0)
+            d = delay_desde_turno(inicio, rng=rng)
+            self.assertGreaterEqual(d, 0)
+            self.assertLessEqual(d, ACTION_DELAY_MAX_MS)
         inicio_viejo = _time.monotonic() - 10.0
         self.assertEqual(
             delay_desde_turno(inicio_viejo, rng=rng), 0)
-        self.assertEqual(delay_desde_turno(None, rng=rng), 0)
+        d_sin_sello = delay_desde_turno(None, rng=rng)
+        self.assertGreaterEqual(
+            d_sin_sello, ACTION_DELAY_MIN_MS)
+        self.assertLessEqual(
+            d_sin_sello, ACTION_DELAY_MAX_MS)
 
     def test_override_explicito_se_respeta_exacto(self):
         self.assertEqual(
