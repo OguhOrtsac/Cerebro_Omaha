@@ -389,6 +389,56 @@ class Policy:
       blind_extra``: descuento adicional en SB/BB (la fuga medida
       del banco: BB −160/−257 bb/100). En 0 = sin descuento: la
       equity se compara tal cual, como siempre.
+    - Freno ante resubida (orden del Ingeniero 2026-12-08,
+      ``docs/freno_resubida.md``): la regla que le falta a todos
+      los modelos según su observación en vivo — ante resubida el
+      cerebro foldeó 1 vez de 94 en el spot estricto y 0 en river
+      (verificación en ``docs/verificacion_freno_resubida.md``).
+      Interruptor ``reraised_brake``: en False (el default de
+      TODO lo adoptado) la decisión es bit a bit la de siempre y
+      ninguna perilla de esta familia mueve nada. Con el freno
+      activo y ``hero_was_reraised`` con ``to_call`` > 0:
+      (1) la puerta de continuación se endurece con
+      ``reraised_brake_rel_margin`` (preflop, escala relativa) o
+      ``reraised_brake_margin`` (postflop, absoluto), más
+      ``reraised_brake_river_extra_margin`` en river cuando la
+      calle trae >= ``reraised_brake_river_min_raises`` subidas
+      del rival — el recálculo contra rango fuerte de la regla,
+      sumado al desplazamiento de memoria existente;
+      (2) TOPE DURO: sin la mejor mano (grado de nuts ``NUTS``;
+      preflop no hay grado y toda mano cuenta como no-nuts) el
+      RAISE queda prohibido en ese spot, aunque la equity contra
+      aleatorias sea alta — el margen solo endurece la puerta de
+      continuación y la de raise es aparte, por eso el tope es
+      una puerta propia y no un desplazamiento más;
+      (3) el CALL solo se permite para ver la carta: proyecto
+      real (``strong_outs`` >= ``reraised_brake_min_strong_outs``,
+      solo flop/turn — en river no hay carta que ver) y precio
+      barato (``to_call / (pot + to_call)`` <=
+      ``reraised_brake_max_call_pot_frac`` y ``to_call`` <=
+      ``reraised_brake_max_call_stack_frac`` del stack), además
+      de pasar la puerta de continuación endurecida: el freno
+      solo recorta, nunca convierte un fold en call;
+      (4) si la resubida cubre al héroe (``to_call`` >=
+      ``hero_stack``), FOLD salvo nuts. En doble board «trae lo
+      mejor» = grado NUTS en al menos un board (suposición
+      declarada en el doc). Los valores de las perillas son los
+      de la especificación del informe (§4) como punto de
+      partida a medir en banco: nada de esta familia está
+      adoptado en ningún perfil ni marcha.
+    - Rescate de la ciega chica barata (Cuadrilla F1,
+      2026-12-08, ``docs/fuga_sb_preflop.md``): la fuga del
+      corte D de la verificación — la SB foldea preflop por
+      media ciega con equity 0.44–0.47 contra pot odds 0.25
+      porque el piso relativo no mira el precio.
+      ``preflop_sb_cheap_complete`` (False por defecto en todo
+      lo adoptado = identidad exacta): activo, el fold preflop
+      de la SB en board sencillo se convierte en CALL cuando
+      igualar cuesta <= ``preflop_sb_cheap_complete_max_bb``
+      ciegas grandes y la equity ajustada supera las pot odds
+      + ``preflop_sb_cheap_complete_min_edge``. Es un rescate
+      del fold, no una puerta nueva: solo vive donde la
+      decisión ya era FOLD, nunca sube y no toca doble board.
     - Tamaños condicionales por spot (ronda de tamaños 2026-11-06,
       ``docs/tamanos_shanky.md``): la escalera de equity
       (``sizing_tiers``) no mira la mano, el board, la calle ni el
@@ -561,6 +611,50 @@ class Policy:
     """
 
     safety_margin: float = 0.03
+    # Piso de margen de continuación postflop (auditoría de fugas
+    # 2026-12-13, candidata 1 «calls finos»): si vale > 0, el margen
+    # de continuación postflop compuesto (safety_margin + posición +
+    # memoria de subidas) no puede quedar por debajo de este piso:
+    # no se paga con equity ajustada < pot odds + piso. SOLO postflop
+    # (el preflop tiene su puerta relativa y su frente congelado).
+    # 0.0 = apagado = identidad exacta (la guarda es ``> 0.0``).
+    cont_call_margin_floor: float = 0.0
+    # Piso de margen de continuación PREFLOP sin resubida (auditoría
+    # de fugas 2026-12-13, candidata 3; congelación de preflop
+    # levantada SOLO para su banco, orden del Ingeniero 2026-12-14):
+    # si vale > 0, en preflop enfrentando apuesta y fuera del spot
+    # D6 (el héroe no apostó/subió en la calle y le resubieron
+    # encima), la puerta relativa de continuación no puede quedar
+    # por debajo de pot_odds_rel + piso * n_players (el piso está en
+    # escala absoluta de equity: es el espejo preflop del piso
+    # postflop de la candidata 1). La puerta con piso se topa en la
+    # puerta de raise: el knob solo convierte CALL en FOLD, nunca
+    # RAISE en FOLD. 0.0 = apagado = identidad exacta (la guarda es
+    # ``> 0.0``).
+    preflop_cont_margin_floor: float = 0.0
+    # Desplazamiento de la puerta de RAISE postflop enfrentando
+    # apuesta (banco de autopsia C2, liga de cash 2026-12-14): si
+    # vale != 0, postflop y solo con ``to_call > 0`` la puerta de
+    # raise sube en este desplazamiento; la subida marginal cae
+    # por el fall-through existente a la igualada (o al fold si
+    # tampoco pasa la puerta de continuación). No toca preflop,
+    # no toca la apuesta sin apuesta enfrente (``to_call == 0``)
+    # ni la puerta de continuación. 0.0 = apagado = identidad
+    # exacta (la guarda es ``!= 0.0``).
+    postflop_facing_raise_shift: float = 0.0
+    # Piso de margen de continuación SOLO DE TURN para CALLs
+    # enfrentando apuesta (re-análisis de ligas 2026-12-14,
+    # candidata 1: los calls de turn en PLO5 pierden en los 6
+    # modelos de la liga): si vale > 0, SOLO en turn y SOLO con
+    # ``to_call > 0`` el margen de continuación postflop compuesto
+    # no puede quedar por debajo de este piso. No toca flop ni
+    # river, no toca la puerta de raise, no toca el check sin
+    # apuesta enfrente ni el preflop (frente congelado), y se
+    # compone con ``max`` sobre el margen ya calculado (incluido
+    # el piso general ``cont_call_margin_floor``, que sigue en
+    # 0.0). 0.0 = apagado = identidad exacta (la guarda es
+    # ``> 0.0``).
+    turn_call_margin_floor: float = 0.0
     raise_edge: float = 0.15
     raise_min_equity: float = 0.55
     bet_min_equity: float = 0.60
@@ -632,6 +726,46 @@ class Policy:
     range_discount_preflop: float = 0.0
     range_discount_postflop: float = 0.0
     range_discount_blind_extra: float = 0.0
+    # Freno ante resubida (orden del Ingeniero 2026-12-08; ver
+    # el docstring de la clase y docs/freno_resubida.md).
+    # Interruptor en False en todo lo adoptado: identidad exacta
+    # probada en tests/test_freno_resubida.py. Los umbrales son
+    # los de la especificación (§4 del informe) como punto de
+    # partida a medir; ninguno está adoptado.
+    reraised_brake: bool = False
+    reraised_brake_margin: float = 0.05
+    reraised_brake_rel_margin: float = 0.15
+    reraised_brake_river_extra_margin: float = 0.10
+    reraised_brake_river_min_raises: int = 2
+    reraised_brake_min_strong_outs: int = 8
+    reraised_brake_max_call_pot_frac: float = 0.25
+    reraised_brake_max_call_stack_frac: float = 0.25
+    # Rescate de la ciega chica barata (Cuadrilla F1, 2026-12-08;
+    # docs/fuga_sb_preflop.md): la fuga medida en el banco real
+    # — BASE foldeando la SB preflop por 5 fichas con equity
+    # 0.442–0.470 contra pot odds 0.25 (manos 797, 789, 799,
+    # 810, 812; verificación en docs/verificacion_freno_
+    # resubida.md, corte D). La puerta que foldea es el PISO
+    # relativo (0.94 ⇒ 0.47 absoluto heads-up), que no mira el
+    # precio: con igualar costando ≤ 1 BB y la equity por
+    # encima de las pot odds + el borde, foldear tira fichas.
+    # Interruptor en False en todo lo adoptado (identidad
+    # exacta); activo, SOLO convierte en CALL el fold preflop
+    # de la SB en board sencillo cuando ``to_call`` <=
+    # ``preflop_sb_cheap_complete_max_bb`` ciegas grandes y la
+    # equity ajustada supera ``pot_odds`` +
+    # ``preflop_sb_cheap_complete_min_edge``. Nunca sube, nunca
+    # toca otro spot: ni otra posición ni postflop. DOBLE
+    # BOARD NO LO HEREDA: la puerta exige board sencillo y el
+    # preflop de doble board queda bit a bit como está aunque
+    # una marcha arme la perilla — la equity que el informe
+    # midió es la de board sencillo, y la combinada de dos
+    # boards se comprime hacia la cuota justa (la misma razón
+    # del hueco G6: lo medido en board sencillo no se
+    # transfiere a la variante sin banco propio).
+    preflop_sb_cheap_complete: bool = False
+    preflop_sb_cheap_complete_max_bb: float = 1.0
+    preflop_sb_cheap_complete_min_edge: float = 0.10
     # Tamaños condicionales por spot (ronda de tamaños 2026-11-06;
     # ver el docstring de la clase y docs/tamanos_shanky.md).
     # Inactivos por defecto: None = la escalera de equity decide el
@@ -750,12 +884,310 @@ class Policy:
     db_f1_checkraise_max_gap: float = 0.12
     db_f1_checkraise_min_equity: float = 0.30
     db_f1_checkraise_weak_mass: float = 0.45
+    # FRENO ANTE RESUBIDA en doble board (2026-12-08, Cuadrilla C;
+    # docs/freno_db_holdem.md): el tope duro del informe de Nena
+    # §4 adaptado a dos boards. SOLO doble board postflop, SOLO
+    # cuando la acción le volvió resubida al héroe
+    # (``hero_was_reraised``). «Traer lo mejor» se define POR
+    # BOARD con el grado de nuts efectivo (``db_nut_infos``):
+    # NUTS en ambos boards = la mejor mano plena (el freno no
+    # ata); NUTS en un solo board = medio bote asegurado (el
+    # freno ata solo si la equity del otro board cae bajo la
+    # cuota justa); NUTS en ninguno = freno pleno: prohibido
+    # resubir, igualar solo con proyecto real
+    # (``db_reraised_brake_min_strong_outs`` outs fuertes en algún board) y
+    # precio barato (pot odds <= ``db_reraised_brake_max_call_pot_frac`` y
+    # to_call <= ``db_reraised_brake_max_call_stack_frac`` * hero_stack) en
+    # flop/turn, y fold en river o ante all-in rival (con un
+    # board NUTS el all-in se juzga por precio: medio bote ya
+    # es del héroe). La equity del test de precio es la de
+    # continuación con el descuento extra del freno
+    # (``db_reraised_brake_range_discount``: el «recalcular contra rango
+    # fuerte» del §4.1 dentro de esta regla; 0.0 = se usa la
+    # equity de continuación tal cual, que ya trae el
+    # ``range_discount_postflop`` que la medición fije).
+    # False = apagado (identidad probada en
+    # tests/test_freno_db_holdem.py: ni se computa el veredicto).
+    db_reraised_brake: bool = False
+    db_reraised_brake_max_call_pot_frac: float = 0.25
+    db_reraised_brake_max_call_stack_frac: float = 0.25
+    db_reraised_brake_min_strong_outs: int = 8
+    db_reraised_brake_range_discount: float = 0.0
+    # PUERTA DE SHOWDOWN en doble board (candidata 2 de la
+    # auditoría de fugas 2026-12-13; docs/auditoria_fugas_2026-12-13.md
+    # en plo6-engine): en las manos reales mostradas en DB, el 75%
+    # cobró NADA del bote (z −2.81) — el cerebro llega al showdown
+    # pagando con fuerza de UN solo board. La puerta: SOLO doble
+    # board, SOLO turn/river y SOLO enfrentando apuesta — si la
+    # equity del board DÉBIL (la menor de equity_board1/2, que ya
+    # trae el potencial de mejora vía Monte Carlo) cae bajo el piso
+    # ``db_showdown_gate_weak_floor_mult`` × cuota justa
+    # (1/(rivales+1)), la decisión es FOLD: no se paga por ver ni
+    # por mostrar una mano que en un board va donada. Ayuda SOLO a
+    # doble board; no toca board simple, preflop ni flop.
+    # False = apagada (identidad: ni se evalúa el piso ni se
+    # escribe la clave en la explicación;
+    # tests/test_puerta_db_showdown.py).
+    db_showdown_gate: bool = False
+    db_showdown_gate_weak_floor_mult: float = 1.0
+    # GUARDA DE PAGO BARATO EN RIVER de la puerta de showdown
+    # (ampliación del Ingeniero en llamada de voz, 2026-12-14
+    # ~09:45 CST): la formulación de la puerta NO mira el precio
+    # — su piso es mult × cuota justa (1/(rivales+1)), que no
+    # depende ni del pozo ni de ``to_call`` — así que en river,
+    # con un pozo grande y un pago de pocas fichas, la puerta
+    # foldeaba manos cuya equity necesaria era mínima (medido en
+    # el banco de la puerta, serie 3,600,000: de 344 disparos en
+    # river, 204 (59.3%) tenían ``to_call`` ≤ 10 ciegas). Con la
+    # guarda armada, la puerta NO dispara en river si el pago es
+    # barato: ``to_call`` ≤ ``db_showdown_gate_cheap_max_bb``
+    # ciegas grandes O cuota de precio (``pot_odds``) ≤
+    # ``db_showdown_gate_cheap_max_pot_odds``. Solo river (en
+    # turn aún queda una calle por pagar); solo bloquea disparos,
+    # nunca crea folds nuevos. False = apagada (identidad: ni se
+    # evalúa; tests/test_puerta_db_guardia_barata.py).
+    db_showdown_gate_cheap_river_guard: bool = False
+    db_showdown_gate_cheap_max_bb: float = 10.0
+    db_showdown_gate_cheap_max_pot_odds: float = 0.10
+    # MARGEN EXTRA DE RIVER EN DOBLE BOARD (candidata 2 del
+    # re-análisis de ligas 2026-12-14;
+    # docs/reanalisis_ligas_2026-12-14.md §2a/§3 y
+    # docs/banco_river_db_resultado.md): la última decisión CALL
+    # en river en PLO5DB es el bucket perdedor más limpio de los
+    # cerebros DB. NO es la puerta de showdown (esa foldeaba por
+    # fuerza del board débil sin mirar precio, firmó EN CONTRA y
+    # sigue apagada) ni el freno DB (no firmó, apagado): esta
+    # perilla endurece el PRECIO del call final — si vale > 0, en
+    # doble board, SOLO river y SOLO enfrentando apuesta, el
+    # margen de continuación sube en este extra, topado en la
+    # puerta de raise (la perilla solo convierte CALL en FOLD,
+    # jamás RAISE en FOLD, como el piso preflop de la candidata
+    # 3). GUARDA DE PAGO BARATO INTEGRADA (doctrina del Ingeniero
+    # en llamada 2026-12-14: pozo grande y pago barato teniendo
+    # algo ⇒ se paga): si ``to_call`` ≤
+    # ``db_river_call_cheap_max_bb`` ciegas grandes O la cuota
+    # ``pot_odds`` ≤ ``db_river_call_cheap_max_pot_odds``, el
+    # extra NO se aplica — la fuga que se ataca es el call de
+    # river CARO, nunca el barato. No toca board simple (su
+    # river/call se vigila, no es este banco), ni turn/flop, ni
+    # preflop, ni la apuesta sin apuesta enfrente. 0.0 = apagado
+    # = identidad exacta (la guarda es ``> 0.0``;
+    # tests/test_db_river_call_margen.py).
+    db_river_call_extra_margin: float = 0.0
+    db_river_call_cheap_max_bb: float = 10.0
+    db_river_call_cheap_max_pot_odds: float = 0.10
+    # PUERTA DE INVERSIÓN ALTA (diagnóstico de equipo 2026-12-17,
+    # fuga NUEVA 2 de cash: la banda de inversión 50+ bb CON
+    # showdown pierde −121,793 bb en el cribado de equipo; el daño
+    # no es «mostrar», es «mostrar con 50+ bb metidas»): si vale
+    # > 0, POSTFLOP y SOLO enfrentando apuesta, cuando el CALL
+    # haría cruzar la inversión TOTAL del héroe en la mano
+    # (``total_invested_pct`` del stack inicial, convertido a bb,
+    # más el call) el umbral ``high_invest_call_threshold_bb``,
+    # el margen de continuación sube en este extra — topado en la
+    # puerta de raise, como la candidata de river DB: la perilla
+    # solo convierte CALL en FOLD, jamás RAISE en FOLD. GUARDA DE
+    # PAGO BARATO (misma doctrina y mismo patrón que la de river
+    # DB, orden del Ingeniero 2026-12-14): si ``to_call`` ≤
+    # ``high_invest_call_cheap_max_bb`` ciegas O la cuota
+    # ``pot_odds`` ≤ ``high_invest_call_cheap_max_pot_odds``, el
+    # extra NO se aplica. Sin ``total_invested_pct`` declarado la
+    # perilla no actúa (no hay dato de inversión de la mano). No
+    # toca preflop (frente congelado), ni el check/bet sin apuesta
+    # enfrente, ni los calls que no cruzan el umbral. 0.0 =
+    # apagado = identidad exacta (la guarda es ``> 0.0``;
+    # tests/test_high_invest_call_gate.py).
+    high_invest_call_extra_margin: float = 0.0
+    high_invest_call_threshold_bb: float = 50.0
+    high_invest_call_cheap_max_bb: float = 10.0
+    high_invest_call_cheap_max_pot_odds: float = 0.10
     # (equity ajustada mínima, fracción del bote tras igualar), de mayor a menor
     sizing_tiers: tuple[tuple[float, float], ...] = (
         (0.75, 1.0),
         (0.65, 0.75),
         (0.0, 0.50),
     )
+    # Multiplicador de tamaño por calle postflop (flop, turn,
+    # river) sobre la fracción de la escalera ``sizing_tiers``
+    # (auditoría de sizing 2026-12-18, docs/auditoria_sizing_
+    # 2026-12-18.md: la cubeta de fracción 0.33–0.66 —donde cae el
+    # escalón bajo de la escalera— pierde en flop y turn contra el
+    # campo PPL y en la liga; el multiplicador permite subir ese
+    # escalón por calle sin tocar los demás mecanismos). Se aplica
+    # SOLO en la apuesta por valor (sin apuesta enfrente) y en la
+    # subida por valor, tras ``_sizing_fraction`` y antes de las
+    # candidatas de spot (INDUCCIÓN/ESCALADA_CALLE/BOTE_NUTS/
+    # CHECK_RAISE fijan su propia fracción después) y del
+    # ``max`` de ESCALADA de equipo. NO toca preflop (frente
+    # congelado; su tamaño va por la vía relativa), ni el check,
+    # ni los calls, ni la rama F-1 de doble board.
+    # (1.0, 1.0, 1.0) = identidad exacta: la multiplicación por
+    # 1.0 no altera la fracción (tests/test_sizing_street_mult.py).
+    sizing_street_mult: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    # Equity condicionada por el rango del apostador en BOARD
+    # SENCILLO, SOLO TURN Y RIVER (corrección del cerebro común,
+    # 2026-12-18; diseño en docs/correccion_equity_rango_
+    # diseno.md): el puerto a board sencillo de la §13 de doble
+    # board (``db_range_alpha``), restringido a las dos calles
+    # de la fuga dominante medida (diagnóstico de equipo
+    # 2026-12-17: calls finales de river −116,227 bb, z −26.8,
+    # y de turn −89,086 bb, z −18.6, en cash de equipo). Hoy la
+    # equity que sostiene un CALL en board sencillo es la
+    # uniforme contra manos ALEATORIAS (el ``range_discount``
+    # plano vale 0.0 en las tres marchas C2 y además solo
+    # dispara con subida en la calle): el rango que realmente
+    # apuesta nunca entra. Con α > 0, en turn/river enfrentando
+    # apuesta y con el conteo de acciones agresivas del
+    # apostador plomeado por la mesa, se corre la MISMA
+    # simulación (misma semilla: rollouts idénticos) pidiendo
+    # la estimación ponderada por la verosimilitud de su línea,
+    # w = (0.10 + 0.90·s)^(α·A) — s la fuerza HECHA de su mano
+    # muestreada sobre el board conocido, A sus acciones
+    # agresivas en la mano — y esa equity ponderada, con el
+    # mismo descuento por rango de siempre encima, pasa a ser
+    # la base de la comparación de continuación. La puerta de
+    # raise y la de apuesta siguen con la equity ajustada
+    # uniforme; la puerta de equipo hereda la continuación,
+    # como en §13. Con ESS de los pesos < 8 manda la uniforme.
+    # Limitaciones declaradas (las de §13.3 que aplican): el
+    # tamaño de la apuesta actual no entra (solo el conteo de
+    # agresión); la fuerza es de mano HECHA (los proyectos
+    # puntúan bajo: en river la clase es exacta, en turn es
+    # informativa); los demás rivales vivos quedan uniformes
+    # (el apostador es el rival desconocido nº 0 de la
+    # simulación: los repartos son iid, así que designarlo es
+    # exacto). NO toca preflop (frente congelado) ni flop.
+    # 0.0 = apagada: no se pide ninguna simulación extra y la
+    # decisión es bit a bit la de siempre (identidad probada en
+    # tests/test_sb_range_alpha.py).
+    sb_range_alpha: float = 0.0
+    # Escalado del condicionamiento anterior por el TAMAÑO de
+    # la apuesta actual (corrección del cerebro común,
+    # 2026-12-19; diseño en
+    # docs/correccion_equity_rango_tamano_diseno.md): la v1 de
+    # ``sb_range_alpha`` pondera la línea SOLO por el conteo de
+    # acciones agresivas — limitación declarada de §13.3 que el
+    # propio diseño de B5 dejó escrita («el tamaño de la
+    # apuesta actual no entra»). El diagnóstico post-B5
+    # (benchmarks/diagnostico_b5_on_2026-12-19.json) midió la
+    # fuga que QUEDA con α=1.0 aplicado: los calls que CIERRAN
+    # la acción en river siguen perdiendo con firma fuerte
+    # (equipo: n=909, −24,219 bb, z −11.17; turn: n=668,
+    # −12,821 bb, z −4.58) y el daño se concentra en los calls
+    # caros (≥25 bb por pagar: n=2,520, −35,870 bb, z −5.90;
+    # los de <10 bb están en cero, z −0.18). Una apuesta grande
+    # frente al bote previo declara un rango más concentrado
+    # que una chica con el mismo conteo de agresión — la §16 de
+    # doble board ya clasifica la acción actual por cubeta de
+    # tamaño; aquí el tamaño entra CONTINUO en el mismo
+    # estimador, no como puerta nueva: con β > 0 el exponente
+    # del peso pasa a α·A·(1 + β·r), con r = apuesta enfrentada
+    # / bote previo (derivación de §16.4:
+    # ``size_bucket_from_state`` — apuesta = to_call +
+    # hero_committed, previo = pot − apuesta; previo ≤ 0 ⇒ r
+    # al tope) y r topada a ``_SB_RANGE_BET_RATIO_CAP`` = 2.0.
+    # Solo actúa dentro del disparo de ``sb_range_alpha``
+    # (board sencillo, turn/river, conteo plomeado): con
+    # α = 0 no corre nada, y con β = 0 el exponente es
+    # EXACTAMENTE α·A — identidad bit a bit con la v1 medida
+    # en B5 (tests/test_sb_range_bet_mult.py). NO es un piso
+    # de margen: cambia la equity de entrada del estimador,
+    # como la v1. Limitaciones declaradas: r se deriva del
+    # estado con la aproximación de §16.4 (el bote del estado
+    # menos la apuesta enfrentada); el tamaño de las acciones
+    # agresivas PREVIAS sigue sin entrar (solo su conteo); la
+    # fuerza sigue siendo de mano hecha.
+    # 0.0 = apagado = identidad con la v1.
+    sb_range_bet_mult: float = 0.0
+    # Resolución DENTRO de clase de la fuerza del apostador
+    # (corrección del cerebro común, 2026-12-20; diseño en
+    # docs/correccion_equity_rango_fino_diseno.md): la
+    # verosimilitud de ``sb_range_alpha`` mira la mano
+    # muestreada del apostador SOLO por su clase treys (9
+    # cubetas, ``_bettor_strengths``): dentro de una clase, la
+    # mano a las nuts y la más débil de la clase pesan
+    # IDÉNTICO (medido: en un board de color, el color a las
+    # nuts, el medio y el débil reciben el mismo peso 0.1926
+    # con exponente 4), aunque la frecuencia real de apuesta
+    # crece con fuerza dentro de la clase. El diagnóstico
+    # post-B6 (benchmarks/diagnostico_b6_on_2026-12-20.json)
+    # midió la fuga que QUEDA con α=1 y β=1: los calls que
+    # cierran la acción en turn/river siguen perdiendo con
+    # firma (equipo: river n=748, −11,997 bb, z −5.81; turn
+    # n=664, −11,356 bb, z −3.90; el héroe cobra solo el
+    # 35.6 % de sus calls finales en el showdown) — la equity
+    # condicionada sigue optimista justo en los spots donde
+    # paga, porque el rango condicionado carga de más las
+    # manos débiles DENTRO de cada clase fuerte. Con γ > 0 la
+    # fuerza por board pasa a ser s + γ·(s_fina − centro_fino
+    # de la clase), con s_fina = 1 − (score − 1)/7461 del
+    # MISMO score treys (orden total de manos hechas) y el
+    # centro fino = el valor fino del punto medio del
+    # intervalo de scores de la clase: los centros de clase
+    # no se mueven (la mezcla en γ=1 conserva el centro de
+    # cada cubeta) y solo se añade la resolución interna —
+    # la mano fuerte dentro de su clase pesa más, la débil
+    # menos. Solo actúa dentro del disparo de
+    # ``sb_range_alpha`` (board sencillo, turn/river): con
+    # α = 0 no corre nada y con γ = 0 la fuerza es
+    # EXACTAMENTE la de clase de siempre — identidad bit a
+    # bit con la configuración medida en B6
+    # (tests/test_sb_range_fine_blend.py). NO es un piso de
+    # margen ni una puerta: cambia la verosimilitud del
+    # estimador, como α y β. Limitaciones declaradas: la
+    # fuerza sigue siendo de mano hecha (los proyectos
+    # puntúan por su componente hecha); los demás rivales
+    # vivos quedan uniformes; el ajuste puede cruzar
+    # ligeramente la frontera entre clases vecinas (se topa
+    # a [0, 1]).
+    # 0.0 = apagada = identidad con la fuerza de clase.
+    sb_range_fine_blend: float = 0.0
+    # Suavizado del acantilado ESS de la MISMA ruta
+    # (corrección del cerebro común, 2026-12-21; diseño en
+    # docs/correccion_equity_rango_ess_diseno.md): la guarda
+    # ESS ≥ 8 de §13 es binaria — si el tamaño efectivo de
+    # los pesos cae bajo 8, la equity condicionada se
+    # DESCARTA entera y la continuación se juzga con la
+    # uniforme. La sonda de 2026-12-21
+    # (benchmarks/sonda_ess_sb_range_2026-12-21.json: 10,800
+    # llamadas al simulador con α=1, β=1, 60 sims) midió el
+    # acantilado: con exponente e = α·A·(1 + β·r) < 6 la
+    # guarda nunca descarta (0.0 %); con e ≥ 9 descarta el
+    # 33.7 % de las semillas (hasta 83 % en la esquina
+    # A≥5, r=2) — justo donde la corrección descartada es
+    # la mayor del mapa (equity ponderada − uniforme ≈
+    # −0.36…−0.59: la uniforme es la lectura optimista que
+    # α/β existen para corregir) y donde el ESS descartado
+    # no es polvo: mediana 5.2–7.8, pegado al umbral. El
+    # diagnóstico post-B6 midió la fuga residual en los
+    # calls que cierran la acción en turn/river perdiendo
+    # en todas las bandas (equipo river −11,997 bb,
+    # z −5.81; turn −11,356 bb, z −3.90; cobra 35.6 %), y
+    # B7 (resolución fina γ) NO firmó: la resolución de la
+    # fuerza no era el residuo. Con δ > 0, si 0 < ESS < 8 la
+    # equity que sostiene la continuación pasa a ser
+    # uniforme + δ·(ESS/8)·(ponderada − uniforme) — la
+    # rampa continua min(1, ESS/8) declarada como
+    # alternativa en el diseño de B7, escalada por δ —
+    # computada sobre los MISMOS rollouts (la ponderada y
+    # la uniforme de la misma llamada al simulador). Con
+    # ESS ≥ 8 no cambia nada (la ponderada manda entera,
+    # como hoy) y con δ = 0 el descarte es el de siempre:
+    # identidad bit a bit con la configuración medida en
+    # B6/B7 (tests/test_sb_range_ess_blend.py). Solo actúa
+    # dentro del disparo de ``sb_range_alpha`` (board
+    # sencillo, turn/river): con α = 0 no corre nada. NO es
+    # un piso de margen ni una puerta: cambia la equity de
+    # entrada del estimador en la zona donde hoy se tira.
+    # Limitaciones declaradas: la mezcla no crea
+    # información — si la ponderada con ESS bajo es ruido
+    # puro, δ solo acerca ruido atenuado, y eso lo juzga el
+    # banco B8; la zona de exponente bajo (e < 6, donde la
+    # guarda nunca descarta) queda intacta, así que la fuga
+    # de calls baratos de river con línea poco agresiva NO
+    # es de esta candidata.
+    # 0.0 = apagada = identidad con el acantilado de §13.
+    sb_range_ess_blend: float = 0.0
 
 
 class ProfileName(str, Enum):
@@ -1160,6 +1592,24 @@ def _sizing_fraction(adjusted_equity: float, policy: Policy) -> float:
     return policy.sizing_tiers[-1][1]
 
 
+_SIZING_STREET_INDEX = {"flop": 0, "turn": 1, "river": 2}
+
+
+def _sizing_fraction_calle(
+    adjusted_equity: float, policy: Policy, street: str
+) -> float:
+    """Fracción de la escalera con el multiplicador por calle
+    ``sizing_street_mult`` aplicado (auditoría de sizing
+    2026-12-18). Fuera de flop/turn/river (preflop) devuelve la
+    fracción de la escalera intacta. Con el multiplicador en
+    (1.0, 1.0, 1.0) es exactamente ``_sizing_fraction``."""
+    fraction = _sizing_fraction(adjusted_equity, policy)
+    idx = _SIZING_STREET_INDEX.get(street)
+    if idx is not None:
+        fraction *= policy.sizing_street_mult[idx]
+    return fraction
+
+
 # Equity condicionada por rangos (§13, 2026-11-09): constantes
 # declaradas del estimador. ``_RANGE_WEIGHT_FLOOR`` es la
 # propensión relativa a apostar de una mano sin fuerza hecha
@@ -1169,6 +1619,55 @@ def _sizing_fraction(adjusted_equity: float, policy: Policy) -> float:
 # condicionada; por debajo manda la equity uniforme.
 _RANGE_WEIGHT_FLOOR = 0.10
 _RANGE_ESS_MIN = 8.0
+# Tope de la razón apuesta/bote previo que escala el exponente
+# del condicionamiento por tamaño (``sb_range_bet_mult``): una
+# sobre-apuesta de 2× el bote previo ya concentra al máximo
+# declarado; razones mayores no añaden señal, solo varianza del
+# estimador (ESS).
+_SB_RANGE_BET_RATIO_CAP = 2.0
+# Intervalos de score treys por clase (los MAX_* de la tabla
+# del evaluador: clase 1 = scores 1..10, clase 2 = 11..166,
+# etc.; menor score = mano más fuerte, 7462 = la peor). El
+# centro fino de cada clase es el valor fino del punto medio
+# de su intervalo: la referencia contra la que la candidata
+# ``sb_range_fine_blend`` mide la desviación DENTRO de clase
+# sin mover el centro de la cubeta.
+_CLASS_SCORE_BOUNDS: dict[int, tuple[int, int]] = {
+    1: (1, 10), 2: (11, 166), 3: (167, 322), 4: (323, 1599),
+    5: (1600, 1609), 6: (1610, 2467), 7: (2468, 3325),
+    8: (3326, 6185), 9: (6186, 7462),
+}
+_CLASS_FINE_CENTER: dict[int, float] = {
+    clase: 1.0 - (((lo + hi) / 2.0) - 1.0) / 7461.0
+    for clase, (lo, hi) in _CLASS_SCORE_BOUNDS.items()
+}
+
+
+def _bettor_strengths_fine(
+    hole_ints: Sequence[int], boards_ints: Sequence[Sequence[int]],
+    fine_blend: float,
+) -> list[float]:
+    """Fuerza del apostador con resolución DENTRO de clase
+    (candidata ``sb_range_fine_blend``, solo la usa la ruta
+    de board sencillo): por board, la fuerza de clase de
+    siempre corregida por la desviación fina de la mano
+    dentro de su clase, s + γ·(s_fina − centro_fino(clase)),
+    topada a [0, 1]. Con γ = 1 la mano a las nuts de su clase
+    pesa más que la débil de la misma clase y el centro de
+    cada cubeta queda donde estaba."""
+    out: list[float] = []
+    for board_ints in boards_ints:
+        if len(board_ints) < 3:
+            continue
+        score = _best_score_partial(list(hole_ints), list(board_ints))
+        rank_class = _EVALUATOR.get_rank_class(score)
+        if rank_class == 0:
+            rank_class = 1
+        s_class = (9 - rank_class) / 8.0
+        s_fine = 1.0 - (score - 1) / 7461.0
+        s = s_class + fine_blend * (s_fine - _CLASS_FINE_CENTER[rank_class])
+        out.append(min(1.0, max(0.0, s)))
+    return out
 
 
 def _bettor_strengths(
@@ -1222,21 +1721,54 @@ def _combine_strengths(
     return max(strengths)
 
 
+def _sb_range_bet_ratio(state: "DecisionState") -> float:
+    """Razón apuesta enfrentada / bote previo, derivada SOLO
+    del estado con la aproximación declarada de §16.4
+    (``range_read.size_bucket_from_state``): la apuesta del
+    apostador frente al héroe es ``to_call + hero_committed``
+    y el bote previo se aproxima restándola del bote del
+    estado. Previo ≤ 0 ⇒ la apuesta domina el bote: razón al
+    tope ``_SB_RANGE_BET_RATIO_CAP``."""
+    bet = float(state.to_call) + float(state.hero_committed)
+    prev = float(state.pot) - bet
+    if prev <= 0.0:
+        return _SB_RANGE_BET_RATIO_CAP
+    return min(bet / prev, _SB_RANGE_BET_RATIO_CAP)
+
+
 def _bettor_weight_fn(alpha: float, aggressive_actions: int,
-                      mode: str = "max", penalty_lambda: float = 0.0):
+                      mode: str = "max", penalty_lambda: float = 0.0,
+                      bet_mult: float = 0.0, bet_ratio: float = 0.0,
+                      fine_blend: float = 0.0):
     """Verosimilitud declarada de la línea agresiva del apostador:
     peso del rollout = (w0 + (1 − w0)·s)^(α·A), con s la fuerza
     hecha de su mano muestreada (combinada según ``mode``) y A
     sus acciones agresivas en la mano (independencia condicional
     entre calles dada la fuerza: a más agresión acumulada, el
-    rango se concentra más)."""
+    rango se concentra más). Con ``bet_mult`` > 0 (solo lo pasa
+    la ruta de board sencillo, ``sb_range_bet_mult``) el
+    exponente se escala por el tamaño de la apuesta actual:
+    α·A·(1 + β·r), r la razón apuesta/bote previo topada; con
+    β = 0 el exponente es exactamente α·A. Con ``fine_blend``
+    > 0 (solo lo pasa la ruta de board sencillo,
+    ``sb_range_fine_blend``) la fuerza por board lleva la
+    resolución dentro de clase de ``_bettor_strengths_fine``;
+    con γ = 0 las fuerzas son las de clase de siempre, bit a
+    bit."""
     exponent = alpha * max(1, aggressive_actions)
+    if bet_mult > 0.0:
+        exponent *= 1.0 + bet_mult * min(
+            bet_ratio, _SB_RANGE_BET_RATIO_CAP)
 
     def _weight(
         hole_ints: Sequence[int], boards_ints: Sequence[Sequence[int]]
     ) -> float:
-        s = _combine_strengths(
-            _bettor_strengths(hole_ints, boards_ints), mode, penalty_lambda)
+        if fine_blend > 0.0:
+            strengths = _bettor_strengths_fine(
+                hole_ints, boards_ints, fine_blend)
+        else:
+            strengths = _bettor_strengths(hole_ints, boards_ints)
+        s = _combine_strengths(strengths, mode, penalty_lambda)
         base = _RANGE_WEIGHT_FLOOR + (1.0 - _RANGE_WEIGHT_FLOOR) * s
         return base**exponent
 
@@ -1628,6 +2160,83 @@ def decide(
                     policy,
                 )
                 db_range_applied = True
+
+    # Equity condicionada por el rango del apostador en BOARD
+    # SENCILLO (corrección del cerebro común, 2026-12-18): el
+    # espejo de §13 en la variante de la fuga dominante, SOLO
+    # turn y river — en flop la fuerza hecha del apostador es
+    # poco informativa y la fuga medida no está ahí. Mismo
+    # estimador y mismas guardas que §13 (misma semilla, ESS
+    # mínimo, en «solos» el apostador es un socio y su rango no
+    # se condiciona); con un solo board la combinación de
+    # fuerzas es la de ese board para cualquier modo, así que
+    # se usa el modo por defecto. Con α = 0 no se corre nada:
+    # identidad bit a bit.
+    sb_range_conditioned: float | None = None
+    sb_range_ess: float | None = None
+    sb_range_applied = False
+    sb_range_bet_ratio: float | None = None
+    sb_range_ess_weight: float | None = None
+    if (
+        not double_board
+        and street in ("turn", "river")
+        and state.to_call > 0
+        and policy.sb_range_alpha > 0.0
+        and state.bettor_aggressive_actions is not None
+        and state.bettor_aggressive_actions >= 1
+        and state.num_opponents >= 1
+        and not lone_wolf  # en «solos» el apostador es un socio:
+        # su rango no se condiciona como el de un rival
+    ):
+        if policy.sb_range_bet_mult > 0.0:
+            sb_range_bet_ratio = _sb_range_bet_ratio(state)
+        sb_range_result = simulate_equity(
+            [hand],
+            board=boards[0],
+            num_simulations=num_simulations,
+            seed=seed,
+            unknown_opponents=state.num_opponents,
+            unknown_hand_size=len(hand),
+            bettor_weight_fn=_bettor_weight_fn(
+                policy.sb_range_alpha, state.bettor_aggressive_actions,
+                bet_mult=policy.sb_range_bet_mult,
+                bet_ratio=sb_range_bet_ratio or 0.0,
+                fine_blend=policy.sb_range_fine_blend,
+            ),
+        )
+        if (
+            sb_range_result.range_weighted is not None
+            and sb_range_result.range_ess is not None
+        ):
+            sb_range_ess = sb_range_result.range_ess
+            if sb_range_result.range_ess >= _RANGE_ESS_MIN:
+                sb_range_conditioned = (
+                    sb_range_result.range_weighted[0].equity
+                )
+                sb_range_applied = True
+                sb_range_ess_weight = 1.0
+            elif (
+                policy.sb_range_ess_blend > 0.0
+                and sb_range_result.range_ess > 0.0
+            ):
+                # Suavizado del acantilado ESS (candidata
+                # ``sb_range_ess_blend``, 2026-12-21): bajo el
+                # umbral, la ponderada no se tira entera — entra
+                # atenuada por δ·(ESS/8) sobre la uniforme de
+                # los MISMOS rollouts (``players[0]`` de esta
+                # misma llamada). Con δ = 0 esta rama no existe:
+                # identidad bit a bit.
+                sb_range_ess_weight = policy.sb_range_ess_blend * (
+                    sb_range_result.range_ess / _RANGE_ESS_MIN
+                )
+                _sb_uniform = sb_range_result.players[0].equity
+                _sb_weighted = (
+                    sb_range_result.range_weighted[0].equity
+                )
+                sb_range_conditioned = _sb_uniform + (
+                    sb_range_ess_weight * (_sb_weighted - _sb_uniform)
+                )
+                sb_range_applied = True
 
     # Lectura categórica del rango rival (2026-11-09, §16):
     # el componente v2 de CEREBRO_2. Mismo sobre que §13
@@ -2077,6 +2686,17 @@ def decide(
         and state.hero_last_action in ("bet", "raise", "check", "call", "post")
         and state.raises_since_hero_action >= 1
     )
+    # FRENO ANTE RESUBIDA en doble board (Cuadrilla C, 2026-12-08;
+    # docs/freno_db_holdem.md): el veredicto se computa tras las
+    # puertas de continuación (donde ya existen la equity de
+    # continuación, el grado de nuts por board y las pot odds) y
+    # vale None (no ata), "CAP" (prohibido resubir; igualar solo
+    # si el test de precio/proyecto pasa) o "FOLD" (fold forzado).
+    # Con la perilla maestra en False el veredicto queda en None
+    # siempre y ninguna pieza de abajo se mueve: identidad.
+    db_reraised_brake_verdict: str | None = None
+    db_reraised_brake_note = ""
+    db_reraised_brake_detail: dict | None = None
     if street == "preflop":
         raises_margin_shift = policy.raises_preflop_rel_margin_per_raise * extra_raises
         if hero_was_reraised:
@@ -2103,6 +2723,32 @@ def decide(
         if hero_was_reraised:
             raises_margin_shift += policy.reraised_postflop_margin
         still_to_act_shift = 0.0
+
+    # Freno ante resubida, regla 1 (recalcular contra rango
+    # fuerte): con el freno activo y la acción resubida sobre el
+    # héroe, la puerta de continuación se endurece un escalón
+    # más — en river, con 2+ subidas del rival en la calle, otro
+    # escalón encima. Se suma al desplazamiento de memoria para
+    # que la explicación lo declare junto; con el interruptor en
+    # False el desplazamiento es 0 y nada cambia. El tope duro
+    # sobre el RAISE y el permiso de CALL viven en su propia
+    # puerta más abajo (el margen no toca la puerta de raise).
+    brake_active = bool(policy.reraised_brake and hero_was_reraised)
+    brake_margin_shift = 0.0
+    if brake_active:
+        if street == "preflop":
+            brake_margin_shift = policy.reraised_brake_rel_margin
+        else:
+            brake_margin_shift = policy.reraised_brake_margin
+            if (
+                street == "river"
+                and state.raises_faced_street
+                >= policy.reraised_brake_river_min_raises
+            ):
+                brake_margin_shift += (
+                    policy.reraised_brake_river_extra_margin
+                )
+        raises_margin_shift += brake_margin_shift
 
     # Grado de nuts de la mano hecha: se CALCULA y se expone en la
     # explicación (postflop, board simple). Ninguna puerta lo usa en
@@ -2158,6 +2804,7 @@ def decide(
     )
 
     fair_share: float | None = None
+    preflop_cont_floor_applied = False
     relative_equity: float | None = None
     pot_odds_relative: float | None = None
     continue_threshold_relative: float | None = None
@@ -2170,6 +2817,28 @@ def decide(
     db_bomb_spr: float | None = None
     db_bomb_spr_applied = False
     db_bomb_spr_shift_applied = 0.0
+    # Candidata autopsia C2: si el desplazamiento de la puerta de
+    # raise postflop enfrentando apuesta aplicó en ESTA decisión
+    # y cuánto sumó (0.0 = no aplicó).
+    postflop_facing_raise_applied = False
+    postflop_facing_raise_shift_applied = 0.0
+    # Candidata turn PLO5 (re-análisis de ligas 2026-12-14): si el
+    # piso específico de turn subió el margen de continuación en
+    # ESTA decisión (False = no aplicó).
+    turn_call_floor_applied = False
+    # Candidata river DB: cuánto sumó el margen extra de river en
+    # doble board a la puerta de continuación en ESTA decisión
+    # (0.0 = no aplicó) y si la guarda de pago barato lo bloqueó
+    # (True = el spot era barato y el extra no se aplicó).
+    db_river_call_extra_applied = 0.0
+    db_river_call_guard_blocked = False
+    # Puerta de inversión alta (diagnóstico de equipo 2026-12-17):
+    # cuánto sumó el margen extra a la puerta de continuación en
+    # ESTA decisión (0.0 = no aplicó) y si la guarda de pago
+    # barato lo bloqueó (True = el spot era barato y el extra no
+    # se aplicó).
+    high_invest_call_extra_applied = 0.0
+    high_invest_call_guard_blocked = False
     if street == "preflop":
         n_players = state.num_opponents + 1
         fair_share = 1.0 / n_players
@@ -2196,13 +2865,136 @@ def decide(
         bet_min_equity = policy.preflop_raise_min_rel / n_players
         base_margin = policy.preflop_rel_margin
         margin = continue_threshold - pot_odds
+        # Piso de continuación preflop sin resubida (candidata 3):
+        # fuera del spot D6 (la previa agresiva del héroe en la
+        # calle con resubida encima — ese spot es del freno), la
+        # puerta relativa no baja del piso; topada en la puerta de
+        # raise para que el knob jamás degrade un RAISE a FOLD.
+        if (
+            policy.preflop_cont_margin_floor > 0.0
+            and state.to_call > 0
+            and not (
+                state.hero_last_action in ("bet", "raise")
+                and state.raises_since_hero_action >= 1
+            )
+        ):
+            floor_relative = (
+                pot_odds_relative
+                + policy.preflop_cont_margin_floor * n_players
+            )
+            floored = min(
+                max(continue_threshold_relative, floor_relative),
+                raise_threshold_relative,
+            )
+            if floored > continue_threshold_relative:
+                preflop_cont_floor_applied = True
+                continue_threshold_relative = floored
+                continue_threshold = (
+                    continue_threshold_relative / n_players
+                )
+                margin = continue_threshold - pot_odds
     else:
         base_margin = policy.safety_margin
         margin = base_margin + postflop_margin_shift + raises_margin_shift
+        if policy.cont_call_margin_floor > 0.0:
+            margin = max(margin, policy.cont_call_margin_floor)
+        # Piso específico de turn (re-análisis de ligas
+        # 2026-12-14, candidata 1): solo turn y solo enfrentando
+        # apuesta (un CALL); el check gratis, el flop, el river y
+        # la puerta de raise quedan intactos.
+        if (
+            policy.turn_call_margin_floor > 0.0
+            and street == "turn"
+            and state.to_call > 0
+        ):
+            floored_margin = max(margin, policy.turn_call_margin_floor)
+            if floored_margin > margin:
+                turn_call_floor_applied = True
+                margin = floored_margin
         continue_threshold = pot_odds + margin
         raise_threshold = max(
             pot_odds + policy.raise_edge, policy.raise_min_equity
         )
+        # MARGEN EXTRA DE RIVER EN DOBLE BOARD (candidata 2 del
+        # re-análisis de ligas 2026-12-14): solo doble board,
+        # solo river, solo enfrentando apuesta. La guarda de pago
+        # barato (doctrina del Ingeniero) exenta el spot si
+        # ``to_call`` ≤ el tope de ciegas o la cuota es mínima:
+        # ahí el extra NO se aplica y la decisión sigue su curso.
+        # Fuera de la guarda, el extra sube el margen — topado en
+        # la puerta de raise para que la perilla solo convierta
+        # CALL en FOLD, nunca RAISE en FOLD.
+        if (
+            policy.db_river_call_extra_margin > 0.0
+            and double_board
+            and street == "river"
+            and state.to_call > 0
+        ):
+            if (
+                state.to_call
+                <= policy.db_river_call_cheap_max_bb * state.big_blind
+                or pot_odds <= policy.db_river_call_cheap_max_pot_odds
+            ):
+                db_river_call_guard_blocked = True
+            else:
+                db_river_call_extra_applied = max(
+                    0.0,
+                    min(
+                        policy.db_river_call_extra_margin,
+                        raise_threshold - continue_threshold,
+                    ),
+                )
+                if db_river_call_extra_applied > 0.0:
+                    margin += db_river_call_extra_applied
+                    continue_threshold = pot_odds + margin
+        # PUERTA DE INVERSIÓN ALTA (diagnóstico de equipo
+        # 2026-12-17): postflop (esta rama ya es solo postflop),
+        # solo enfrentando apuesta, cuando el CALL cruzaría el
+        # umbral de inversión total de la mano. La inversión ya
+        # metida se deriva de ``total_invested_pct`` (fracción del
+        # stack con que el héroe EMPEZÓ la mano): stack inicial =
+        # hero_stack + ya metido ⇒ ya metido = pct/(1−pct) ×
+        # hero_stack. Sin el dato (None) o con pct ≥ 1 (sin stack
+        # vivo no hay call que endurecer) la perilla no actúa.
+        # Fuera de la guarda de pago barato, el extra sube el
+        # margen topado en la puerta de raise: solo convierte
+        # CALL en FOLD, nunca RAISE en FOLD.
+        if (
+            policy.high_invest_call_extra_margin > 0.0
+            and state.to_call > 0
+            and state.total_invested_pct is not None
+            and state.total_invested_pct < 1.0
+        ):
+            _pct = state.total_invested_pct
+            _invested_bb = (
+                _pct / (1.0 - _pct) * state.hero_stack / state.big_blind
+            )
+            _call_bb = (
+                min(state.to_call, state.hero_stack) / state.big_blind
+            )
+            if (
+                _invested_bb + _call_bb
+                > policy.high_invest_call_threshold_bb
+            ):
+                if (
+                    state.to_call
+                    <= policy.high_invest_call_cheap_max_bb
+                    * state.big_blind
+                    or pot_odds
+                    <= policy.high_invest_call_cheap_max_pot_odds
+                ):
+                    high_invest_call_guard_blocked = True
+                else:
+                    high_invest_call_extra_applied = max(
+                        0.0,
+                        min(
+                            policy.high_invest_call_extra_margin,
+                            raise_threshold - continue_threshold,
+                        ),
+                    )
+                    if high_invest_call_extra_applied > 0.0:
+                        margin += high_invest_call_extra_applied
+                        continue_threshold = pot_odds + margin
         # Punto 3 bomba (2026-11-12): con apuesta enfrente en
         # doble board, el SPR de compromiso es el stack del
         # héroe sobre el bote PREVIO a esa apuesta
@@ -2230,6 +3022,20 @@ def decide(
                     policy.db_bomb_spr_raise_shift
                 )
                 raise_threshold += policy.db_bomb_spr_raise_shift
+        # Candidata autopsia C2 (2026-12-14): la puerta de raise
+        # postflop enfrentando apuesta sube en el desplazamiento
+        # de la Policy; la subida marginal cae por el fall-through
+        # existente a la igualada. Solo postflop con apuesta
+        # enfrente; preflop y bet sin enfrentar quedan intactos.
+        if (
+            policy.postflop_facing_raise_shift != 0.0
+            and state.to_call > 0
+        ):
+            postflop_facing_raise_applied = True
+            postflop_facing_raise_shift_applied = (
+                policy.postflop_facing_raise_shift
+            )
+            raise_threshold += policy.postflop_facing_raise_shift
         bet_min_equity = policy.bet_min_equity
     # Ya no hay descuento por mesa pequeña: el tamaño de mesa entra
     # por la cuota justa (la propia referencia escala con los rivales).
@@ -2283,6 +3089,20 @@ def decide(
             1.0 - range_discount
         )
         continue_equity = db_read_continue_equity
+
+    # Board sencillo (corrección 2026-12-18): si la estimación
+    # condicionada por el rango del apostador aplicó en turn o
+    # river, ELLA es la base de la continuación, con el mismo
+    # descuento por rango encima — el espejo exacto de §13. Es
+    # mutuamente excluyente con §13/§16 por construcción (ellos
+    # exigen doble board; esta exige board sencillo), así que
+    # nunca compiten por ``continue_equity``.
+    sb_range_continue_equity: float | None = None
+    if sb_range_applied and sb_range_conditioned is not None:
+        sb_range_continue_equity = sb_range_conditioned * (
+            1.0 - range_discount
+        )
+        continue_equity = sb_range_continue_equity
 
     # Protección del socio como regla propia (§15, 2026-11-09):
     # la doctrina del Ingeniero medida SOLA, sin estrés que
@@ -2591,6 +3411,17 @@ def decide(
         "preflop_rel_floor": (
             policy.preflop_rel_floor if street == "preflop" else None
         ),
+        # Piso de continuación preflop sin resubida (candidata 3 de
+        # la auditoría 2026-12-13): el knob de la Policy y si en
+        # ESTA decisión el piso efectivamente subió la puerta.
+        "preflop_cont_margin_floor": (
+            policy.preflop_cont_margin_floor
+            if street == "preflop"
+            else None
+        ),
+        "preflop_cont_floor_applied": (
+            preflop_cont_floor_applied if street == "preflop" else None
+        ),
         # Ajuste por posición aplicado en ESTA decisión (0.0 = ninguno).
         # Preflop desplaza margen y piso de la puerta relativa;
         # postflop, solo el margen de continuación.
@@ -2687,6 +3518,65 @@ def decide(
         "db_bomb_spr": db_bomb_spr,
         "db_bomb_spr_applied": db_bomb_spr_applied,
         "db_bomb_spr_shift_applied": db_bomb_spr_shift_applied,
+        # Candidata autopsia C2 (2026-12-14): el desplazamiento de
+        # la Policy y si en ESTA decisión subió la puerta de raise
+        # postflop enfrentando apuesta (None preflop).
+        "postflop_facing_raise_shift": (
+            policy.postflop_facing_raise_shift
+            if street != "preflop"
+            else None
+        ),
+        "postflop_facing_raise_applied": (
+            postflop_facing_raise_applied if street != "preflop" else None
+        ),
+        "postflop_facing_raise_shift_applied": (
+            postflop_facing_raise_shift_applied
+            if street != "preflop"
+            else None
+        ),
+        # Candidata turn PLO5 (re-análisis de ligas 2026-12-14):
+        # el piso específico de turn de la Policy y si en ESTA
+        # decisión subió el margen de continuación (None fuera
+        # de turn; el ``margin_applied`` ya lo incluye).
+        "turn_call_margin_floor": (
+            policy.turn_call_margin_floor if street == "turn" else None
+        ),
+        "turn_call_floor_applied": (
+            turn_call_floor_applied if street == "turn" else None
+        ),
+        # Candidata river DB (2026-12-14): el margen extra de la
+        # Policy, cuánto sumó en ESTA decisión a la puerta de
+        # continuación (0.0 = no aplicó; el ``margin_applied`` ya
+        # lo incluye) y si la guarda de pago barato lo bloqueó
+        # (None preflop, como la candidata C2).
+        "db_river_call_extra_margin": (
+            policy.db_river_call_extra_margin
+            if street != "preflop"
+            else None
+        ),
+        "db_river_call_extra_applied": (
+            db_river_call_extra_applied if street != "preflop" else None
+        ),
+        "db_river_call_guard_blocked": (
+            db_river_call_guard_blocked if street != "preflop" else None
+        ),
+        # Puerta de inversión alta (diagnóstico de equipo
+        # 2026-12-17): el margen extra de la Policy, cuánto sumó
+        # en ESTA decisión a la puerta de continuación (0.0 = no
+        # aplicó; el ``margin_applied`` ya lo incluye) y si la
+        # guarda de pago barato lo bloqueó (None preflop, como la
+        # candidata de river DB).
+        "high_invest_call_extra_margin": (
+            policy.high_invest_call_extra_margin
+            if street != "preflop"
+            else None
+        ),
+        "high_invest_call_extra_applied": (
+            high_invest_call_extra_applied if street != "preflop" else None
+        ),
+        "high_invest_call_guard_blocked": (
+            high_invest_call_guard_blocked if street != "preflop" else None
+        ),
         # Candidata §10 (2026-11-08): el estrés del board fuerte de
         # la Policy, el disparador que lo activó en esta decisión
         # (None = no disparó), el board estresado (1|2), la fracción
@@ -2718,6 +3608,37 @@ def decide(
         "db_range_conditioned_combined": db_range_conditioned_combined,
         "db_range_ess": db_range_ess,
         "db_range_applied": db_range_applied,
+        # Equity condicionada por el rango del apostador en
+        # BOARD SENCILLO (corrección del cerebro común,
+        # 2026-12-18): el α de la Policy, el conteo de acciones
+        # agresivas del apostador que traía el estado (None = no
+        # plomeado), la equity ponderada cruda del héroe (None =
+        # no aplicó: apagada, fuera de turn/river, sin conteo o
+        # ESS insuficiente — ``sb_range_ess`` lo distingue), la
+        # equity de continuación resultante tras el descuento
+        # por rango y si la continuación se juzgó con ella.
+        "sb_range_alpha": policy.sb_range_alpha,
+        "sb_range_bettor_actions": state.bettor_aggressive_actions,
+        "sb_range_conditioned_equity": sb_range_conditioned,
+        "sb_range_continue_equity": sb_range_continue_equity,
+        "sb_range_ess": sb_range_ess,
+        "sb_range_applied": sb_range_applied,
+        # Escalado por tamaño de la apuesta actual (2026-12-19):
+        # el β de la Policy y la razón apuesta/bote previo
+        # derivada del estado (None = β en 0 o la candidata no
+        # disparó: el exponente fue exactamente α·A).
+        "sb_range_bet_mult": policy.sb_range_bet_mult,
+        "sb_range_bet_ratio": sb_range_bet_ratio,
+        # Resolución dentro de clase de la fuerza (2026-12-20):
+        # el γ de la Policy (0.0 = la fuerza fue la de clase de
+        # siempre en este spot).
+        "sb_range_fine_blend": policy.sb_range_fine_blend,
+        # Suavizado del acantilado ESS (2026-12-21): el δ de
+        # la Policy y el peso λ con el que la ponderada entró
+        # atenuada cuando el ESS cayó bajo el umbral (1.0 =
+        # entró entera, ESS ≥ 8; None = no aplicó).
+        "sb_range_ess_blend": policy.sb_range_ess_blend,
+        "sb_range_ess_weight": sb_range_ess_weight,
         # Protección del socio como regla propia (§15,
         # 2026-11-09): el κ de la Policy, si la regla aplicó
         # (la continuación se juzgó con la penalización
@@ -2909,6 +3830,31 @@ def decide(
                 f"{policy.db_range_alpha}): {db_range_continue_equity:.3f} "
                 f"en vez de la uniforme {adjusted * (1.0 - range_discount):.3f}"
             )
+        sb_range_note = ""
+        if sb_range_applied and sb_range_continue_equity is not None:
+            _bet_note = (
+                f", tamaño de la apuesta actual r "
+                f"{sb_range_bet_ratio:.2f} con β "
+                f"{policy.sb_range_bet_mult}"
+                if sb_range_bet_ratio is not None else ""
+            )
+            _ess_note = (
+                f", ESS {sb_range_ess:.1f} < "
+                f"{_RANGE_ESS_MIN:.0f}: ponderada atenuada con "
+                f"peso {sb_range_ess_weight:.2f} (δ "
+                f"{policy.sb_range_ess_blend})"
+                if sb_range_ess_weight is not None
+                and sb_range_ess_weight < 1.0 else ""
+            )
+            sb_range_note = (
+                f"; equity de continuación condicionada por el "
+                f"rango del apostador en board sencillo "
+                f"({state.bettor_aggressive_actions} acción(es) "
+                f"agresiva(s) en la mano, α "
+                f"{policy.sb_range_alpha}{_bet_note}{_ess_note}): "
+                f"{sb_range_continue_equity:.3f} "
+                f"en vez de la uniforme {adjusted * (1.0 - range_discount):.3f}"
+            )
         db_read_note = ""
         if db_read_applied and db_read_posterior_top is not None:
             _accion = "resubida" if db_read_is_raise else "apuesta"
@@ -2951,8 +3897,8 @@ def decide(
             f"{reason} [Perfil {profile_label}; calle {street}; margen "
             f"aplicado {margin:.2f}{reference_note}{position_note}"
             f"{memory_note}{still_note}{invested_note}{nut_note}"
-            f"{db_nut_note}{db_range_note}{db_read_note}"
-            f"{db_ceiling_note}{lone_wolf_note}.]"
+            f"{db_nut_note}{db_range_note}{sb_range_note}{db_read_note}"
+            f"{db_ceiling_note}{db_reraised_brake_note}{lone_wolf_note}.]"
         )
         return Decision(action=action, amount=float(amount), explanation=explanation)
 
@@ -3063,7 +4009,7 @@ def decide(
                     f"proyecto en vez de regalar la carta.",
                 )
         if adjusted >= bet_min_equity and limits.can_raise:
-            fraction = _sizing_fraction(adjusted, policy)
+            fraction = _sizing_fraction_calle(adjusted, policy, street)
             # Candidatas de tamaño con las nuts / de inducción
             # (ronda de tamaños): sustituyen la fracción de la
             # escalera SOLO en su spot; precedencia INDUCCIÓN →
@@ -3150,7 +4096,422 @@ def decide(
         team_continue_equity is not None
         and team_continue_equity >= continue_threshold_eff
     )
+
+    # FRENO ANTE RESUBIDA (orden del Ingeniero 2026-12-08;
+    # docs/freno_resubida.md): la puerta propia de la regla,
+    # ANTES de cualquier salida de esta sección. Solo vive si el
+    # interruptor de la Policy está activo y la acción le volvió
+    # resubida al héroe (``brake_active`` ya trae ``to_call`` > 0
+    # vía ``hero_was_reraised``). Con las nuts la decisión sigue
+    # el flujo de siempre (la resubida por valor queda libre);
+    # sin la mejor mano: resubida all-in del rival = FOLD, RAISE
+    # prohibido, y el CALL solo pasa como pago para ver la carta
+    # (proyecto real y precio barato) tras la puerta de
+    # continuación endurecida por la regla 1. El freno solo
+    # recorta: jamás convierte un FOLD en CALL ni un CALL en
+    # RAISE.
+    if brake_active and not (
+        double_board and street != "preflop" and policy.db_reraised_brake
+    ):
+        # TERRITORIO (composición del paquete 2026-12-08): en
+        # doble board postflop, si el freno DB de la Cuadrilla C
+        # está armado (``db_reraised_brake``) manda él — sus
+        # veredictos por board son el diseño especializado — y
+        # este bloque se retira para no aplicar dos frenos al
+        # mismo spot. Si el freno DB NO está armado, este bloque
+        # gobierna también el doble board, con la semántica con
+        # la que la Cuadrilla A lo verificó (nuts en algún board
+        # = libre). El freno DB no cubre preflop: ahí este
+        # bloque manda siempre. El desplazamiento de margen de
+        # la regla 1 (arriba) sí aplica donde esta perilla esté
+        # armada: solo endurece la puerta de continuación.
+        if double_board:
+            brake_nut_grade: object = [
+                info.grade if info is not None else None
+                for info in (db_nut_infos or ())
+            ]
+            brake_has_nuts = any(
+                info is not None and info.grade == "NUTS"
+                for info in (db_nut_infos or ())
+            )
+        elif nut_info is not None:
+            brake_nut_grade = nut_info.grade
+            brake_has_nuts = nut_info.grade == "NUTS"
+        else:
+            # Preflop no hay board ni grado: ninguna mano «trae
+            # lo mejor» en el sentido de la regla.
+            brake_nut_grade = None
+            brake_has_nuts = False
+        brake_strong_outs: int | None = None
+        if street in ("flop", "turn"):
+            if double_board:
+                brake_strong_outs = max(
+                    classify_hand(
+                        hand, board, list(other) + list(partners_flat)
+                    ).strong_outs
+                    for board, other in (
+                        (boards[0], boards[1]),
+                        (boards[1], boards[0]),
+                    )
+                )
+            else:
+                brake_strong_outs = classify_hand(
+                    hand, boards[0], partners_flat
+                ).strong_outs
+        brake_cheap_pot = (
+            pot_odds <= policy.reraised_brake_max_call_pot_frac
+        )
+        brake_cheap_stack = (
+            state.to_call
+            <= policy.reraised_brake_max_call_stack_frac
+            * state.hero_stack
+        )
+        brake_draw_ok = bool(
+            brake_strong_outs is not None
+            and brake_strong_outs >= policy.reraised_brake_min_strong_outs
+        )
+        brake_gate_ok = continue_ok or team_gate_ok
+        brake_call_ok = bool(
+            brake_gate_ok
+            and brake_cheap_pot
+            and brake_cheap_stack
+            and (street == "preflop" or brake_draw_ok)
+        )
+        explanation["reraised_brake"] = {
+            "fired": True,
+            "has_nuts": brake_has_nuts,
+            "nut_grade": brake_nut_grade,
+            "strong_outs": brake_strong_outs,
+            "pot_frac": pot_odds,
+            "cheap_pot": brake_cheap_pot,
+            "cheap_stack": brake_cheap_stack,
+            "draw_ok": brake_draw_ok,
+            "margin_shift": brake_margin_shift,
+        }
+        if isinstance(brake_nut_grade, list):
+            brake_grade_txt = "por board " + "/".join(
+                str(g) for g in brake_nut_grade
+            )
+        elif brake_nut_grade is None:
+            brake_grade_txt = "ninguno (preflop: no hay board)"
+        else:
+            brake_grade_txt = str(brake_nut_grade)
+        if not brake_has_nuts:
+            if state.to_call >= state.hero_stack:
+                explanation["reraised_brake"]["verdict"] = "fold_allin"
+                return finish(
+                    Action.FOLD,
+                    0.0,
+                    f"Freno ante resubida: el rival resubió hasta "
+                    f"cubrir al héroe (por igualar "
+                    f"{state.to_call:.0f} >= stack "
+                    f"{state.hero_stack:.0f}) y el héroe no trae "
+                    f"las nuts de este board (grado "
+                    f"{brake_grade_txt}): fold. Sin la mejor mano "
+                    f"no se paga una resubida all-in.",
+                )
+            if brake_call_ok:
+                explanation["reraised_brake"]["verdict"] = "call"
+                if street == "preflop":
+                    brake_call_reason = (
+                        f"precio barato (pot odds {pot_odds:.3f} "
+                        f"<= {policy.reraised_brake_max_call_pot_frac:.2f} "
+                        f"y por igualar {state.to_call:.0f} <= el "
+                        f"{policy.reraised_brake_max_call_stack_frac:.0%} "
+                        f"del stack)"
+                    )
+                else:
+                    brake_call_reason = (
+                        f"proyecto real de {brake_strong_outs} outs "
+                        f"(>= {policy.reraised_brake_min_strong_outs}) "
+                        f"y precio barato (pot odds {pot_odds:.3f} "
+                        f"<= {policy.reraised_brake_max_call_pot_frac:.2f} "
+                        f"y por igualar {state.to_call:.0f} <= el "
+                        f"{policy.reraised_brake_max_call_stack_frac:.0%} "
+                        f"del stack)"
+                    )
+                return finish(
+                    Action.CALL,
+                    call_amount,
+                    f"Freno ante resubida: le resubieron y no trae "
+                    f"la mejor mano (grado {brake_grade_txt}), así "
+                    f"que resubir queda prohibido; se paga solo "
+                    f"para ver la carta: {brake_call_reason}, y la "
+                    f"equity de continuación "
+                    f"{continue_equity:.3f} cubre la puerta "
+                    f"endurecida {continue_threshold_eff:.3f}.",
+                )
+            brake_fold_reasons: list[str] = []
+            if street == "river":
+                brake_fold_reasons.append(
+                    "en river no hay carta que ver"
+                )
+            elif street != "preflop" and not brake_draw_ok:
+                brake_fold_reasons.append(
+                    f"no hay proyecto real (outs "
+                    f"{brake_strong_outs} < "
+                    f"{policy.reraised_brake_min_strong_outs})"
+                )
+            if not brake_cheap_pot:
+                brake_fold_reasons.append(
+                    f"el precio no es barato (pot odds "
+                    f"{pot_odds:.3f} > "
+                    f"{policy.reraised_brake_max_call_pot_frac:.2f})"
+                )
+            if not brake_cheap_stack:
+                brake_fold_reasons.append(
+                    f"por igualar {state.to_call:.0f} supera el "
+                    f"{policy.reraised_brake_max_call_stack_frac:.0%} "
+                    f"del stack {state.hero_stack:.0f}"
+                )
+            if not brake_gate_ok:
+                brake_fold_reasons.append(
+                    f"la equity de continuación "
+                    f"{continue_equity:.3f} no cubre la puerta "
+                    f"endurecida {continue_threshold_eff:.3f}"
+                )
+            explanation["reraised_brake"]["verdict"] = "fold"
+            return finish(
+                Action.FOLD,
+                0.0,
+                f"Freno ante resubida: le resubieron y no trae "
+                f"las nuts (grado {brake_grade_txt}): resubir "
+                f"queda prohibido y no se paga porque "
+                + "; ".join(brake_fold_reasons)
+                + ".",
+            )
+        explanation["reraised_brake"]["verdict"] = "nuts_libre"
+
+    # FRENO ANTE RESUBIDA en doble board (Cuadrilla C, 2026-12-08;
+    # docs/freno_db_holdem.md): veredicto del tope duro del §4 del
+    # informe, adaptado a dos boards. Solo con la perilla armada,
+    # solo doble board postflop y solo si la acción le volvió
+    # resubida al héroe; en cualquier otro caso el veredicto es
+    # None y las puertas de abajo son las de siempre, bit a bit.
+    if (
+        policy.db_reraised_brake
+        and double_board
+        and street != "preflop"
+        and hero_was_reraised
+        and db_nut_infos is not None
+        and all(info is not None for info in db_nut_infos)
+    ):
+        brake_grades = [info.grade for info in db_nut_infos]
+        brake_best = sum(1 for g in brake_grades if g == "NUTS")
+        brake_equity = continue_equity * (
+            1.0 - policy.db_reraised_brake_range_discount
+        )
+        brake_price_ok = brake_equity >= pot_odds
+        brake_all_in = state.to_call >= state.hero_stack
+        brake_cheap = (
+            pot_odds <= policy.db_reraised_brake_max_call_pot_frac
+            and state.to_call
+            <= policy.db_reraised_brake_max_call_stack_frac * state.hero_stack
+        )
+        brake_outs: int | None = None
+        if street in ("flop", "turn"):
+            brake_outs = max(
+                classify_hand(
+                    hand,
+                    boards[idx],
+                    dead_cards=(
+                        list(boards[1 - idx]) + list(partners_flat)
+                    ),
+                ).strong_outs
+                for idx in range(2)
+            )
+        brake_draw_ok = (
+            brake_outs is not None
+            and brake_outs >= policy.db_reraised_brake_min_strong_outs
+        )
+        if brake_best == 2:
+            # La mejor mano en AMBOS boards (scoop asegurado):
+            # el freno no ata; la decisión es la de las puertas.
+            db_reraised_brake_verdict = None
+        elif brake_all_in:
+            # All-in rival: fold salvo traer lo mejor en algún
+            # board — con medio bote asegurado, igualar se juzga
+            # por el precio sobre la equity combinada.
+            db_reraised_brake_verdict = (
+                "CAP" if (brake_best >= 1 and brake_price_ok) else "FOLD"
+            )
+        elif brake_best == 1:
+            # Medio bote asegurado con las nuts de un board. La
+            # resubida solo se permite si el OTRO board no va
+            # donado (su equity cubre la cuota justa); si va
+            # donado, el tope es igualar a precio justo.
+            brake_other_idx = (
+                0 if brake_grades[0] != "NUTS" else 1
+            )
+            brake_other_eq = (
+                hero.equity_board1
+                if brake_other_idx == 0
+                else hero.equity_board2
+            )
+            brake_fair = 1.0 / (state.num_opponents + 1)
+            if brake_other_eq >= brake_fair:
+                db_reraised_brake_verdict = None
+            else:
+                db_reraised_brake_verdict = "CAP" if brake_price_ok else "FOLD"
+        elif street == "river":
+            # Sin la mejor mano en ningún board y sin carta que
+            # ver: el §4 no deja nada que pagar.
+            db_reraised_brake_verdict = "FOLD"
+        else:
+            # Flop/turn sin la mejor mano: igualar SOLO para ver
+            # la carta — proyecto real y precio barato — y la
+            # equity recalculada debe cubrir el precio.
+            db_reraised_brake_verdict = (
+                "CAP"
+                if (brake_draw_ok and brake_cheap and brake_price_ok)
+                else "FOLD"
+            )
+        if db_reraised_brake_verdict is not None:
+            db_reraised_brake_detail = {
+                "grades": brake_grades,
+                "best_boards": brake_best,
+                "verdict": db_reraised_brake_verdict,
+                "brake_equity": brake_equity,
+                "strong_outs": brake_outs,
+                "all_in_faced": brake_all_in,
+            }
+            explanation["db_reraised_brake"] = db_reraised_brake_detail
+            db_reraised_brake_note = (
+                f"; FRENO DB ante resubida: grados por board "
+                f"{brake_grades}, veredicto {db_reraised_brake_verdict} "
+                f"(equity del freno {brake_equity:.3f} contra "
+                f"precio {pot_odds:.3f}"
+                + (
+                    f", outs fuertes {brake_outs}"
+                    if brake_outs is not None
+                    else ""
+                )
+                + ")"
+            )
+    # PUERTA DE SHOWDOWN en doble board (candidata 2 de la
+    # auditoría de fugas 2026-12-13): con la perilla armada, en
+    # turn/river enfrentando apuesta, si la equity del board débil
+    # cae bajo el piso (múltiplo de la cuota justa), FOLD directo —
+    # manda sobre la puerta de continuación, la de equipo y el
+    # veredicto CAP del freno DB (que solo prohíbe resubir): pagar
+    # para llegar a un showdown donde un board va donado es justo
+    # la fuga medida. Con la perilla en False este bloque ni se
+    # evalúa: identidad bit a bit.
+    if policy.db_showdown_gate and double_board and street in ("turn", "river"):
+        gate_weak_equity = min(hero.equity_board1, hero.equity_board2)
+        gate_fair_share = 1.0 / (state.num_opponents + 1)
+        gate_floor = policy.db_showdown_gate_weak_floor_mult * gate_fair_share
+        gate_cheap_blocked = False
+        if (
+            gate_weak_equity < gate_floor
+            and policy.db_showdown_gate_cheap_river_guard
+            and street == "river"
+            and state.to_call > 0
+            and (
+                state.to_call
+                <= policy.db_showdown_gate_cheap_max_bb * state.big_blind
+                or pot_odds <= policy.db_showdown_gate_cheap_max_pot_odds
+            )
+        ):
+            # Guarda de pago barato en river: el precio manda —
+            # la equity necesaria para que pagar sea correcto es
+            # mínima y la puerta no foldea este spot. Se anota en
+            # la explicación (fired=False) y la decisión sigue su
+            # curso normal, como si la puerta no existiera aquí.
+            gate_cheap_blocked = True
+            explanation["db_showdown_gate"] = {
+                "fired": False,
+                "blocked_by_cheap_river_guard": True,
+                "weak_board_equity": gate_weak_equity,
+                "floor": gate_floor,
+                "fair_share": gate_fair_share,
+                "floor_mult": policy.db_showdown_gate_weak_floor_mult,
+                "street": street,
+                "to_call": state.to_call,
+                "pot_odds": pot_odds,
+                "cheap_max_bb": policy.db_showdown_gate_cheap_max_bb,
+                "cheap_max_pot_odds": policy.db_showdown_gate_cheap_max_pot_odds,
+            }
+        if gate_weak_equity < gate_floor and not gate_cheap_blocked:
+            explanation["db_showdown_gate"] = {
+                "fired": True,
+                "weak_board_equity": gate_weak_equity,
+                "floor": gate_floor,
+                "fair_share": gate_fair_share,
+                "floor_mult": policy.db_showdown_gate_weak_floor_mult,
+                "street": street,
+            }
+            return finish(
+                Action.FOLD,
+                0.0,
+                f"Fold por la PUERTA DE SHOWDOWN de doble board: "
+                f"en {street} la equity de su board débil "
+                f"{gate_weak_equity:.3f} cae bajo el piso "
+                f"{gate_floor:.3f} ({policy.db_showdown_gate_weak_floor_mult:.2f} "
+                f"× cuota justa {gate_fair_share:.3f}): no se paga "
+                f"por llegar a un showdown con un board donado.",
+            )
+    if db_reraised_brake_verdict == "FOLD":
+        return finish(
+            Action.FOLD,
+            0.0,
+            f"Fold por el FRENO de doble board ante resubida: la "
+            f"acción le volvió resubida y no trae las nuts en "
+            f"ningún board que lo cubra (grados "
+            f"{db_reraised_brake_detail['grades'] if db_reraised_brake_detail else '?'}); "
+            f"sin la mejor mano no se resube y solo se paga con "
+            f"proyecto real a precio barato — este spot no lo "
+            f"cumple (equity del freno "
+            f"{db_reraised_brake_detail['brake_equity']:.3f} contra precio "
+            f"{pot_odds:.3f}).",
+        )
     if not continue_ok and not team_gate_ok:
+        # RESCATE DE LA CIEGA CHICA BARATA (Cuadrilla F1,
+        # 2026-12-08; docs/fuga_sb_preflop.md): la decisión ya
+        # es FOLD por las puertas de siempre — en los spots del
+        # corte D la tumba el piso relativo, que no mira el
+        # precio — y el informe midió que ahí se tiran fichas:
+        # SB preflop, board sencillo, igualar <= el tope de
+        # ciegas de la perilla y equity ajustada por encima de
+        # las pot odds + el borde ⇒ CALL. Es la corrección
+        # literal del informe («si to_call <= 1 BB y equity >
+        # pot_odds + 0.10, no foldear») detrás de su
+        # interruptor; con el interruptor en False ni se evalúa
+        # y el fold de abajo es el de siempre. Doble board
+        # excluido por declaración (ver la Policy).
+        if (
+            policy.preflop_sb_cheap_complete
+            and street == "preflop"
+            and not double_board
+            and position == "SB"
+            and 0.0 < state.to_call
+            <= policy.preflop_sb_cheap_complete_max_bb * state.big_blind
+            and adjusted
+            > pot_odds + policy.preflop_sb_cheap_complete_min_edge
+        ):
+            explanation["preflop_sb_cheap_complete"] = {
+                "fired": True,
+                "equity": adjusted,
+                "pot_odds": pot_odds,
+                "to_call": state.to_call,
+                "big_blind": state.big_blind,
+                "max_bb": policy.preflop_sb_cheap_complete_max_bb,
+                "min_edge": policy.preflop_sb_cheap_complete_min_edge,
+            }
+            return finish(
+                Action.CALL,
+                call_amount,
+                f"Call por el rescate de la ciega chica barata "
+                f"(F1): la SB foldeaba por las puertas de "
+                f"siempre (equity ajustada {adjusted:.3f} bajo "
+                f"el umbral {continue_threshold_eff:.3f}), pero "
+                f"igualar cuesta {state.to_call:.0f} <= "
+                f"{policy.preflop_sb_cheap_complete_max_bb:.1f} "
+                f"ciegas grandes y su equity {adjusted:.3f} "
+                f"supera las pot odds {pot_odds:.3f} + el borde "
+                f"{policy.preflop_sb_cheap_complete_min_edge:.2f}: "
+                f"a este precio no se foldea la ciega.",
+            )
         # §19.2, componente 4 — CHECK-RAISE COMO ALTERNATIVA
         # al fold (variante medida, no asumida): la decisión
         # sería FOLD aun tras la recalibración, el tamaño y
@@ -3163,6 +4524,7 @@ def decide(
         # topes pot-limit de siempre).
         if (
             policy.db_f1_checkraise
+            and db_reraised_brake_verdict is None
             and double_board
             and street in ("flop", "turn")
             and limits.can_raise
@@ -3259,7 +4621,12 @@ def decide(
             + ".",
         )
 
-    if continue_ok and adjusted >= raise_threshold and limits.can_raise:
+    if (
+        continue_ok
+        and adjusted >= raise_threshold
+        and limits.can_raise
+        and db_reraised_brake_verdict is None
+    ):
         # NO-EXPULSIÓN (equipo): con el compañero activo, una subida
         # apenas por encima del umbral le pone precio a SU
         # continuación; si la equity propia no supera el umbral por
@@ -3282,7 +4649,7 @@ def decide(
                 f"{invite_partner_equity if invite_partner_equity is not None else 0.0:.3f}); "
                 f"se iguala para no ponerle precio a su continuación.",
             )
-        fraction = _sizing_fraction(adjusted, policy)
+        fraction = _sizing_fraction_calle(adjusted, policy, street)
         # ESCALADA (equipo): idéntica a la de la apuesta por valor.
         if (
             policy.team_escalation_min_combined is not None
@@ -3327,6 +4694,7 @@ def decide(
     # mide tal cual en el banco.
     if (
         policy.team_sandwich_min_combined is not None
+        and db_reraised_brake_verdict is None
         and not double_board
         and partner_active
         and team_combined is not None
@@ -3393,6 +4761,7 @@ def decide(
     # and botslastaction = check and havenuts → raisepot`.
     if (
         checkraise_spot
+        and db_reraised_brake_verdict is None
         and policy.checkraise_fraction is not None
         and state.hero_last_action == "check"
         and limits.can_raise

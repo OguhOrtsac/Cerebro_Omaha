@@ -1450,6 +1450,15 @@ class CcTranslator:
         self.hand_active = False
         self.hand_id = None
         self.hand_id_candidates = {}
+        # Guarda de época en origen (caza de la desincronización
+        # de jugador3, 2026-12-08): mayor nº de mano (3er segmento
+        # del gameid) ya ABIERTO en esta sala por este traductor.
+        # Un hand_start por debajo de él es una mano pasada que un
+        # candidato rancio intenta reabrir (en vivo el receptor lo
+        # rechazó MANO_RETROCEDIDA con la 712-9, ~300 manos vieja,
+        # tras un cambio de mesa de torneo): aquí no se emite.
+        # Se reinicia al cambiar de sala (_reset_mesa).
+        self._seq_max_mano_sala = None
         self.pending_hand_kind = None
         self.pending_hero_cards = None      # lista de int (sin traducir)
         # Foto de la mano para el snapshot de promoción a doble
@@ -3035,6 +3044,27 @@ class CcTranslator:
             return None
         return _code_int(partes[1]) if partes[1].isdigit() else None
 
+    @staticmethod
+    def _seq_de_gameid(gameid):
+        """Nº de mano (3er segmento) de un gameid de torneo/cash
+        ("261208193841-15292668-0000712-9" -> 712), o None si el
+        gameid no tiene esa forma. El 3er segmento es el contador
+        GLOBAL de manos de la sala (verificado contra la base de
+        manos reales 2026-12-08: sin duplicados entre mesas
+        físicas de la misma sala y continuo a través de los
+        cambios de mesa del mismo jugador): un seq menor que el
+        de una mano ya abierta en la sala es una mano PASADA,
+        nunca la mano en vivo. Lo usan la monotonicidad de los
+        candidatos a hand_id y la guarda de época en origen
+        (ver _start_hand y docs/desincronizacion_jugador3_
+        2026-12-08.md)."""
+        if not isinstance(gameid, str):
+            return None
+        partes = gameid.split("-")
+        if len(partes) < 3:
+            return None
+        return _code_int(partes[2]) if partes[2].isdigit() else None
+
     def _roomid_de_gameids(self, gameids):
         """roomid común a una lista de gameids (historial), o None
         si la lista está vacía o sus gameids no coinciden en un
@@ -3550,6 +3580,7 @@ class CcTranslator:
         self.hand_active = False
         self.hand_id = None
         self.hand_id_candidates = {}
+        self._seq_max_mano_sala = None
         self.pending_hand_kind = None
         self.pending_hero_cards = None
         self._button = None
@@ -4012,6 +4043,17 @@ class CcTranslator:
                 return value
         return None
 
+    def _fuente_candidato(self, hand_id):
+        """Qué candidato trajo este hand_id («dealer», «table» o
+        «hands_info»), o «?» si ya no está en el dict. Es la
+        procedencia que faltó en vivo el 2026-12-08: ningún
+        registro decía de dónde había salido el gameid rancio
+        712-9 que el traductor de jugador3 intentó abrir."""
+        for key in ("dealer", "table", "hands_info"):
+            if self.hand_id_candidates.get(key) == hand_id:
+                return key
+        return "?"
+
     def _start_hand(self, record):
         """Emite hand_start desde DealerInfoRSP (o lo deja pendiente)."""
         if not self.snapshot_sent:
@@ -4023,6 +4065,51 @@ class CcTranslator:
             self._skip(record, "hand_start sin hand_id: ni "
                        "DealerInfoRSP.gameid ni TableStatus.gameid ni "
                        "HandsInfo.id (candidato no confirmado)")
+            return
+        # Guarda de época EN ORIGEN (caza de la desincronización
+        # de jugador3, vivo 2026-12-08 mesa 24): tras un cambio de
+        # mesa de torneo su traductor emitió un hand_start con el
+        # gameid de una mano ~300 manos vieja (712-9) que un
+        # candidato rancio (historial) aún guardaba; el receptor
+        # lo rechazó MANO_RETROCEDIDA, pero la emisión en sí ya es
+        # el síntoma: un candidato nunca debe poder reabrir una
+        # mano pasada. Si el gameid elegido es de ESTA sala y su
+        # nº de mano es menor que el de una mano ya abierta aquí,
+        # no se emite: se registra el descarte con la procedencia
+        # completa (qué candidato lo trajo) y se espera al tráfico
+        # vivo (DealerInfoRSP/TableStatus de la mano real).
+        seq_elegido = self._seq_de_gameid(hand_id)
+        sala_elegida = self._roomid_de_gameid(hand_id)
+        if seq_elegido is not None and sala_elegida is not None \
+                and self._seq_max_mano_sala is not None \
+                and seq_elegido < self._seq_max_mano_sala \
+                and sala_elegida == self._roomid_confirmado():
+            self._log_once(
+                "hand_start_retrocedido_%s" % hand_id,
+                "CC ingest: hand_start RETROCEDIDO en origen de %s: "
+                "%s (seq %s < %s ya abierto en la sala %s); "
+                "candidatos: %s — no se emite"
+                % (self.device_id, hand_id, seq_elegido,
+                   self._seq_max_mano_sala, sala_elegida,
+                   dict(self.hand_id_candidates)))
+            self._register_untranslated({
+                "packet_id": record.packet_id_short,
+                "direction": record.direction,
+                "line_no": record.line_no,
+                "reason": "hand_start retrocedido en origen: %s "
+                          "(seq %s < %s ya abierto); candidato "
+                          "ganador «%s», candidatos %s"
+                          % (hand_id, seq_elegido,
+                             self._seq_max_mano_sala,
+                             self._fuente_candidato(hand_id),
+                             dict(self.hand_id_candidates))})
+            self._incidente(
+                "MANO_RETROCEDIDA_EN_ORIGEN",
+                "hand_start no emitido: %s es una mano pasada "
+                "(seq %s < %s ya abierto en la sala); candidato "
+                "ganador «%s»"
+                % (hand_id, seq_elegido, self._seq_max_mano_sala,
+                   self._fuente_candidato(hand_id)))
             return
         if self.hand_active:
             if hand_id == self.hand_id:
@@ -4099,6 +4186,24 @@ class CcTranslator:
             return
         self.hand_active = True
         self.hand_id = hand_id
+        # Procedencia del hand_start (instrumentación de la caza
+        # 2026-12-08): una línea por mano con el candidato ganador
+        # y el dict completo — la próxima vez que un hand_id
+        # rancio llegue hasta aquí, el journal dirá de dónde
+        # salió sin reconstruir paquetes. Y la guarda de época
+        # aprende el seq de la mano recién abierta.
+        self._log_once(
+            "hand_start_%s" % hand_id,
+            "CC ingest: hand_start %s de %s desde el candidato "
+            "«%s» (candidatos: %s)"
+            % (hand_id, self.device_id,
+               self._fuente_candidato(hand_id),
+               dict(self.hand_id_candidates)))
+        if seq_elegido is not None and sala_elegida is not None \
+                and sala_elegida == self._roomid_confirmado():
+            if self._seq_max_mano_sala is None \
+                    or seq_elegido > self._seq_max_mano_sala:
+                self._seq_max_mano_sala = seq_elegido
         self.streets_emitted = set()
         self.street_totals = {}
         self._mano_atorada = False
@@ -4875,6 +4980,19 @@ class CcTranslator:
             # 2026-12-03 mesa 6: las de la 259 salieron para la
             # 260) y el HandCardRSP real de la nueva se descarta
             # como duplicado.
+            if self.pending_hero_cards is not None:
+                # Instrumentación (caza 2026-12-08): que unas
+                # cartas mueran aquí SIN dejar rastro fue parte
+                # de la desincronización de jugador3 (sus cartas
+                # dejaron de fusionarse sin que ningún registro
+                # dijera dónde se perdieron). Ahora queda línea.
+                self._log_once(
+                    "cartas_descartadas_sin_mano_%s"
+                    % (tuple(self.pending_hero_cards),),
+                    "CC ingest: cartas del héroe retenidas de %s se "
+                    "descartan en WinnerRSP sin mano activa local "
+                    "(nunca se emitieron como hero_cards)"
+                    % self.device_id)
             self.pending_hero_cards = None
             self._skip(record, "WinnerRSP sin mano activa (falta hand_start)")
             return
@@ -4901,6 +5019,20 @@ class CcTranslator:
                               % (action, seat)})
         # Cartas del héroe retenidas sin codec: se registran aquí.
         if self.pending_hero_cards is not None:
+            if not self.hero_cards_sent:
+                # Instrumentación (caza 2026-12-08): la mano cierra
+                # con las cartas del héroe NUNCA emitidas — la
+                # firma exacta de la era -6 de jugador3 (la unión
+                # quedó SIN_CARTAS_DEL_HEROE mano tras mano sin
+                # que ningún registro dijera dónde se perdieron).
+                # Una línea por mano en el journal, siempre.
+                self._log_once(
+                    "cartas_nunca_emitidas_%s" % self.hand_id,
+                    "CC ingest: la mano %s de %s cierra con las "
+                    "cartas del héroe retenidas y NUNCA emitidas "
+                    "(hero_cards_sent=False): la unión jugó la "
+                    "mano sin las cartas de esta pantalla"
+                    % (self.hand_id, self.device_id))
             self.pending.append({
                 "what": "hero_cards retenidas",
                 "codes": list(self.pending_hero_cards),
@@ -5016,14 +5148,37 @@ class CcTranslator:
         return (_asiento_contrato(dealer.get("dealer")) is not None
                 or _asiento_contrato(table.get("dIdx")) is not None)
 
+    def _registra_candidato_historial(self, hand_id):
+        """Registra el candidato «hands_info» SIN moverlo hacia
+        atrás en la misma sala. El código anterior sobrescribía
+        con CADA HandsInfo de la lista («la última es la mano más
+        reciente», supuesto de orden nunca verificado): si PPP
+        devuelve la lista de la más reciente a la más vieja, el
+        candidato terminaba siendo la mano MÁS VIEJA de la página
+        — el mecanismo que pudo sembrar el gameid rancio 712-9 de
+        la desincronización de jugador3 (2026-12-08). Con seqs
+        comparables manda el mayor; sin seqs comparables se
+        conserva el comportamiento anterior (sobrescribir)."""
+        actual = self.hand_id_candidates.get("hands_info")
+        if actual:
+            seq_nuevo = self._seq_de_gameid(hand_id)
+            seq_actual = self._seq_de_gameid(actual)
+            if seq_nuevo is not None and seq_actual is not None \
+                    and self._roomid_de_gameid(hand_id) == \
+                    self._roomid_de_gameid(actual) \
+                    and seq_nuevo < seq_actual:
+                return
+        self.hand_id_candidates["hands_info"] = hand_id
+
     def _on_hands_info(self, record, js):
         # Historial de manos: registra el candidato a hand_id y, solo
         # si la mano es la activa y alguna calle aún no se emitió,
         # emite su board desde CRoundRD.card (cartas nuevas por calle).
         hand_id = _as_id(js.get("id"))
         if hand_id:
-            # Sobrescribe: cada HandsInfo describe SU mano.
-            self.hand_id_candidates["hands_info"] = hand_id
+            # Registra sin retroceder (ver
+            # _registra_candidato_historial).
+            self._registra_candidato_historial(hand_id)
             # El id es un gameid: su roomid corrobora la mesa
             # (ver _roomid_confirmado). El historial es de manos
             # pasadas, pero es de LA mesa sentada.
@@ -5044,8 +5199,10 @@ class CcTranslator:
         informe PPP-focus §4.2).
 
         Cada HandsInfo de la lista registra su id como candidato a
-        hand_id (la última es la mano más reciente); solo la mano
-        activa emite sus boards desde kRound, igual que HandsInfo.
+        hand_id SIN retroceder (manda el seq mayor de la lista: el
+        orden de la lista nunca se verificó — ver
+        _registra_candidato_historial); solo la mano activa emite
+        sus boards desde kRound, igual que HandsInfo.
         """
         infos = [i for i in (js.get("info") or [])
                  if isinstance(i, dict)]
@@ -5055,8 +5212,12 @@ class CcTranslator:
         for info in infos:
             hand_id = _as_str(info.get("id"))
             if hand_id:
-                # Sobrescribe: cada HandsInfo describe SU mano.
-                self.hand_id_candidates["hands_info"] = hand_id
+                # Registra sin retroceder: con la lista en
+                # cualquier orden, el candidato queda en la mano
+                # de seq MAYOR (ver _registra_candidato_historial;
+                # antes cada entrada sobrescribía y mandaba la
+                # última de la lista).
+                self._registra_candidato_historial(hand_id)
                 # El id es un gameid: su roomid corrobora la mesa
                 # (ver _roomid_confirmado).
                 rid = self._roomid_de_gameid(hand_id)
