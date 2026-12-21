@@ -51,6 +51,20 @@ CODIGOS_HISTORIAL = frozenset({
     # hand_end con ganadores inválidos/bote 0). Lo registra el
     # receptor en _force_close_hand, no un rechazo.
     "CIERRE_FORZADO",
+    # Estructura rota al cierre (caza de la desincronización de
+    # jugador3, 2026-12-08): la mano cierra otorgando el bote a
+    # un asiento que según la sesión canónica no aportó nada —
+    # la firma de un alimentador desincronizado cuyos posteos/
+    # acciones nunca llegaron (en vivo, la mano 1059-6 quedó
+    # registrada «ganada con aportado 0» sin ninguna alarma). Lo
+    # registra el receptor en _ev_hand_end; es detección, el
+    # cierre procede igual.
+    "MANO_ESTRUCTURA_ROTA",
+    # hand_start retrocedido contenido EN ORIGEN (misma caza):
+    # el traductor CC se negó a emitir un hand_start con un
+    # gameid de una mano ya pasada de la misma sala (candidato
+    # rancio). Lo registra el traductor (cc_ingest).
+    "MANO_RETROCEDIDA_EN_ORIGEN",
 })
 
 ESTADO_PENDIENTE = "pendiente"

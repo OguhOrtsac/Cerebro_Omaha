@@ -37,7 +37,23 @@ from .brain import Policy
 # importar (ver abajo). Actualizada el 2026-11-12 con la
 # adopción firmada del Punto 2 bomba: db_quarter_stress
 # pasa a 0.5 en el CEREBRO_2 registrado (ver db_brains.py).
+# Actualizada el 2026-12-13 con la adopción del freno ante
+# resubida (ESP) en la marcha BASE: reraised_brake=True en
+# el CEREBRO_2 registrado (ver db_brains.py y
+# docs/adopciones_2026-12-13.md, Fase 5).
 _BASE_FIELDS: dict = {
+    'reraised_brake': True,
+    # ADOPTADA 2026-12-19 por palabra del Ingeniero: equity
+    # contra rango en board sencillo (banco B5, firma fuerte
+    # en equipo e individual; ver db_brains.py). Las marchas
+    # SUELTO y MUY_SUELTO la heredan de esta foto (sus
+    # dicts de reemplazo no la pisan).
+    'sb_range_alpha': 1.0,
+    # ADOPTADA 2026-12-20 por palabra del Ingeniero: escalado
+    # del exponente por el tamaño de la apuesta (banco B6,
+    # firmó en equipo e individual; ver db_brains.py). Las
+    # marchas SUELTO y MUY_SUELTO la heredan de esta foto.
+    'sb_range_bet_mult': 1.0,
     'safety_margin': 0.06, 'raise_edge': 0.15,
     'raise_min_equity': 0.55, 'bet_min_equity': 0.6,
     'one_sided_penalty': 0.2, 'scoop_bonus': 0.05,
@@ -107,6 +123,14 @@ _check_foto()
 # familia: entrada tipo AMPLIO interpolada, presión tipo
 # AGRESIVO interpolada, defensa y disparidad interpoladas.
 _SUELTO: dict = {
+    # FRENO ANTE RESUBIDA ENCENDIDO en esta marcha (adopción
+    # 2026-12-13; docs/adopciones_2026-12-13.md): configuración
+    # ESP = los defaults de Policy (outs ≥8, topes 0.25/0.25).
+    # Firmó en la re-medición A-186, banco 3 (z +1.99 en ESP;
+    # también LAX y DUR ~+2). Solo SUELTO: BASE y MUY_SUELTO se
+    # miden por marcha en la Fase 5 y quedan apagados hasta que
+    # su propio banco firme.
+    'reraised_brake': True,
     'preflop_rel_margin': -0.21,      # −0.12 → ancla −0.30
     'preflop_rel_floor': 0.96,        # 1.02 → ancla 0.90
     'preflop_raise_rel_edge': 0.39,   # 0.50 → ancla 0.28
@@ -125,6 +149,12 @@ _SUELTO: dict = {
 # tamaños). No más allá: dos marchas = el extremo medido
 # de la familia, no territorio sin mapa.
 _MUY_SUELTO: dict = {
+    # Freno ante resubida EXPLÍCITAMENTE apagado en esta
+    # marcha (2026-12-13): la foto base ya lo trae encendido
+    # por la adopción en BASE, pero MUY_SUELTO se mide por su
+    # propio banco (Fase 5) y no hereda la firma de otra
+    # marcha; queda en False hasta que su banco firme.
+    'reraised_brake': False,
     'preflop_rel_margin': -0.30,
     'preflop_rel_floor': 0.90,
     'preflop_raise_rel_edge': 0.28,

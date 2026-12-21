@@ -108,7 +108,8 @@ class _BaseRegistros(unittest.TestCase):
         self._guardados = {}
         for nombre in ("_CONSEJOS_ENVIADOS",
                        "_ULTIMO_CONSEJO_PANTALLA", "_FOTO_ENVIO",
-                       "_RESYNC_PENDIENTE", "_ULTIMO_CONSEJO"):
+                       "_RESYNC_PENDIENTE", "_ULTIMO_CONSEJO",
+                       "_TURNOS_ENVIADOS"):
             d = getattr(feed_server, nombre)
             self._guardados[nombre] = dict(d)
             d.clear()
