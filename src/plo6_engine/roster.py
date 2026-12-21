@@ -67,6 +67,7 @@ from .brain import decide as brain_decide
 from .cards import CardLike
 from .pair import analyze_pair
 from .ppl import PPLPlayer, PPLState, load_profile
+from .semillas import OrdinalesDecision, semilla_decision
 from .team_policy import (
     CONTINUE,
     YIELD,
@@ -398,11 +399,19 @@ class BrainPlayer:
         self.brain_policy = policy
         self.sims = int(sims)
         self._seed = int(seed)
-        self._calls = 0
+        self._hand_no = 0
+        self._seat = -1
+        self._manos_sin_identidad = 0
+        self._ordinals = OrdinalesDecision()
         self.last_decision = None  # no hay regla PPL: decide el cerebro
 
-    def new_hand(self) -> None:
-        pass
+    def new_hand(self, hand_no=None, seat=-1) -> None:
+        if hand_no is None:
+            hand_no = self._manos_sin_identidad
+            self._manos_sin_identidad += 1
+        self._hand_no = hand_no
+        self._seat = seat
+        self._ordinals.nueva_mano()
 
     def decide(self, state: PPLState) -> Decision:
         counts = state.street_counts or {}
@@ -450,18 +459,23 @@ class BrainPlayer:
             still_to_act=state.still_to_act,
             total_invested_pct=total_pct,
         )
-        self._calls += 1
+        # A-186: sin contador de llamadas del bloque.
+        _ordinal = self._ordinals.siguiente(
+            self._hand_no, state.street, self._seat)
+        _seed = semilla_decision(
+            self._seed, self._hand_no, state.street, self._seat,
+            _ordinal, dominio="roster-cerebro")
         if self.brain_policy is not None:
             return brain_decide(
                 dstate,
                 num_simulations=self.sims,
-                seed=self._seed + self._calls,
+                seed=_seed,
                 policy=self.brain_policy,
             )
         return brain_decide(
             dstate,
             num_simulations=self.sims,
-            seed=self._seed + self._calls,
+            seed=_seed,
             profile=self.brain_profile,
         )
 
@@ -491,8 +505,8 @@ class ProPlayer:
         self.team_error: str | None = None
         self.team_errors = 0
 
-    def new_hand(self) -> None:
-        self.player.new_hand()
+    def new_hand(self, hand_no=None, seat=-1) -> None:
+        self.player.new_hand(hand_no, seat)
         self.last_decision = None
         self.team_note = None
         self.team_error = None

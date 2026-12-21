@@ -76,6 +76,7 @@ from .cards import (
 )
 from .mataases import _best_from_parts
 from .mataases_brain import MataasesBrainPolicy, MataasesDecisionState
+from .semillas import semilla_desde_vista
 
 # Clases de treys: 0 real, 1 escalera de color, 2 póker, 3 full,
 # 4 color, 5 escalera, 6 trío, 7 dos pares, 8 un par, 9 carta alta.
@@ -873,7 +874,6 @@ class DrawReadPolicy(MataasesBrainPolicy):
         self._draw_config = config
         self._store = store
         self._hero_seat = hero_seat
-        self._decision_counter = 0
         self.draw_stats = {
             "bettor_found": 0,
             "bettor_missing": 0,
@@ -890,7 +890,8 @@ class DrawReadPolicy(MataasesBrainPolicy):
         if view.num_active_opponents == 0:
             return TableDecision("check" if view.to_call == 0 else "call")
         state = self.state_from_view(view)
-        decision = self.decision_from_state(state)
+        decision = self.decision_from_state(
+            state, seed=self._seed_for_view(view))
         if view.street == 3 and view.to_call > 0:
             bettor = self._store.bettor_context(
                 hero_seat=self._hero_seat, street=3
@@ -899,13 +900,14 @@ class DrawReadPolicy(MataasesBrainPolicy):
                 self.draw_stats["bettor_missing"] += 1
             else:
                 self.draw_stats["bettor_found"] += 1
-                self._decision_counter += 1
                 new_decision = apply_draw_read_candidate(
                     decision,
                     state,
                     config=self._draw_config,
                     bettor=bettor,
-                    seed=777000 + self._decision_counter,
+                    seed=semilla_desde_vista(
+                        self._seed_base, view,
+                        dominio="mataases-lectura-proyecto"),
                 )
                 if new_decision is not decision:
                     seal = new_decision.explanation.get("draw_read", {})

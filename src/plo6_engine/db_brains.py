@@ -87,7 +87,13 @@ from .brain import Policy
 # candidata de su banco la pone en 0.20 vía replace); solo
 # se añadió la clave a ``policy_fields`` y la batería debe
 # quedar verde sin regenerar decisiones.
-_CEREBRO_1_FIELDS: dict = {'safety_margin': 0.06, 'raise_edge': 0.15, 'raise_min_equity': 0.55, 'bet_min_equity': 0.6, 'one_sided_penalty': 0.2, 'scoop_bonus': 0.05, 'preflop_rel_margin': -0.12, 'preflop_rel_floor': 1.02, 'preflop_raise_rel_edge': 0.5, 'preflop_raise_min_rel': 1.15, 'position_preflop_margin_shift': {'UTG': -0.45, 'MP': -0.5, 'CO': -0.55, 'BTN': -0.6, 'SB': -0.5, 'BB': -0.3}, 'position_preflop_floor_shift': {'UTG': -0.05, 'MP': -0.05, 'CO': -0.08, 'BTN': -0.12, 'SB': -0.08, 'BB': -0.05}, 'position_postflop_margin_shift': {'SB': 0.03, 'BB': 0.03}, 'raises_preflop_rel_margin_per_raise': 0.0, 'raises_postflop_margin_per_raise': 0.0, 'reraised_preflop_rel_margin': 0.0, 'reraised_postflop_margin': 0.0, 'still_to_act_preflop_rel_margin_per_player': 0.0, 'team_call_carry': 0.0, 'team_no_expel': 0.0, 'team_invite_fraction': None, 'team_invite_partner_min_equity': 0.25, 'team_invite_min_combined': 0.6, 'team_sandwich_min_combined': None, 'team_escalation_min_combined': 0.75, 'team_escalation_fraction': 1.0, 'folded_partner_dead_only': True, 'range_discount_preflop': 0.0, 'range_discount_postflop': 0.0, 'range_discount_blind_extra': 0.0, 'induce_fraction': None, 'nuts_pot_tiers': None, 'nuts_street_fractions': None, 'protect_fraction': None, 'protect_min_equity': 0.4, 'protect_min_opponents': 2, 'checkraise_fraction': None, 'checkraise_min_equity': 0.7, 'checkraise_positions': ('UTG', 'MP'), 'db_preflop_penalty_scale': 1.0, 'db_raises_preflop_rel_margin_per_raise': 0.0, 'db_reraised_preflop_rel_margin': 0.0, 'db_quarter_stress': 0.0, 'db_bomb_spr_raise_shift': 0.0, 'db_strong_stress': 0.0, 'db_strong_partner_attenuation': 0.0, 'db_strong_components': 'ambos', 'db_range_alpha': 0.0, 'db_range_strength_mode': 'max', 'db_partner_protection': 0.0, 'db_read_classes': False, 'db_read_table': 'v1', 'db_f1_price_relief': 0.0, 'db_f1_price_pot_frac_max': 0.5, 'db_f1_price_min_improve': 0.25, 'db_f1_price_samples': 600, 'db_f1_checkraise': False, 'db_f1_checkraise_max_gap': 0.12, 'db_f1_checkraise_min_equity': 0.3, 'db_f1_checkraise_weak_mass': 0.45, 'sizing_tiers': ((0.75, 1.0), (0.65, 0.75), (0.0, 0.5))}
+# 2026-12-08 (Cuadrilla C; docs/freno_db_holdem.md): la foto
+# gana los cinco campos del FRENO ante resubida en doble
+# board en su valor identidad (``db_reraised_brake`` en
+# False y sus umbrales en los del §4 del informe): la regla
+# nace apagada en ambos cerebros y su comportamiento no
+# cambia; solo se añadieron las claves a la foto.
+_CEREBRO_1_FIELDS: dict = {'safety_margin': 0.06, 'raise_edge': 0.15, 'raise_min_equity': 0.55, 'bet_min_equity': 0.6, 'one_sided_penalty': 0.2, 'scoop_bonus': 0.05, 'preflop_rel_margin': -0.12, 'preflop_rel_floor': 1.02, 'preflop_raise_rel_edge': 0.5, 'preflop_raise_min_rel': 1.15, 'position_preflop_margin_shift': {'UTG': -0.45, 'MP': -0.5, 'CO': -0.55, 'BTN': -0.6, 'SB': -0.5, 'BB': -0.3}, 'position_preflop_floor_shift': {'UTG': -0.05, 'MP': -0.05, 'CO': -0.08, 'BTN': -0.12, 'SB': -0.08, 'BB': -0.05}, 'position_postflop_margin_shift': {'SB': 0.03, 'BB': 0.03}, 'raises_preflop_rel_margin_per_raise': 0.0, 'raises_postflop_margin_per_raise': 0.0, 'reraised_preflop_rel_margin': 0.0, 'reraised_postflop_margin': 0.0, 'still_to_act_preflop_rel_margin_per_player': 0.0, 'team_call_carry': 0.0, 'team_no_expel': 0.0, 'team_invite_fraction': None, 'team_invite_partner_min_equity': 0.25, 'team_invite_min_combined': 0.6, 'team_sandwich_min_combined': None, 'team_escalation_min_combined': 0.75, 'team_escalation_fraction': 1.0, 'folded_partner_dead_only': True, 'range_discount_preflop': 0.0, 'range_discount_postflop': 0.0, 'range_discount_blind_extra': 0.0, 'induce_fraction': None, 'nuts_pot_tiers': None, 'nuts_street_fractions': None, 'protect_fraction': None, 'protect_min_equity': 0.4, 'protect_min_opponents': 2, 'checkraise_fraction': None, 'checkraise_min_equity': 0.7, 'checkraise_positions': ('UTG', 'MP'), 'db_preflop_penalty_scale': 1.0, 'db_raises_preflop_rel_margin_per_raise': 0.0, 'db_reraised_preflop_rel_margin': 0.0, 'db_quarter_stress': 0.0, 'db_bomb_spr_raise_shift': 0.0, 'db_strong_stress': 0.0, 'db_strong_partner_attenuation': 0.0, 'db_strong_components': 'ambos', 'db_range_alpha': 0.0, 'db_range_strength_mode': 'max', 'db_partner_protection': 0.0, 'db_read_classes': False, 'db_read_table': 'v1', 'db_f1_price_relief': 0.0, 'db_f1_price_pot_frac_max': 0.5, 'db_f1_price_min_improve': 0.25, 'db_f1_price_samples': 600, 'db_f1_checkraise': False, 'db_f1_checkraise_max_gap': 0.12, 'db_f1_checkraise_min_equity': 0.3, 'db_f1_checkraise_weak_mass': 0.45, 'db_reraised_brake': False, 'db_reraised_brake_max_call_pot_frac': 0.25, 'db_reraised_brake_max_call_stack_frac': 0.25, 'db_reraised_brake_min_strong_outs': 8, 'db_reraised_brake_range_discount': 0.0, 'sizing_tiers': ((0.75, 1.0), (0.65, 0.75), (0.0, 0.5))}
 
 CEREBRO_1: Policy = Policy(**_CEREBRO_1_FIELDS)
 
@@ -159,6 +165,36 @@ _CEREBRO_2_FIELDS: dict = {
     # z ≥ +2) cumplida en ambos términos. Detalle en
     # benchmarks/db_bomba_estado.md. CEREBRO_1 NO se toca.
     'db_quarter_stress': 0.5,
+    # FRENO ANTE RESUBIDA (ESP), ADOPTADO el 2026-12-13 en la
+    # marcha BASE (docs/adopciones_2026-12-13.md, Fase 5): la
+    # foto de CEREBRO_2 es la base de las marchas de
+    # cerebro2_variantes y la marcha C2_BASE firmó con su
+    # propio banco (serie fresca 3,300,000, mismo diseño del
+    # banco 3 de SUELTO): Δ pareado +29.51 ± 8.99 bb/100,
+    # z +3.28, n=14,880; D6 folds 4.1% → 91.5%; CALL final
+    # −48.1 → +3.7 bb/100. En SUELTO ya estaba encendido desde
+    # la Fase 1 (banco 3, z +1.99). CEREBRO_1 NO se toca.
+    'reraised_brake': True,
+    # EQUITY CONTRA RANGO EN BOARD SENCILLO, ADOPTADA el
+    # 2026-12-19 por palabra del Ingeniero (banco
+    # B5-EQUITY-RANGO-SB, docs/banco_equity_rango_resultado.md):
+    # firmó fuerte en ambos cortes — equipo Δ +33.08 ± 4.67
+    # bb/100, z +7.08 (neto −27.17 → +5.91); individual
+    # Δ +21.31 ± 2.77, z +7.68, las tres marchas firman solas.
+    # Vive en la foto CEREBRO_2 y la heredan las tres marchas
+    # C2 (BASE/SUELTO/MUY_SUELTO) vía cerebro2_variantes.
+    # CEREBRO_1 NO se toca (queda en 0.0).
+    'sb_range_alpha': 1.0,
+    # ESCALADO POR TAMAÑO DE LA APUESTA, ADOPTADO el
+    # 2026-12-20 por palabra del Ingeniero (banco
+    # B6-EQUITY-RANGO-TAMAÑO, docs/banco_equity_rango_tamano_
+    # resultado.md): firmó en ambos cortes — equipo
+    # Δ +12.44 ± 2.93 bb/100, z +4.25 (neto +13.52 → +25.95);
+    # individual Δ +5.98 ± 2.09, z +2.86 (neto −10.58 → −4.60).
+    # El exponente pasa a α·A·(1 + β·r) con β=1.0 en las tres
+    # marchas C2 vía esta foto. CEREBRO_1 NO se toca (0.0) y
+    # el default de la clase Policy queda en 0.0.
+    'sb_range_bet_mult': 1.0,
 }
 
 CEREBRO_2: Policy = Policy(**_CEREBRO_2_FIELDS)

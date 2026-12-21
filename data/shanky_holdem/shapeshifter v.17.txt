@@ -1,0 +1,1311 @@
+MaxSessionHands = 9999
+MaxSessionTime = 9999
+BathroomBreakAfter = 9999
+BathroomBreakTime = 2
+SitOutWhenOpponentsAreLessThan = 1
+Verbose = ON
+AutoPlay = ON
+UserDefinedGameType = 0
+UseOcrAtFullTilt = OFF
+AutoRebuyAtUB = ON
+AlwaysAskForTableName = OFF
+EnableFoldInTurn = ON
+ 
+
+custom 
+
+// SHAPESHIFTER CASH GAME PROFILE
+
+preflop
+
+///////////////////////////////////////
+//If you want to add or move hands   //
+//keep pairs within the hand groups  //
+//already containing pairs and dont  //
+//use something like suitesinhand = 1//
+///////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// user hand groups and opponentsattable = 1
+
+when opponentsattable = 1 and (hand = AA or hand = KK or hand = QQ or hand = JJ or hand = TT or hand = 99 or hand = 88 or hand = 77 or hand = 66) userhanda  // when raises = 0 raise // when raises = 1 and amounttocall > 6 call force (others raisepot force) // when raises >= 2 call force
+
+when opponentsattable = 1 and (hand = AK or hand = AQ or hand = AJ or hand = KQ or hand = KJ or hand = QJ or hand = AT) userhandb  // when raises = 0 raise // when raises = 1 and calls = 0 and amounttocall <= 5 raise 8 force
+
+when opponentsattable = 1 and (hand = A or hand = KT or hand = QT or hand = K9 or hand = Q9 or hand = JT or hand = J9 suited or hand = J8 suited or hand = T9 suited) userhandc  // when raises = 0 raise // when raises = 1 and amounttocall <= 4 call force
+
+when opponentsattable = 1 and (hand = 98 or hand = 87 or hand = 65 or hand = 45 or hand = T8 or hand = T7 or hand = 97 or hand = 96 or hand = 86 or hand = 85 or hand = 75 or hand = 74 or hand = 64 or hand = 63 or hand = 53) userhandd  // when raises = 0 raise // when raises = 1 and amounttocall <= 3 call force
+
+when opponentsattable = 1 and (hand = 55 or hand = 44 or hand = 33 or hand = 22) userhandg  // when raises = 0 raise // when raises = 1 and amounttocall <= 5 call force
+
+
+// user hand groups and opponentsattable <= 5
+
+when opponentsattable <= 5 and (hand = AA or hand = KK or hand = QQ or hand = JJ) userhanda  // when raises = 0 raise // when raises = 1 and amounttocall > 6 call force (others raisepot force) // when raises >= 2 call force
+
+when opponentsattable <= 5 and (hand = AK or hand = AQ) userhandb  // when raises = 0 raise // when raises = 1 and calls = 0 and amounttocall <= 4 raise 8 force
+
+when opponentsattable <= 5 and (hand = AJ or hand = KQ or hand = KJ suited or hand = QJ suited) userhandc  // when raises = 0 and stilltoact <= 5 raise // when raises = 1 and stilltoact <= 4 and amounttocall <= 4 call force
+
+when opponentsattable <= 5 and (hand = AT or hand = KJ or hand = QJ) userhandd  // when raises = 0 and stilltoact <= 5 raise // when raises = 1 and stilltoact <= 3 and amounttocall <= 3 call force (difference in this group and the one just below is strength postflop with this line as the most aggressive)
+
+When opponentsattable <= 5 and (hand = A or hand = KT or hand = QT or hand = JT or hand = T9) userhande  // when raises = 0 and stilltoact <= 5 raise // when raises = 1 and stilltoact <= 3 and amounttocall <= 3 call force
+
+when opponentsattable <= 5 and (hand = 98 or hand = 87 or hand = 65 or hand = 45) userhandf  // when raises = 0 and stilltoact <= 4 raise // when raises = 1 and stilltoact <= 3 and amounttocall <= 3 call force
+
+when opponentsattable <= 5 and (hand = TT or hand = 99) userhandg  // when raises = 0 raise // when raises = 1 and stilltoact <= 5 and amounttocall <= 4 call force
+
+when opponentsattable <= 5 and (hand = 88 or hand = 77 or hand = 66) userhandh  // when raises = 0 and stilltoact <= 5 raise // when stilltoact > 5 limp // when raises = 1 and stilltoact <= 4 and amounttocall <= 5 call force
+
+when opponentsattable <= 5 and (hand = 55 or hand = 44 or hand = 33 or hand = 22) userhandi  // when raises = 0 and stilltoact <= 4 raise // when stilltoact > 4 limp // when raises = 1 and stilltoact <= 4 and amounttocall <= 5 call force
+
+
+// user hand groups and opponentsattable > 5
+
+when (hand = AA or hand = KK or hand = QQ or hand = JJ) userhanda  // when raises = 0 raise // when raises = 1 and amounttocall > 6 call force (others raisepot force) // when raises >= 2 call force
+
+when (hand = AK or hand = AQ) userhandb  // when raises = 0 raise // when raises = 1 and calls = 0 and amounttocall <= 4 raise 8 force
+
+when (hand = AJ or hand = KQ or hand = KJ suited or hand = QJ suited) userhandc  // when raises = 0 and stilltoact <= 5 raise // when raises = 1 and stilltoact <= 4 and amounttocall <= 4 call force
+
+when (hand = AT or hand = KJ or hand = QJ) userhandd  // when raises = 0 and stilltoact <= 5 raise // when raises = 1 and stilltoact <= 3 and amounttocall <= 3 call force (difference in this group and the one just below is strength postflop with this line as the most aggressive)
+
+When (hand = A suited or hand = KT or hand = QT or hand = JT or hand = T9 suited) userhande  // when raises = 0 and stilltoact <= 5 raise // when raises = 1 and stilltoact <= 3 and amounttocall <= 3 call force
+
+when (hand = 98 suited or hand = 87 suited or hand = 65 suited or hand = 45 suited) userhandf  // when raises = 0 and stilltoact <= 4 raise // when raises = 1 and stilltoact <= 3 and amounttocall <= 3 call force
+
+when (hand = TT or hand = 99) userhandg  // when raises = 0 raise // when raises = 1 and stilltoact <= 5 and amounttocall <= 4 call force
+
+when (hand = 88 or hand = 77 or hand = 66) userhandh  // when raises = 0 and stilltoact <= 5 raise // when stilltoact > 5 limp // when raises = 1 and stilltoact <= 4 and amounttocall <= 5 call force
+
+when (hand = 55 or hand = 44 or hand = 33 or hand = 22) userhandi  // when raises = 0 and stilltoact <= 4 raise // when stilltoact > 4 limp // when raises = 1 and stilltoact <= 4 and amounttocall <= 5 call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+///////////////////////
+//SITOUT CODE PREFLOP//
+///////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// you can change the 3 stacksize values
+
+when not (hand = AA or hand = KK or hand = QQ or hand = JJ) and stacksize > 900 and raises=0 and calls = 0 and folds = 0  sitout force
+ 
+when not (hand = AA or hand = KK or hand = QQ or hand = JJ or hand = ak) and not botslastaction = raise and stacksize > 900 fold force
+
+when opponentsattable = 1 and not (hand = AA or hand = KK or hand = QQ or hand = JJ) and not botslastaction = raise and stacksize < 40 sitout force
+
+when opponentsattable = 2 and not (hand = AA or hand = KK or hand = QQ or hand = JJ) and not botslastaction = raise and stacksize < 20 sitout force
+
+when not (hand = AA or hand = KK or hand = QQ or hand = JJ) and not botslastaction = raise and stacksize < 5 sitout force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+/////////////////////////
+//USER POSITION PREFLOP//
+/////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+when (inbutton or stilltoact = 3) userlatepositionpreflop
+
+when (stilltoact = 4 or stilltoact = 5) usermiddlepositionpreflop
+
+when stilltoact > 6 userearlypositionpreflop
+
+when insmallblind userinsmallblind
+
+when inbigblind userinbigblind
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+///////////////////////////////////
+//USER OPPONENTS POSITION PREFLOP//
+///////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// firstraiserposition
+
+when firstraiserposition = 1 userfirstraiserpositionsmallblind
+
+when firstraiserposition = 2 userfirstraiserpositionbutton
+
+when (firstraiserposition = 3 or firstraiserposition = 4) userfirstraiserpositionmiddle
+
+when firstraiserposition > 4 userfirstraiserpositionearly
+
+
+// lastcallerposition
+
+when lastcallerposition = 1 userlastcallerpositionsmallblind
+
+when lastcallerposition = 2 userlastcallerpositionbutton
+
+when (lastcallerposition = 3 or lastcallerposition = 4) userlastcallerpositionmiddle
+
+when lastcallerposition > 4 userlastcallerpositionearly
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+/////////////////////////////
+//USER AMOUNTTOCALL PREFLOP//
+/////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+when amounttocall <= 3 useramounttocall3
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+/////////////////////////
+//TOTALINVESTED PREFLOP//
+/////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+When totalinvested > 0% stacksize and stacksize <= 10 and (userhandb or userhandg or userhandh) raisemax force
+
+When totalinvested > 25% stacksize and (userhanda or userhandb or userhandg) and botslastaction = raise and calls = 0 and opponentsattable <= 2 and stacksize <= 110 raisemax force
+
+When totalinvested > 25% stacksize and (userhanda or userhandb or userhandg) and botslastaction = raise and calls = 0 and stacksize <= 55 raisemax force
+
+When totalinvested > 50% stacksize and userhanda raisemax force
+
+When totalinvested > 50% stacksize and userhandb call force
+
+When totalinvested > 50% stacksize and (userhandc or userhandg) call force
+
+When totalinvested > 201% stacksize and (userhandd or userhandh) call force
+
+When totalinvested > 330% stacksize raisemax force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+/////////////////////
+//BOT ALLIN PREFLOP//
+/////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+when stacksize <= 5 and (userhanda or userhandb or userhandc or userhandd or userhande or userhang or userhandh or userhandi) and (position = first or position = middle or position = last) raisemax force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+///////////////////////////
+//OPPONENTISALLIN PREFLOP//
+///////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+when (userhandb or userhandg) and opponentisallin and calls = 0 and (position = last or stilltoact = 0) and amounttocall <= 25 call force
+
+when (userhandc or userhandh) and opponentisallin and calls = 0 and (position = last or stilltoact = 0) and amounttocall <= 9 call force
+
+when (userhandd or userhande or userhandf or userhandi) and opponentisallin and calls = 0 and (position = last or stilltoact = 0) and amounttocall <= 6 call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+//////////////////////////
+//BOTSLASTACTION PREFLOP//
+//////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+When userhanda and (botslastaction = raise or botslastaction = call) and raises >= 1 and (position = first or position = middle or position = last) raisemax force
+
+When userhandb and (botslastaction = raise or botslastaction = call) and (position = first or position = middle or position = last) and TotalInvested > 40% StackSize raisemax force
+
+When userhandb and (botslastaction = raise or botslastaction = call) and raises >= 1 and amounttocall <= 20 and (position = first or position = middle or position = last) call force
+
+When (userhandc or userhandd or userhande) and botslastaction = raise and raises >= 1 and amounttocall <= 2 and (position = first or position = middle or position = last) call force
+
+When (userhandf or userhandg or userhandh or userhandi) and (botslastaction = raise or botslastaction = call) and raises >= 1 and calls >= 1 and amounttocall <= 8 and (position = first or position = middle or position = last) call force
+
+when botslastaction = raise and (position = first or position = middle or position = last) and raises = 1 and amounttocall <= 3 call force
+
+when botslastaction = call and (position = first or position = middle or position = last) and raises = 1 and amounttocall = 1 call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+///////////////////////
+//RAISES >= 1 PREFLOP//
+///////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+When userhanda and raises >= 2 and (position = first or position = middle or position = last) call force
+
+When userhandb and raises >= 2 and (position = first or position = middle or position = last) and amounttocall <= 4 call force
+
+
+When (userhandh or userhandi) and raises >= 1 and calls > 0 and (position = first or position = middle or position = last) and potsize > 10 and amounttocall <= 5 call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+/////////////////////////
+//BLIND DEFENCE PREFLOP//
+/////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+When (userhanda or userhandb or userhandc or userhandg) and inbigblind and raises = 1 and calls = 0 and amounttocall <= 3 and firstraiserposition <= 3 raise 8 force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+////////////////////////////////////
+//RAISES = 1 and CALLS = 0 PREFLOP//
+////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+when userhanda and raises = 1 and calls = 0 and amounttocall <= 4 raise 6 force
+
+when userhandb and raises = 1 and calls = 0 and amounttocall <= 4 and stilltoact <= 4 and random <= 50 raise 6 force
+
+when userhanda and raises = 1 and calls = 0 and amounttocall > 6 call force
+
+when userhanda and raises = 1 and calls = 0 raisepot force
+
+when userhandb and raises = 1 and calls = 0 and amounttocall <= 4 call force
+
+when userhandc and raises = 1 and calls = 0 and stilltoact <= 4 and amounttocall <= 4 call force
+
+when userhandd and raises = 1 and calls = 0 and stilltoact <= 3 and amounttocall <= 3 and not insmallblind call force
+
+when userhande and raises = 1 and calls = 0 and stilltoact <= 3 and amounttocall <= 3 and not insmallblind call force
+
+when userhandf and raises = 1 and calls = 0 and stilltoact <= 3 and amounttocall <= 3 and not insmallblind call force
+
+when userhandg and raises = 1 and calls = 0 and amounttocall <= 2 and stilltoact <= 5 and random <= 50 raise 6 force
+
+when userhandg and raises = 1 and calls = 0 and stilltoact <= 5 and amounttocall <= 5 call force
+
+when userhandh and raises = 1 and calls = 0 and stilltoact <= 5 and amounttocall <= 4 call force
+
+when userhandi and raises = 1 and calls = 0 and stilltoact <= 3 and amounttocall <= 4 call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+////////////////////////////////////
+//RAISES = 1 and CALLS = 1 PREFLOP//
+////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+when userhanda and raises = 1 and calls = 1 and amounttocall <= 3 raise 8 force
+
+when userhandb and raises = 1 and calls = 1 and amounttocall <= 3 and stilltoact <= 4 and random <= 50 raise 8 force
+
+when userhandb and raises = 1 and calls = 1 and amounttocall <= 4 call force
+
+when userhanda and raises = 1 and calls = 1 and amounttocall > 6 call force
+
+when userhanda and raises = 1 and calls = 1 raisepot force
+
+when userhandc and raises = 1 and calls = 1 and stilltoact <= 4 and amounttocall <= 3 call force
+
+when userhandd and raises = 1 and calls = 1 and stilltoact <= 3 and amounttocall <= 2 and not insmallblind call force
+
+when userhande and raises = 1 and calls = 1 and stilltoact <= 3 and amounttocall <= 2 and not insmallblind call force
+
+when userhandf and raises = 1 and calls = 1 and stilltoact <= 3 and amounttocall <= 2 and not insmallblind call force
+
+when userhandg and raises = 1 and calls = 0 and amounttocall <= 2 and stilltoact <= 4 and random <= 50 raise 6 force
+
+when userhandg and raises = 1 and calls = 1 and stilltoact <= 5 and amounttocall <= 4 call force
+
+when userhandh and raises = 1 and calls = 1 and stilltoact <= 5 and amounttocall <= 3 call force
+
+when userhandi and raises = 1 and calls = 1 and stilltoact <= 3 and amounttocall <= 3 call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+////////////////////////////////////
+//RAISES = 1 and CALLS > 1 PREFLOP//
+////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+when userhanda and raises = 1 and calls > 1 and amounttocall <= 4 raise 8 force
+
+when userhanda and raises = 1 and calls > 1 and amounttocall > 6 call force
+
+when userhanda and raises = 1 and calls > 1 raisepot force
+
+when userhandb and raises = 1 and calls > 1 and amounttocall <= 3 and stilltoact <= 4 and random <= 50 raise 8 force
+
+when userhandb and raises = 1 and calls > 1 and amounttocall <= 4 call force
+
+when userhandc and raises = 1 and calls > 1 and stilltoact <= 4 and amounttocall <= 3 call force
+
+when userhandd and raises = 1 and calls > 1 and stilltoact <= 3 and amounttocall <= 2 and not insmallblind call force
+
+when userhande and raises = 1 and calls > 1 and stilltoact <= 3 and amounttocall <= 2 and not insmallblind call force
+
+when userhandf and raises = 1 and calls > 1 and stilltoact <= 3 and amounttocall <= 2 and not insmallblind call force
+
+when userhandg and raises = 1 and calls > 1 and stilltoact <= 5 and amounttocall <= 4 call force
+
+when userhandh and raises = 1 and calls > 1 and stilltoact <= 5 and amounttocall <= 4 call force
+
+when userhandi and raises = 1 and calls > 1 and stilltoact <= 4 and amounttocall <= 4 call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+////////////////////////////////////
+//RAISES = 0 and CALLS = 0 PREFLOP//
+////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+when (userhanda or userhandb or userhandg) and raises = 0 and calls = 0 and random <= 50 raisepot force
+
+when (userhanda or userhandb or userhandg) and raises = 0 and calls = 0 raise 2 force
+
+when (userhandc or userhandd or userhande or userhandf or userhandg or userhandh or userhandi) and stilltoact <= 5 and not (inbigblind or insmallblind) and raises = 0 and calls = 0 and random <= 50 raisepot force
+
+when (userhandc or userhandd or userhande or userhandf or userhandg or userhandh or userhandi) and stilltoact <= 5 and not (inbigblind or insmallblind) and raises = 0 and calls = 0 raise 2 force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+////////////////////////////////////
+//RAISES = 0 and CALLS = 1 PREFLOP//
+////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+when (userhanda or userhandb or userhandg) and raises = 0 and calls = 1 raise 3 force
+
+when (userhandc or userhandd or userhande or userhandf or userhandg or userhandh or userhandi) and stilltoact <= 4 and not (inbigblind or insmallblind) and raises = 0 and calls = 1 raise 2 force
+
+when (userhandc or userhandd or userhande or userhandf or userhandg or userhandh or userhandi) and raises = 0 and calls = 1 call force
+
+when userhandh and stilltoact > 4 and raises = 0 and calls = 1 call force
+
+when userhandi and stilltoact <= 5 and raises = 0 and calls = 1 call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+////////////////////////////////////
+//RAISES = 0 and CALLS = 2 PREFLOP//
+////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+when (userhanda or userhandb or userhandg) and raises = 0 and calls = 2 raise 3 force
+
+when (userhandc or userhandd or userhande or userhandf or userhandg or userhandh or userhandi) and raises = 0 and calls = 2 call force
+
+when (userhandh or userhandi) and stilltoact > 4 and raises = 0 and calls = 2 call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+////////////////////////////////////
+//RAISES = 0 and CALLS > 2 PREFLOP//
+////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+when (userhanda or userhandb or userhandg) and raises = 0 and calls > 2 raise 6 force
+
+when (userhandc or userhandg or userhandh or userhandi) and raises = 0 and calls > 2 call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+when others 
+  when others fold force
+
+
+flop
+
+/////////////
+//NUTS FLOP//
+/////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush)
+
+when (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush) and (bets = 1 or raises >= 1) raisepot force
+
+
+// when bets = 0 and raises = 0 and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush)
+
+when (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush) and bets = 0 and raises = 0 raise 65% force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+//////////////////
+//HAVEFLUSH FLOP//
+//////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and haveflush
+
+when havenutflush and (bets = 1 or raises >= 1) raisepot force
+
+when have2ndnutflush and (bets = 1 or raises >= 1) and opponents = 1 and betsize <= 80% potsize call force
+
+when haveflush and not flushpossible and (bets = 1 or raises >= 1) raisepot force
+
+when haveflush and flushpossible and (bets = 1 or raises >= 1) and opponents = 1 and betsize <= 25% potsize call force
+
+
+// when bets = 0 and raises = 0 and haveflush 
+
+when havenutflush and bets = 0 and raises = 0 raise 65% force
+
+when haveflush and not flushpossible and bets = 0 and raises = 0 raise 65% force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+/////////////////////
+//HAVESTRAIGHT FLOP//
+/////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and havestraight
+
+when havenutstraight and flushpossible and (bets = 1 or raises >= 1) call force
+
+when havenutstraight and not flushpossible and (bets = 1 or raises >= 1) raisepot force
+
+when havestraight and (bets = 1 or raises >= 1) and opponents <= 2 and betsize <= 100% potsize call force
+
+when havestraight and (bets = 1 or raises >= 1) and betsize <= 80% potsize call force
+
+
+// when bets = 0 and raises = 0 and havestraight
+
+when havenutstraight and not flushpossible and bets = 0 and raises = 0 raise 65% force
+
+when havestraight and not (flushpossible or position = first) and bets = 0 and raises = 0 raise 65% force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+//////////////////////////////////////////////////////////////
+//HAVESET OR HAVETRIPS OR HAVETOPTWOPAIR OR HAVETWOPAIR FLOP//
+//////////////////////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and (haveset or havetrips or havetoptwopair or havetwopair) and flushpossible
+
+when (haveset or havetrips or havetoptwopair or havetwopair) and flushpossible and (bets = 1 or raises >= 1) and opponents = 1 raisepot force
+
+when (haveset or havetrips or havetoptwopair or havetwopair) and flushpossible and (bets = 1 or raises >= 1) call force
+
+
+// when bets = 0 and raises = 0 and (haveset or havetrips or havetoptwopair or havetwopair) and flushpossible
+
+when (haveset or havetrips or havetoptwopair or havetwopair) and flushpossible and not (straightpossible or botcalledbeforeflop) and bets = 0 and raises = 0 raise 65% force
+
+when (haveset or havetrips or havetoptwopair or havetwopair) and flushpossible and not (straightpossible or position = first) and bets = 0 and raises = 0 and botcalledbeforeflop raise 65% force
+
+
+// when (bets = 1 or raises >= 1) and (haveset or havetrips or havetoptwopair or havetwopair) and not flushpossible
+
+when (haveset or havetrips or havetoptwopair or havetwopair) and not flushpossible and (bets = 1 or raises >= 1) raisepot force
+
+
+// when bets = 0 and raises = 0 and (haveset or havetrips or havetoptwopair or havetwopair) and not flushpossible
+
+when (haveset or havetrips or havetoptwopair or havetwopair) and not (flushpossible or straightpossible or botcalledbeforeflop) and bets = 0 and raises = 0 raise 65% force
+
+when (haveset or havetrips or havetoptwopair or havetwopair) and not (flushpossible or straightpossible or position = first) and bets = 0 and raises = 0 and botcalledbeforeflop raise 65% force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+/////////////////////
+//HAVEOVERPAIR FLOP//
+/////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and haveoverpair and flushpossible
+
+when haveoverpair and flushpossible and (bets = 1 or raises >= 1) and userhanda and opponents = 1 call force
+
+when haveoverpair and flushpossible and (bets = 1 or raises >= 1) and (userhanda or userhandg) and opponents <= 2 and betsize <= 100% potsize call force
+
+when haveoverpair and flushpossible and (bets = 1 or raises >= 1) and (userhanda or userhandg or userhandh or userhandi) and opponents <= 2 and betsize <= 80% potsize call force
+
+
+// when bets = 0 and raises = 0 and haveoverpair and flushpossible
+
+when haveoverpair and flushpossible and not botcalledbeforeflop and bets = 0 and raises = 0 and (userhanda or userhandg or userhandh) raise 65% force
+
+when haveoverpair and flushpossible and not position = first and bets = 0 and raises = 0 and botcalledbeforeflop raise 65% force
+
+
+// when (bets = 1 or raises >= 1) and haveoverpair and not flushpossible
+
+when haveoverpair and not flushpossible and (bets = 1 or raises >= 1) and userhanda and opponents <= 4 call force
+
+when haveoverpair and not flushpossible and (bets = 1 or raises >= 1) and (userhanda or userhandg) and opponents <= 2 and betsize <= 100% potsize call force
+
+when haveoverpair and not flushpossible and (bets = 1 or raises >= 1) and (userhanda or userhandg or userhandh or userhandi) and opponents <= 2 and betsize <= 80% potsize call force
+
+
+// when bets = 0 and raises = 0 and haveoverpair and not flushpossible
+
+when haveoverpair and not flushpossible and bets = 0 and raises = 0 raise 65% force
+
+when haveoverpair and not (flushpossible or position = first) and bets = 0 and raises = 0 and (userhandg or userhanh) and botcalledbeforeflop raise 65% force
+
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+////////////////////
+//HAVETOPPAIR FLOP//
+////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and havetoppair and flushpossible
+
+when havetoppair and flushpossible and (bets = 1 or raises >= 1) and userhandb and opponents = 1 and betsize <= 110% potsize call force
+
+when havetoppair and flushpossible and (bets = 1 or raises >= 1) and (userhandb or userhandc) and opponents <= 2 and betsize <= 100% potsize call force
+
+when havetoppair and flushpossible and (bets = 1 or raises >= 1) and (userhandb or userhandc or userhandd or userhande or userhandf) and opponents <= 2 and betsize <= 25% potsize call force
+
+
+// when bets = 0 and raises = 0 and havetoppair and flushpossible
+
+when havetoppair and flushpossible and not botcalledbeforeflop and bets = 0 and raises = 0 and (userhandb or userhandc or userhandd or userhande or userhandf) raise 65% force
+
+when havetoppair and flushpossible and not position = first and bets = 0 and raises = 0 and (userhandb or userhandc or userhandd or userhande or userhandf) and botcalledbeforeflop raise 65% force
+
+
+// when (bets = 1 or raises >= 1) and havetoppair and not flushpossible
+
+when havetoppair and not flushpossible and (bets = 1 or raises >= 1) and userhandb and opponents <= 3 and betsize <= 110% potsize call force
+
+when havetoppair and not flushpossible and (bets = 1 or raises >= 1) and (userhandb or userhandc) and opponents <= 2 and betsize <= 100% potsize call force
+
+when havetoppair and not flushpossible and (bets = 1 or raises >= 1) and (userhandb or userhandc or userhandd or userhande or userhandf) and opponents <= 2 and betsize <= 25% potsize call force
+
+
+// when bets = 0 and raises = 0 and havetoppair and not flushpossible
+
+when havetoppair and not (flushpossible or botcalledbeforeflop) and bets = 0 and raises = 0 and (userhandb or userhandc or userhandd or userhande or userhandf) raise 65% force
+
+when havetoppair and not (flushpossible or position = first) and bets = 0 and raises = 0 and (userhandb or userhandc or userhandd or userhande or userhandf) and botcalledbeforeflop raise 65% force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+////////////////////////////////////////////////////////////////////////////////////////
+//HAVE2NDOVERPAIR OR HAVE2NDTOPPAIR or HAVEUNDERPAIR OR HAVEPAIR OR HAVEFULLHOUSE FLOP//
+////////////////////////////////////////////////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and (have2ndoverpair or have2ndtoppair or haveunderpair or havepair or havefullhouse) and not (flushpossible or straightpossible) and opponents <= 2
+
+when (have2ndoverpair or have2ndtoppair or haveunderpair or havepair or havefullhouse) and not (flushpossible or straightpossible) and (bets = 1 or raises >= 1) and (userhanda or userhandb or userhandc or userhandd or userhandg or userhande or userhandf or userhandh or userhandi) and opponents <= 2 and betsize <= 25% potsize call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+//////////////////////
+//HAVEFLUSHDRAW FLOP//
+//////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and haveflushdraw
+
+when havenutflushdraw and not flushpossible and (bets = 1 or raises >= 1) and betsize <= 80% potsize call force
+
+when havenutflushdraw and flushpossible and (bets = 1 or raises >= 1) and betsize <= 25% potsize call force
+
+when haveflushdraw and not flushpossible and (bets = 1 or raises >= 1) and betsize <= 25% potsize call force
+
+when haveflushdraw and flushpossible and (bets = 1 or raises >= 1) and opponents = 1 and betsize <= 25% potsize call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+/////////////////////////
+//HAVESTRAIGHTDRAW FLOP//
+/////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and havestraightdraw
+
+when havenutstraightdraw and not flushpossible and (bets = 1 or raises >= 1) and betsize <= 80% potsize  call force
+
+when havenutstraightdraw and flushpossible and (bets = 1 or raises >= 1) and opponents <= 2 and betsize <= 25% potsize call force
+
+when havestraightdraw and not flushpossible and (bets = 1 or raises >= 1) and betsize <= 25% potsize call force
+
+when havestraightdraw and flushpossible and (bets = 1 or raises >= 1) and opponents = 1 and betsize <= 25% potsize call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+/////////
+//C BET//
+/////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+when overcards <= 2 and not (havepair or havestraightdraw or haveflushdraw or haveinsidestraightdraw) and bets = 0 and raises = 0 call force
+
+when not (havenothing or stacksize <= 30 or botcalledbeforeflop) and (userhanda or userhandb or userhandc or userhandd or userhande or userhandf or userhandg or userhandh or userhandi) and bets = 0 and raises = 0 and botraisedbeforeflop and opponentsattable = 1 raise 65% force
+
+when not (havenothing or stacksize <= 30 or botcalledbeforeflop) and bets = 0 and raises = 0 and botraisedbeforeflop and opponents = 1 raise 65% force
+
+
+when not (havenothing or position = first or stacksize <= 30 or botcalledbeforeflop) and (userhanda or userhandb or userhandc or userhandd or userhande or userhandf or userhandg or userhandh or userhandi) and bets = 0 and raises = 0 and botraisedbeforeflop and opponents = 2 raise 65% force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+////////////////////////
+//STEALS/RESTEALS FLOP//
+////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+when botraisedbeforeflop and (userhanda or userhandb or userhandc or userhandd or userhande or userhandg or userhandh) and opponentsonflop = 1 and not (flushpossible or paironboard or botcalledbeforeflop) and bets = 1 and raises = 0 and potsize > 2 and amounttocall <= 2 raise 65% force
+
+when botcalledbeforeflop and (userhanda or userhandb or userhandc or userhandd or userhande or userhandg or userhandh) and opponentsonflop = 1 and not flushpossible and bets = 1 and raises = 0 and potsize > 2 and amounttocall <= 2 raise 65% force
+
+
+when botraisedbeforeflop and botcalledbeforeflop and userlatepositionpreflop and position = last and opponentsonflop = 1 and (havepair or haveflushdraw or havestraightdraw) and bets = 1 and raises = 0 and (userhanda or userhandb or userhandg or userhandh) and betsize <= 80% potsize raise 6 force
+
+
+when opponentsonflop = 1 and position = last and bets = 0 and raises = 0 and not raisesbeforeflop and potsize <= 3 raisepot force
+
+
+when useramounttocall3 and (userinbigblind or userinsmallblind) and opponentsonflop = 1 and botcalledbeforeflop and position = last and bets = 0 and raises = 0 and not (board = A or board = K or board = Q or flushpossible or userfirstraiserpositionearly) raise 65% force
+
+when useramounttocall3 and (userinbigblind or userinsmallblind) and opponentsonflop = 1 and botcalledbeforeflop and position = last and bets = 1 and raises = 0 and (userhandg or userhandh) and not (board = A or board = K or board = Q or flushpossible or userfirstraiserpositionearly) and betsize <= 100% potsize raise 65% force
+
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+//////////////////////
+//TOTALINVESTED FLOP//
+//////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+When totalinvested > 40% stacksize and opponents = 1 and botslastaction = raise and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush or haveset or havetrips) and not (flushpossible or straightpossible) raisemax force
+
+When totalinvested > 40% stacksize and opponents = 1 and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush or haveset or havetrips) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 40% stacksize and opponents = 1 and botslastaction = raise and (havetoptwopair or havetwopair) and not (flushpossible or straightpossible) raisemax force
+
+When totalinvested > 40% stacksize and opponents = 1 and (havetoptwopair or havetwopair) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 40% stacksize and opponents = 1 and botslastaction = raise and haveoverpair and (userhanda or userhandg) and not (flushpossible or straightpossible) raisemax force
+
+When totalinvested > 40% stacksize and opponents = 1 and haveoverpair and (userhanda or userhandg) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 40% stacksize and opponents = 1 and havetoppair and (userhandb or userhandc) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 50% stacksize and opponents = 2 and botslastaction = raise and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush or haveset or havetrips) and not (flushpossible or straightpossible) raisemax force
+
+When totalinvested > 50% stacksize and opponents = 2 and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush or haveset or havetrips) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 50% stacksize and opponents = 2 and botslastaction = raise and (havetoptwopair or havetwopair) and not (flushpossible or straightpossible) raisemax force
+
+When totalinvested > 50% stacksize and opponents = 2 and (havetoptwopair or havetwopair) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 50% stacksize and opponents = 2 and botslastaction = raise and haveoverpair and (userhanda or userhandg) and not (flushpossible or straightpossible) raisemax force
+
+When totalinvested > 50% stacksize and opponents = 2 and haveoverpair and (userhanda or userhandg) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 50% stacksize and opponents = 2 and havetoppair and (userhandb or userhandc) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 65% stacksize and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush or haveset or havetrips) call force
+
+When totalinvested > 65% stacksize and (havetoptwopair or havetwopair) call force
+
+When totalinvested > 75% stacksize and (havetoptwopair or havetwopair) call force
+
+When totalinvested > 201% stacksize and (haveoverpair or havetoppair) call force
+
+When totalinvested > 330% stacksize and (have2ndoverpair or have2ndtoppair or haveunderpair or havepair or havefullhouse) call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+//////////////////////////////////////////////////////////////////////////
+//MISC FLOP (make sure this section is always the last line of the code)//
+//////////////////////////////////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// Check raise
+
+when opponentsonflop = 1 and raisesbeforeflop and position = first and (userlatepositionpreflop or usermiddlepositionpreflop) and bets = 1 and raises = 0 and not (botraisedbeforeflop or flushpossible or straightpossible or betsize > 10 or stacksize <= 50) and (userhanda or userhandb or userhandc or userhandd or userhandg or userhandh) raise 85% force
+
+
+// when (botraisedbeforeflop or botcalledbeforeflop) and (bets = 1 or raises >= 1)
+
+when (botraisedbeforeflop or botcalledbeforeflop) and (bets = 1 or raises >= 1) and amounttocall = 1 call force
+
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+when others
+  when others fold force
+
+
+turn
+
+////////////////////
+//SAFE GUARDS TURN//
+////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+when tripsonboard and not (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or haveQuads or haveStraightFlush or havestraight or haveflush or haveset or havetrips or havetwopair) Fold Force
+
+when twopaironboard and not (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havestraightflush or havequads or haveset or havetrips or havetwopair) fold Force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+/////////////
+//NUTS TURN//
+/////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush)
+
+when (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush) and (bets = 1 or raises >= 1) raisepot force
+
+
+// when bets = 0 and raises = 0 and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush)
+
+when (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush) and bets = 0 and raises = 0 raise 65% force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+//////////////////
+//HAVEFLUSH TURN//
+//////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and haveflush
+
+when havenutflush and (bets = 1 or raises >= 1) raisepot force
+
+when have2ndnutflush and (bets = 1 or raises >= 1) and opponents = 1 and betsize <= 80% potsize call force
+
+when haveflush and not flushpossible and (bets = 1 or raises >= 1) raisepot force
+
+when haveflush and flushpossible and (bets = 1 or raises >= 1) and opponents = 1 and betsize <= 25% potsize call force
+
+
+// when bets = 0 and raises = 0 and haveflush 
+
+when havenutflush and bets = 0 and raises = 0 raise 65% force
+
+when haveflush and not flushpossible and bets = 0 and raises = 0 raise 65% force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+/////////////////////
+//HAVESTRAIGHT TURN//
+/////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and havestraight
+
+when havenutstraight and not onecardflushpossible and (bets = 1 or raises >= 1) raisepot force
+
+when havestraight and not onecardflushpossible and (bets = 1 or raises >= 1) and opponents <= 2 and betsize <= 100% potsize call force
+
+when havestraight and not onecardflushpossible and (bets = 1 or raises >= 1) and betsize <= 25% potsize call force
+
+
+// when bets = 0 and raises = 0 and havestraight
+
+when havenutstraight and not onecardflushpossible and bets = 0 and raises = 0 raise 65% force
+
+when havestraight and not (onecardflushpossible or calledonflop or position = first) and bets = 0 and raises = 0 raise 65% force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+//////////////////////////////////////////////////////////////
+//HAVESET OR HAVETRIPS OR HAVETOPTWOPAIR OR HAVETWOPAIR TURN//
+//////////////////////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and (haveset or havetrips or havetoptwopair or havetwopair)
+
+when (haveset or havetrips or havetoptwopair or havetwopair) and not (flushpossible or straightpossible) and (bets = 1 or raises >= 1) raisepot force
+
+when (haveset or havetrips or havetoptwopair or havetwopair) and not (flushpossible or onecardstraightpossible) and (bets = 1 or raises >= 1) and opponents = 1 raisepot force
+
+when (haveset or havetrips or havetoptwopair or havetwopair) and not (onecardflushpossible or onecardstraightpossible) and (bets = 1 or raises >= 1) and betsize <= 100% potsize and opponents <= 2 call force
+
+
+// when bets = 0 and raises = 0 and (haveset or havetrips or havetoptwopair or havetwopair)
+
+when (haveset or havetrips or havetoptwopair or havetwopair) and not (onecardflushpossible or onecardstraightpossible or calledonflop) and bets = 0 and raises = 0 raise 65% force
+
+when (haveset or havetrips or havetoptwopair or havetwopair) and not (onecardflushpossible or onecardstraightpossible or position = first) and bets = 0 and raises = 0 and calledonflop raise 65% force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+/////////////////////
+//HAVEOVERPAIR TURN//
+/////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and haveoverpair and not (onecardflushpossible or onecardstraightpossible)
+
+when haveoverpair and (bets = 1 or raises >= 1) and userhanda and not (onecardflushpossible or onecardstraightpossible) and opponents = 1 call force
+
+when haveoverpair and (bets = 1 or raises >= 1) and (userhanda or userhandg) and not (onecardflushpossible or onecardstraightpossible) and opponents <= 2 and betsize <= 100% potsize call force
+
+when haveoverpair and (bets = 1 or raises >= 1) and (userhanda or userhandg or userhandh) and not (onecardflushpossible or onecardstraightpossible) and opponents <= 2 and betsize <= 80% potsize call force
+
+
+// when bets = 0 and raises = 0 and haveoverpair and not (onecardflushpossible or onecardstraightpossible)
+
+when haveoverpair and bets = 0 and raises = 0 and not (onecardflushpossible or onecardstraightpossible or calledonflop) raise 65% force
+
+when haveoverpair and bets = 0 and raises = 0 and not (onecardflushpossible or onecardstraightpossible or position = first) and calledonflop raise 65% force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+////////////////////
+//HAVETOPPAIR TURN//
+////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and havetoppair and not (onecardflushpossible or onecardstraightpossible)
+
+when havetoppair and (bets = 1 or raises >= 1) and userhandb and not (onecardflushpossible or onecardstraightpossible) and opponents = 1 and betsize <= 110% potsize call force
+
+when havetoppair and (bets = 1 or raises >= 1) and (userhandb or userhandc) and not (onecardflushpossible or onecardstraightpossible) and opponents <= 2 and betsize <= 100% potsize call force
+
+when havetoppair and (bets = 1 or raises >= 1) and (userhandb or userhandc or userhandd or userhande or userhandf) and not (onecardflushpossible or onecardstraightpossible) and opponents <= 2 and betsize <= 80% potsize call force
+
+
+// when bets = 0 and raises = 0 and havetoppair and not (onecardflushpossible or onecardstraightpossible)
+
+when havetoppair and bets = 0 and raises = 0 and not (onecardflushpossible or onecardstraightpossible or calledonflop) raise 65% force
+
+when havetoppair and bets = 0 and raises = 0 and not (onecardflushpossible or onecardstraightpossible or position = first) and calledonflop raise 65% force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+////////////////////////////////////////////////////////////////////////////////////////
+//HAVE2NDOVERPAIR OR HAVE2NDTOPPAIR OR HAVEUNDERPAIR OR HAVEPAIR OR HAVEFULLHOUSE TURN//
+////////////////////////////////////////////////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and have2ndoverpair or have2ndtoppair or haveunderpair or havepair or havefullhouse and not (onecardflushpossible or onecardstraightpossible) and opponents <= 2
+
+when (have2ndoverpair or have2ndtoppair or haveunderpair or havepair or havefullhouse) and not (onecardflushpossible or onecardstraightpossible) and (bets = 1 or raises >= 1) and (userhanda or userhandb or userhandc or userhandd or userhandg or userhande or userhandf or userhandh or userhandi) and opponents <= 2 and betsize <= 25% potsize call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+//////////////////////
+//HAVEFLUSHDRAW TURN//
+//////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and haveflushdraw
+
+when havenutflushdraw and not (flushpossible or onecardstraightpossible) and (bets = 1 or raises >= 1) and betsize <= 80% potsize call force
+
+when havenutflushdraw and flushpossible and (bets = 1 or raises >= 1) and betsize <= 25% potsize call force
+
+when haveflushdraw and not (flushpossible or onecardstraightpossible) and (bets = 1 or raises >= 1) and betsize <= 80% potsize call force
+
+when haveflushdraw and flushpossible and (bets = 1 or raises >= 1) and opponents = 1 and betsize <= 25% potsize call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+/////////////////////////
+//HAVESTRAIGHTDRAW TURN//
+/////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and havestraightdraw
+
+when havenutstraightdraw and not flushpossible and (bets = 1 or raises >= 1) and betsize <= 80% potsize  call force
+
+when havenutstraightdraw and flushpossible and not onecardflushpossible and (bets = 1 or raises >= 1) and opponents <= 2 and betsize <= 25% potsize call force
+
+when havestraightdraw and not flushpossible and (bets = 1 or raises >= 1) and betsize <= 80% potsize call force
+
+when havestraightdraw and flushpossible and not onecardflushpossible and (bets = 1 or raises >= 1) and opponents = 1 and betsize <= 25% potsize call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+//////////////////////////////////////////////
+//HADOVERPAIRONFLOP OR HADTOPPAIRONFLOP TURN//
+//////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and hadoverpaironflop
+
+when hadoverpaironflop and not (flushpossible or straightpossibleonturn) and userhanda and (bets = 1 or raises >= 1) and opponentsonflop = 1 and botraisedbeforeflop and botraisedonflop and betsize <= 80% potsize call force
+
+
+// when (bets = 1 or raises >= 1) and hadtoppaironflop
+
+when hadtoppaironflop and not (flushpossible or straightpossibleonturn) and (userhandb or userhandc) and (bets = 1 or raises >= 1) and opponentsonflop = 1 and botraisedbeforeflop and botraisedonflop and betsize <= 80% potsize call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+//////////////////
+//2nd BARREL BET//
+//////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+when overcards <= 2 and not (havepair or havestraightdraw or haveflushdraw) and bets = 0 and raises = 0 call force
+
+when not (stacksize <= 30 or calledonflop or flushpossible or straightpossibleonturn) and (userhanda or userhandb or userhandc or userhandd or userhande or userhandf or userhandg or userhandh or userhandi or opponentsonflop = 1) and bets = 0 and raises = 0 and (havepair or haveflushdraw or havestraightdraw) and botraisedbeforeflop and botraisedonflop raise 65% force
+
+when not (position = first or stacksize <= 30 or calledonflop or flushpossible or straightpossibleonturn) and (userhanda or userhandb or userhandc or userhandd or userhande or userhandf or userhandg or userhandh or userhandi or opponentsonflop = 2) and bets = 0 and raises = 0 and (havepair or haveflushdraw or havestraightdraw) and botraisedbeforeflop and botraisedonflop and opponents = 2 raise 65% force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+///////////////////////
+//STEALS/RESTEAL TURN//
+///////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+when botraisedbeforeflop and (userhanda or userhandb or userhandc or userhandd or userhande or userhandg or userhandh) and opponentsonflop = 1 and not (flushpossible or onecardstraightpossible or paironboard or botraisedonflop or calledonflop or botcalledbeforeflop) and bets = 1 and raises = 0 and potsize > 2 and amounttocall <= 2 raise 65% force
+
+when botcalledbeforeflop and (userhanda or userhandb or userhandc or userhandd or userhande or userhandg or userhandh) and opponentsonflop = 1 and not (flushpossible or onecardstraightpossible or botraisedonflop or calledonflop or botcalledbeforeflop) and bets = 1 and raises = 0 and potsize > 2 and amounttocall <= 2 raise 65% force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+//////////////////////
+//TOTALINVESTED TURN//
+//////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+When totalinvested > 40% stacksize and opponents = 1 and botslastaction = raise and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush or haveset or havetrips) and not (flushpossible or straightpossible) raisemax force
+
+When totalinvested > 40% stacksize and opponents = 1 and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush or haveset or havetrips) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 40% stacksize and opponents = 1 and botslastaction = raise and (havetoptwopair or havetwopair) and not (flushpossible or straightpossible) raisemax force
+
+When totalinvested > 40% stacksize and opponents = 1 and (havetoptwopair or havetwopair) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 40% stacksize and opponents = 1 and botslastaction = raise and haveoverpair and (userhanda or userhandg) and not (flushpossible or straightpossible) raisemax force
+
+When totalinvested > 40% stacksize and opponents = 1 and haveoverpair and (userhanda or userhandg) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 40% stacksize and opponents = 1 and havetoppair and (userhandb or userhandc) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 50% stacksize and opponents = 2 and botslastaction = raise and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush or haveset or havetrips) and not (flushpossible or straightpossible) raisemax force
+
+When totalinvested > 50% stacksize and opponents = 2 and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush or haveset or havetrips) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 50% stacksize and opponents = 2 and botslastaction = raise and (havetoptwopair or havetwopair) and not (flushpossible or straightpossible) raisemax force
+
+When totalinvested > 50% stacksize and opponents = 2 and (havetoptwopair or havetwopair) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 50% stacksize and opponents = 2 and botslastaction = raise and haveoverpair and (userhanda or userhandg) and not (flushpossible or straightpossible) raisemax force
+
+When totalinvested > 50% stacksize and opponents = 2 and haveoverpair and (userhanda or userhandg) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 50% stacksize and opponents = 2 and havetoppair and (userhandb or userhandc) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 65% stacksize and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush or haveset or havetrips) call force
+
+When totalinvested > 65% stacksize and (havetoptwopair or havetwopair) call force
+
+When totalinvested > 75% stacksize and (havetoptwopair or havetwopair) call force
+
+When totalinvested > 201% stacksize and (haveoverpair or havetoppair) call force
+
+When totalinvested > 330% stacksize and (have2ndoverpair or have2ndtoppair or haveunderpair or havepair or havefullhouse) call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+//////////////////////////////////////////////////////////////////////////
+//MISC FLOP (make sure this section is always the last line of the code)//
+//////////////////////////////////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (botraisedbeforeflop or botraisedonflop or calledonflop) and (bets = 1 or raises >= 1)
+
+when (botraisedbeforeflop or botraisedonflop or calledonflop) and not (onecardflushpossible or onecardstraightpossible) and (bets = 1 or raises >= 1) and amounttocall = 1 call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+when others
+  when others fold force
+
+
+river
+
+/////////////////////
+//SAFE GUARDS RIVER//
+/////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+when tripsonboard and not (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or haveQuads or haveStraightFlush or havestraight or haveflush or haveset or havetrips or havetwopair) Fold Force
+
+when twopaironboard and not (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havestraightflush or havequads or haveset or havetrips or havetwopair) fold Force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+//////////////
+//NUTS RIVER//
+//////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush)
+
+when (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush) and (bets = 1 or raises >= 1) raisepot force
+
+
+// when bets = 0 and raises = 0 and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush)
+
+when (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush) and bets = 0 and raises = 0 raise 65% force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+///////////////////
+//HAVEFLUSH RIVER//
+///////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and haveflush
+
+when havenutflush and (bets = 1 or raises >= 1) raisepot force
+
+when have2ndnutflush and (bets = 1 or raises >= 1) and opponents = 1 and betsize <= 80% potsize call force
+
+when haveflush and not flushpossible and (bets = 1 or raises >= 1) raisepot force
+
+when haveflush and flushpossible and (bets = 1 or raises >= 1) and opponents = 1 and betsize <= 25% potsize call force
+
+
+// when bets = 0 and raises = 0 and haveflush 
+
+when havenutflush and bets = 0 and raises = 0 raise 50% force
+
+when haveflush and not flushpossible and bets = 0 and raises = 0 raise 50% force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+//////////////////////
+//HAVESTRAIGHT RIVER//
+//////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and havestraight
+
+when havenutstraight and not onecardflushpossible and (bets = 1 or raises >= 1) raisepot force
+
+when havestraight and not onecardflushpossible and (bets = 1 or raises >= 1) and opponents <= 2 and betsize <= 100% potsize call force
+
+when havestraight and not onecardflushpossible and (bets = 1 or raises >= 1) and betsize <= 25% potsize call force
+
+
+// when bets = 0 and raises = 0 and havestraight
+
+when havenutstraight and not onecardflushpossible and bets = 0 and raises = 0 raise 50% force
+
+when havestraight and not (onecardflushpossible or calledonturn or position = first) and bets = 0 and raises = 0 raise 50% force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+///////////////////////////////////////////////////////////////
+//HAVESET OR HAVETRIPS OR HAVETOPTWOPAIR OR HAVETWOPAIR RIVER//
+///////////////////////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and (haveset or havetrips or havetoptwopair or havetwopair) and not (onecardflushpossible or onecardstraightpossible)
+
+when (haveset or havetrips or havetoptwopair or havetwopair) and not (flushpossible or straightpossible) and (bets = 1 or raises >= 1) raisepot force
+
+when (haveset or havetrips or havetoptwopair or havetwopair) and not (onecardflushpossible or onecardstraightpossible) and (bets = 1 or raises >= 1) and opponents <= 2 and betsize <= 100% potsize call force
+
+when (haveset or havetrips or havetoptwopair or havetwopair) and not (onecardflushpossible or onecardstraightpossible) and (bets = 1 or raises >= 1) and betsize <= 25% potsize call force
+
+
+// when bets = 0 and raises = 0 and (haveset or havetrips or havetoptwopair or havetwopair) and not (onecardflushpossible or onecardstraightpossible)
+
+when (haveset or havetrips or havetoptwopair or havetwopair) and not (onecardflushpossible or onecardstraightpossible or calledonturn or position = first) and bets = 0 and raises = 0 raise 50% force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+//////////////////////
+//HAVEOVERPAIR RIVER//
+//////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and haveoverpair and not (onecardflushpossible or onecardstraightpossible)
+
+when haveoverpair and not (onecardflushpossible or onecardstraightpossible) and (bets = 1 or raises >= 1) and userhanda and opponents = 1 call force
+
+when haveoverpair and not (onecardflushpossible or onecardstraightpossible) and (bets = 1 or raises >= 1) and userhandg and opponents <= 2 and betsize <= 100% potsize call force
+
+when haveoverpair and not (onecardflushpossible or onecardstraightpossible) and (bets = 1 or raises >= 1) and (userhandh or userhandi) and opponents <= 2 and betsize <= 60% potsize call force
+
+
+// when bets = 0 and raises = 0 and haveoverpair and not (onecardflushpossible or onecardstraightpossible)
+
+when haveoverpair and not (onecardflushpossible or onecardstraightpossible or calledonturn or position = first) and bets = 0 and raises = 0 raise 50% force
+
+when haveoverpair and not (onecardflushpossible or onecardstraightpossible or position = first) and bets = 0 and raises = 0 and calledonturn raise 50% force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+/////////////////////
+//HAVETOPPAIR RIVER//
+/////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and havetoppair and not (onecardflushpossible or onecardstraightpossible)
+
+when havetoppair and not (onecardflushpossible or onecardstraightpossible) and (bets = 1 or raises >= 1) and userhandb and opponents = 1 and betsize <= 110% potsize call force
+
+when havetoppair and not (onecardflushpossible or onecardstraightpossible) and (bets = 1 or raises >= 1) and userhandc and opponents <= 2 and betsize <= 80% potsize call force
+
+when havetoppair and not (onecardflushpossible or onecardstraightpossible) and (bets = 1 or raises >= 1) and (userhandd or userhande or userhandf) and opponents <= 2 and betsize <= 60% potsize call force
+
+
+// when bets = 0 and raises = 0 and havetoppair and not (onecardflushpossible or onecardstraightpossible)
+
+when havetoppair and not (onecardflushpossible or onecardstraightpossible or calledonturn or position = first) and bets = 0 and raises = 0 raise 50% force
+
+when havetoppair and not (onecardflushpossible or onecardstraightpossible or position = first) and bets = 0 and raises = 0 and calledonturn raise 50% force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+///////////////////////////////////////////////
+//HADOVERPAIRONFLOP OR HADTOPPAIRONFLOP RIVER//
+///////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and hadoverpaironflop
+
+when hadoverpaironflop and not (flushpossible or straightpossibleonturn) and userhanda and (bets = 1 or raises >= 1) and opponentsonflop = 1 and botraisedbeforeflop and betsize <= 80% potsize call force
+
+
+// when (bets = 1 or raises >= 1) and hadtoppaironflop
+
+when hadtoppaironflop and not (flushpossible or straightpossibleonturn) and (userhandb or userhandc) and (bets = 1 or raises >= 1) and opponentsonflop = 1 and botraisedonflop and betsize <= 80% potsize call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+/////////////////////////////////////////////////////////////////////////////////////////
+//HAVE2NDOVERPAIR OR HAVE2NDTOPPAIR OR HAVEUNDERPAIR OR HAVEPAIR OR HAVEFULLHOUSE RIVER//
+/////////////////////////////////////////////////////////////////////////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+// when (bets = 1 or raises >= 1) and (have2ndoverpair or have2ndtoppair or haveunderpair or havepair or havefullhouse) and not (onecardflushpossible or onecardstraightpossible) and opponents <= 2
+
+when (have2ndoverpair or have2ndtoppair or haveunderpair or havepair or havefullhouse) and not (onecardflushpossible or onecardstraightpossible) and (bets = 1 or raises >= 1) and (userhanda or userhandb or userhandc or userhandd or userhandg or userhande or userhandf or userhandh or userhandi) and opponents <= 2 and amounttocall <= 30% potsize call force
+
+
+// when (botraisedonflop or botraisedonturn or calledonturn) and (bets = 1 or raises >= 1)
+
+when (botraisedonflop or botraisedonturn or calledonturn) and havepair or userhandb and not (onecardflushpossible or onecardstraightpossible) and (bets = 1 or raises >= 1) and opponents <= 2 and amounttocall = 1 call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+///////////////////////
+//TOTALINVESTED RIVER//
+///////////////////////
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+When totalinvested > 40% stacksize and opponents = 1 and botslastaction = raise and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush or haveset or havetrips) and not (flushpossible or straightpossible) raisemax force
+
+When totalinvested > 40% stacksize and opponents = 1 and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush or haveset or havetrips) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 40% stacksize and opponents = 1 and botslastaction = raise and (havetoptwopair or havetwopair) and not (flushpossible or straightpossible) raisemax force
+
+When totalinvested > 40% stacksize and opponents = 1 and (havetoptwopair or havetwopair) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 40% stacksize and opponents = 1 and botslastaction = raise and haveoverpair and (userhanda or userhandg) and not (flushpossible or straightpossible) raisemax force
+
+When totalinvested > 40% stacksize and opponents = 1 and haveoverpair and (userhanda or userhandg) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 40% stacksize and opponents = 1 and havetoppair and (userhandb or userhandc) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 50% stacksize and opponents = 2 and botslastaction = raise and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush or haveset or havetrips) and not (flushpossible or straightpossible) raisemax force
+
+When totalinvested > 50% stacksize and opponents = 2 and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush or haveset or havetrips) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 50% stacksize and opponents = 2 and botslastaction = raise and (havetoptwopair or havetwopair) and not (flushpossible or straightpossible) raisemax force
+
+When totalinvested > 50% stacksize and opponents = 2 and (havetoptwopair or havetwopair) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 50% stacksize and opponents = 2 and botslastaction = raise and haveoverpair and (userhanda or userhandg) and not (flushpossible or straightpossible) raisemax force
+
+When totalinvested > 50% stacksize and opponents = 2 and haveoverpair and (userhanda or userhandg) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 50% stacksize and opponents = 2 and havetoppair and (userhandb or userhandc) and not (flushpossible or straightpossible) call force
+
+
+When totalinvested > 65% stacksize and (nutfullhouseorfourofakind = 1 or nutfullhouseorfourofakind = 2 or nutfullhouseorfourofakind = 3 or nutfullhouseorfourofakind = 4 or nutfullhouseorfourofakind = 5 or nutfullhouseorfourofakind = 6 or nutfullhouseorfourofakind = 7 or havequads or havenutstraightflush or havestraightflush or haveset or havetrips) call force
+
+When totalinvested > 65% stacksize and (havetoptwopair or havetwopair) call force
+
+When totalinvested > 75% stacksize and (havetoptwopair or havetwopair) call force
+
+When totalinvested > 201% stacksize and (haveoverpair or havetoppair) call force
+
+When totalinvested > 330% stacksize and (have2ndoverpair or have2ndtoppair or haveunderpair or havepair or havefullhouse) call force
+
+//////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+
+when others
+  when others fold force

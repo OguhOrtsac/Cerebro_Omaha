@@ -173,6 +173,7 @@ from .mataases_brain import (
 )
 from .mataases_read import shown_strength_index
 from .mataases_team import TeamSeatPolicy
+from .semillas import mezclar_semilla
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +196,15 @@ class MataasesPolicyV3(MataasesPolicyV2):
 
     # A: equity condicionada para pagar en calle final.
     cond_call_enabled: bool = False
+    # A+: margen ADICIONAL sobre la barra de continuación al
+    # juzgar el pago final por la puerta A (Fase 2 del programa
+    # autónomo, docs/mataases_programa.md §6: la idea del margen
+    # de defensa importada del laboratorio de Hold'em). La barra
+    # efectiva es `continue_threshold + cond_call_margin`. Nace
+    # en 0.0 = comportamiento adoptado exacto; los presets
+    # vigentes NO lo mueven: solo lo enciende el corredor de la
+    # candidata con el margen declarado por brazo.
+    cond_call_margin: float = 0.0
     # B: equity condicionada para subir por valor en calles tardías.
     cond_raise_enabled: bool = False
     # C: regla dura — no pagar la calle final con par de ases pelón.
@@ -983,7 +993,12 @@ def decide_mataases_v3(
         else:
             sim = conditioned()
             adj, factor = adjusted_conditioned(sim)
-            threshold = float(expl["continue_threshold"])
+            margin = float(pol.cond_call_margin)
+            threshold = float(expl["continue_threshold"]) + margin
+            if margin:
+                # Con margen 0.0 el sello queda bit a bit el de
+                # siempre; el margen solo se sella cuando existe.
+                a_info["margin"] = margin
             a_info.update(
                 {
                     "evaluated": True,
@@ -1013,7 +1028,13 @@ def decide_mataases_v3(
                     0.0,
                     "equity condicionada de calle final "
                     f"{adj:.3f} < barra {threshold:.3f} (pot odds + "
-                    "margen, sobre equity contra rangos seleccionados "
+                    "margen"
+                    + (
+                        f" del núcleo + margen adicional {margin:.3f}"
+                        if margin
+                        else ""
+                    )
+                    + ", sobre equity contra rangos seleccionados "
                     "y no contra manos al azar): fold.",
                 )
             a_info["reason"] = (
@@ -1378,8 +1399,12 @@ class MataasesBrainPolicyV3(MataasesBrainPolicy):
             "e_folded": 0,
         }
 
-    def decision_from_state(self, state: MataasesDecisionState) -> Decision:
-        seed = self._rng.randrange(2**31)
+    def decision_from_state(
+        self, state: MataasesDecisionState, *, seed: int | None = None
+    ) -> Decision:
+        if seed is None:
+            seed = mezclar_semilla(
+                self._seed_base, state, dominio="mataases-cerebro-estado")
         shown: list[tuple[Card, ...]] | None = None
         profiles: list[str] | None = None
         if self._shown_store is not None:

@@ -1,0 +1,1080 @@
+custom
+
+//Modern Mike Cash v18
+
+preflop
+
+//small blind limping for modern blind vs blind battles
+
+When (stilltoact = 1 or in smallblind) and (botslastaction = none or botsactionsonthisround = 0) and stacksize > 14 and raises = 0 and calls = 0 and not (hand = 23 or hand = 24 or hand = 25 or hand = 26 or hand = 27 or hand = 28 or hand = 29 or hand = T2 or hand = 34 or hand = 35 or hand = 36 or hand = 37 or hand = 38 or hand = 39 or hand = T3 or hand = 48 or hand = 49 or hand = T4) and random <= 67 call force
+
+When opponentsattable = 1 and (stilltoact = 1 or in smallblind) and (botslastaction = none or botsactionsonthisround = 0) and stacksize > 14 and raises = 0 and calls = 0 and not (hand = 23 or hand = 24 or hand = 25 or hand = 26 or hand = 27 or hand = 28 or hand = 29 or hand = T2 or hand = 34 or hand = 35 or hand = 36 or hand = 37 or hand = 38 or hand = 39 or hand = T3 or hand = 48 or hand = 49 or hand = T4) and random <= 80 call force
+
+When in smallblind and botslastaction = call and opponents = 1 and position = first and raises = 1 and stacksize > 13 and amounttocall < 20% stacksize and random <= 67 call force
+
+
+
+//preflop open-raises
+
+
+When stilltoact = 5 and raises = 0 and (pairinhand or hand = AK or hand = AQ or hand = AJ or hand = AT suited or hand = A9 suited or hand = A8 suited or hand = KQ or hand = KJ suited or hand = KT suited or hand = QJ suited or hand = QT suited or hand = JT suited or hand = T9 suited or hand = 98 suited or hand = 87 suited) raise 123% force
+
+
+
+When stilltoact = 4 and raises = 0 and (pairinhand or hand = AK or hand = AQ or hand = AJ or hand = AT suited or hand = A9 suited or hand = A8 suited or hand = A7 suited or hand = KQ or hand = KJ or hand = KT suited or hand = K9 suited or hand = QJ or hand = QT suited or hand = JT or hand = T9 suited or hand = 98 suited or hand = 87 suited or hand = 76 suited) raise 123% force
+
+
+
+When stilltoact = 3 and raises = 0 and calls = 0 and (pairinhand or hand = AK or hand = AQ or hand = AJ or hand = AT or hand = A9 suited or hand = A8 suited or hand = A7 suited or hand = KQ or hand = KJ or hand = KT or hand = K9 suited or hand = K8 suited or hand = QJ or hand = QT or hand = Q9 suited or hand = Q8 suited or hand = JT or hand = J9 suited or hand = J8 suited or hand = J7 suited or hand = T9 or hand = T8 suited or hand = 98 or hand = 97 suited or hand = 87 suited or hand = 76 suited or hand = 65 suited) raise 123% force
+
+When stilltoact = 3 and raises = 0 and calls >= 1 and (pairinhand or hand = AK or hand = AQ or hand = AJ or hand = AT or hand = A9 suited or hand = KQ or hand = KJ suited or hand = KT suited or hand = QJ or hand = QT suited or hand = JT suited or hand = T9 suited or hand = 98 suited or hand = 87 suited or hand = 76 suited) raise 123% force
+
+
+
+
+When stilltoact = 2 and raises = 0 and calls = 0 and (pairinhand or hand = AK or hand = AQ or hand = AJ or hand = AT or hand = A9 or hand = A8 or hand = A7 or hand = A suited or hand = KQ or hand = KJ or hand = KT or hand = K9 or hand = K8 or hand = K suited or hand = QJ or hand = QT or hand = Q9 or hand = Q8 or hand = Q7 suited or hand = Q6 suited or hand = JT or hand = J9 or hand = J8 or hand = J7 or hand = T9 or hand = T8 or hand = T7 or hand = 98 or hand = 97 or hand = 87 or hand = 76 or hand = 75 suited or hand = 65 or hand = 64 suited or hand = 54 suited) raise 123% force
+
+When stilltoact = 2 and raises = 0 and calls >= 1 and (pairinhand or hand = AK or hand = AQ or hand = AJ or hand = AT or hand = A9 or hand = A suited or hand = KQ or hand = KJ or hand = KT or hand = K9 suited or hand = QJ or hand = QT or hand = Q9 suited or hand = JT or hand = J9 suited or hand = J8 suited or hand = T9 or hand = T8 suited or hand = 98 or hand = 97 suited or hand = 87 or hand = 76 suited or hand = 65 suited) raise 123% force
+
+
+
+When stilltoact = 1 and raises = 0 and calls = 0 and (pairinhand or hand = A or hand = KQ or hand = KJ or hand = KT or hand = K9 or hand = K8 or hand = K suited or hand = QJ or hand = QT or hand = Q9 or hand = Q8 or hand = Q7 suited or hand = Q6 suited or hand = JT or hand = J9 or hand = J8 or hand = J7 or hand = T9 or hand = T8 or hand = T7 or hand = T6 suited or hand = 98 or hand = 97 or hand = 96 suited or hand = 87 or hand = 86 suited or hand = 76 or hand = 75 suited or hand = 65 or hand = 64 suited or hand = 54 suited) raise 123% force
+
+
+
+When in bigblind and (botslastaction = none or botsactionsonthisround = 0) and raises = 0 and calls >= 1 and not (calls = 1 and lastraiserposition = 1) and (hand = AK or hand = AQ or hand = AJ or hand = KQ or hand = AT suited or hand = A9 suited or hand = A8 suited or hand = A5 suited or hand = A4 suited or hand = A3 suited or hand = KJ suited or hand = KT suited or hand = K9 suited or hand = QJ suited or hand = QT suited or hand = JT suited or hand = J9 suited or hand = T9 suited or hand = 98 suited or hand = 87 suited or hand = AA or hand = KK or hand = QQ or hand = JJ or hand = TT or hand = 99 or hand = 88 or hand = 77 or hand = 66) raise 123% force  
+
+
+When in bigblind and (botslastaction = none or botsactionsonthisround = 0) and raises = 0 and calls = 1 and lastraiserposition = 1 and (hand = AK or hand = AQ or hand = AJ or hand = AT or hand = A9 or hand = A8 or hand = A5 or hand = A4 or hand = KQ or hand = KJ or hand = KT or hand = K9 or hand = A suited or hand = K8 suited or hand = QJ suited or hand = QT suited or hand = Q9 suited or hand = Q8 suited or hand = JT suited or hand = J9 suited or hand = T9 suited or hand = T8 suited or hand = 98 suited or hand = 97 suited or hand = 87 suited or hand = 86 suited or hand = 76 suited or hand = 65 suited or hand = 54 suited or pairinhand) raise 123% force 
+  
+
+///end insert
+
+
+
+
+
+//late position 3-betting
+
+
+When (in button or stilltoact = 2 or stilltoact = 3) and (botslastaction = none or botsactionsonthisround = 0) and raises = 1 and calls = 0 and stacksize > 24 and amounttocall <= 4 and (hand = AA or hand = KK or hand = QQ or hand = JJ or hand = TT or hand = 99 or hand = AK or hand = AQ or hand = AJ suited or hand = KQ suited or hand = QJ suited or hand = JT suited or hand = T9 suited) and betsize <= 4 and random <= 77 raise 123% force
+
+When (in button or stilltoact = 2) and (botslastaction = none or botsactionsonthisround = 0) and raises = 1 and calls = 0 and stacksize > 23 and amounttocall <= 3 and (hand = 88 or hand = AJ or hand = KQ or hand = KJ suited or hand = 98) and betsize < 4 and potsize <= 4 and random <= 66 raise 123% force
+
+
+
+
+
+//blind defense and more button calling unraised pots
+
+When (botslastaction = none or botsactionsonthisround = 0) and raises = 1 and calls = 0 and stacksize > 17 and amounttocall <= 4 and (hand = AA or hand = KK or hand = QQ or hand = AK or hand = AQ suited) and random <= 75 raise 123% force
+
+When in bigblind and (botslastaction = none or botsactionsonthisround = 0) and raises = 1 and calls = 0 and stacksize > 23 and amounttocall <= 3 and (hand = AA or hand = KK or hand = QQ or hand = JJ or hand = TT or hand = 99 or hand = 88 or hand = AK or hand = AQ or hand = AJ suited or hand = KQ suited or hand = QJ suited or hand = JT suited or hand = T9 suited) and random <= 65 raise 123% force
+
+When in bigblind and (botslastaction = none or botsactionsonthisround = 0) and raises = 1 and calls <= 1 and stacksize > 15 and amounttocall <= 2 and (hand = AQ or hand = AJ or hand = A suited or hand = AT or hand = A9 or hand = A8 or hand = A7 or hand = KQ or hand = KJ or hand = QJ or hand = JT or hand = T9 or hand = 98 or pairinhand or hand = KT or hand = QT or hand = K9 or hand = Q9 or hand = K8 suited or hand = Q8 suited or hand = K7 suited or hand = J9 or hand = J8 suited or hand = J7 suited or hand = T8 suited or hand = T7 suited or hand = 97 suited or hand = 96 suited or hand = 87 or hand = 86 suited or hand = 76 suited or hand = 65 suited) call force
+
+When in bigblind and (botslastaction = none or botsactionsonthisround = 0) and raises = 1 and stacksize > 11 and amounttocall = 1 and (hand = A or hand = K suited or hand = KQ or hand = KJ or hand = KT or hand = K9 or hand = K8 or hand = K7 or hand = Q suited or hand = QJ or hand = QT or hand = Q9 or hand = Q8 or hand = J suited or hand = JT or hand = J9 or hand = J8 or hand = J7 or hand = T9 or hand = T8 or hand = T7 or hand = 98 or hand = 97 or hand = 96 or hand = 95 suited or hand = 87 or hand = 86 or hand = 85 suited or hand = 76 or hand = 75 suited or hand = 65 or hand = 64 suited) and not (pairinhand) call force
+
+
+
+
+When (in smallblind or stilltoact = 1) and (botslastaction = none or botsactionsonthisround = 0) and raises = 1 and stacksize > 11 and amounttocall = 1 and (hand = A or hand = K suited or hand = KQ or hand = KJ or hand = KT or hand = K9 or hand = K8 or hand = K7 or hand = Q suited or hand = QJ or hand = QT or hand = Q9 or hand = Q8 or hand = J suited or hand = JT or hand = J9 or hand = J8 or hand = J7 or hand = T9 or hand = T8 or hand = T7 or hand = 98 or hand = 97 or hand = 96 suited or hand = 87 or hand = 86 suited or hand = 76 or hand = 75 suited or hand = 65 or hand = 64 suited) and not (hand = Q2 or hand = Q3 or hand = J2 or hand = J3) and not (pairinhand) call force
+
+When (in smallblind or stilltoact = 1) and (botslastaction = none or botsactionsonthisround = 0) and raises = 1 and stacksize > 15 and amounttocall = 2 and (hand = A suited or hand = AJ or hand = AT or hand = A9 or hand = A8 or hand = K suited or hand = KQ or hand = KJ or hand = KT or hand = K9 or hand = Q suited or hand = QJ or hand = QT or hand = Q9 or hand = J suited or hand = JT or hand = J9 or hand = J8 suited or hand = T9 or hand = T8 or hand = T7 suited or hand = 98 or hand = 97 suited or hand = 87 or hand = 86 suited or hand = 76 suited or hand = 65 suited) and not (hand = K2 or hand = K3 or hand = K4 or hand = K5 or hand = K6 or hand = Q2 or hand = Q3 or hand = Q4 or hand = Q5 or hand = Q6 or hand = J2 or hand = J3 or hand = J4 or hand = J5 or hand = J6) call force
+
+When (in smallblind or stilltoact = 1) and (botslastaction = none or botsactionsonthisround = 0) and raises = 1 and stacksize > 17 and amounttocall <= 3 and (hand = AQ or hand = AJ or hand = AT suited or hand = A9 suited or hand = A8 suited or hand = A7 suited or hand = KQ or hand = KJ suited or hand = QJ suited or hand = JT suited or hand = T9 suited or hand = 98 suited or hand = 99 or hand = 88 or hand = 77) call force
+
+
+When (in button or stilltoact = 2) and (botslastaction = none or botsactionsonthisround = 0) and raises = 0 and calls >= 1 and amounttocall = 1 and stacksize > 17 and (hand = A or hand = KQ or hand = KJ or hand = KT or hand = K9 or hand = K8 or hand = K7 suited or hand = QJ or hand = QT or hand = Q9 or hand = Q8 or hand = Q7 suited or hand = JT or hand = J9 or hand = T9 or hand = 98 or pairinhand or hand = KT or hand = QT or hand = J9 or hand = J8 or hand = J7 or hand = T8 suited or hand = T7 suited or hand = 97 suited or hand = 87 or hand = 86 suited or hand = 85 suited or hand = 76 suited) and not (hand = AA or hand = KK or hand = QQ or hand = JJ or hand = AK or hand = AQ or hand = AJ suited) call force
+
+
+
+When (in button or stilltoact = 2 or stilltoact = 3) and (botslastaction = none or botsactionsonthisround = 0) and raises = 1 and amounttocall <= 4 and (hand = AQ or hand = AJ or hand = AT suited or hand = A9 suited or hand = A8 suited or hand = A7 suited or hand = KQ or hand = KJ suited or hand = QJ suited or hand = JT suited or hand = T9 suited or hand = 98 suited or hand = 99 or hand = 88 or hand = 77) call force
+
+When (in button or stilltoact = 2) and (botslastaction = none or botsactionsonthisround = 0) and raises = 1 and amounttocall <= 3 and (hand = A suited or hand = KJ or hand = QJ or hand = KT suited or hand = QT suited or hand = JT or hand = J9 suited or hand = 87 suited or hand = 66 or hand = 55 or hand = 44 or hand = 33 or hand = 22) call force
+
+When (in button or stilltoact = 2) and (botslastaction = none or botsactionsonthisround = 0) and raises = 1 and calls = 0 and amounttocall <= 2 and (hand = A suited or hand = KT or hand = K9 suited or hand = K8 suited or hand = K7 suited or hand = QT or hand = Q9 suited or hand = Q8 suited or hand = J8 suited or hand = J7 suited or hand = T8 suited or hand = T7 suited or hand = T9 or hand = 76 suited) call force
+
+When (in button or stilltoact = 2 or stilltoact = 3) and (botslastaction = none or botsactionsonthisround = 0) and raises = 0 and calls >= 1 and amounttocall = 1 and (hand = K suited  or hand = Q9 or hand = Q8 or hand = J9 or hand = J8 suited or hand = T9 or hand = 98 or hand = 87) call force
+
+
+
+//4-betting
+
+when raises = 1 and (hand = AA or hand = KK or hand = AK suited) and amounttocall < 22% stacksize raisepot force
+
+when raises = 2 and (botslastaction = none or botsactionsonthisround = 0) and (hand = AA or hand = KK or hand = AK suited) and amounttocall < 22% stacksize raisepot force
+
+when botslastaction = raise and raises = 1 and opponents = 1 and position = last and (hand = QQ or hand = AK) and amounttocall < 20% stacksize and random <= 50 raisepot force
+
+
+
+
+
+
+
+
+
+
+
+
+
+flop
+
+
+When opponents = 1 and folds = 0 and raisesbeforeflop and botslastaction = call and bets = 1 and raises = 0 and have2ndtoppair and not (board = A or board = K or flushpossible or paironboard or morethanonestraightpossibleonflop) and amounttocall < 12% stacksize and random <= 33 raisepot force
+
+When opponents = 1 and folds = 0 and raisesbeforeflop and botslastaction = call and bets = 1 and raises = 0 and have2ndtoppair and not (board = A or board = K or flushpossible or paironboard or morethanonestraightpossibleonflop) and amounttocall < 17% stacksize call force
+
+
+
+When botslastaction = raise and bets = 0 and raises = 0 and opponents = 1 and folds = 0 bet 50% force
+
+When botslastaction = bet and bets = 0 and raises = 1 and opponents = 1 and folds = 0 and amounttocall < 30% potsize and (hand = A or overcards = 2 or havepair or haveflushdraw or havestraightdraw) and random <= 20 raisemax force
+
+When botslastaction = raise and bets = 0 and raises = 0 and checks = 1 and opponents = 1 and folds = 0 and have2ndtoppair and overcards = 1 and haveflushdraw and not (flushpossible or straightpossible or paironboard) bet 50% force
+
+
+When opponents = 1 and folds = 0 and bets = 1 and raises = 0 and suitsonflop = 1 and havetoppair and (board = A or board = K or board = Q or board = J) and amounttocall < 32% stacksize and stacksize > 15 call force
+
+When opponents = 1 and folds = 0 and botslastpreflopaction = call and bets = 1 and raises = 0 and havestraightdraw and overcards >= 1 and not (flushpossible or straightpossible or paironboard) and betsize <= 5 call force
+
+When checks = 1 and bets = 1 and raises = 0 and botslastaction = check and not (opponents > 2 or straightpossible or position = last) and botsactionsonthisround = 1 and suitsonboard = 1 and havetoppair and (board = A or board = K or board = Q or board = J) and overcards = 1 and amounttocall < 46% potsize call force
+
+When haveinsidestraightdraw and haveflushdraw and not (flushpossible or straightpossible or paironboard or havepair) and bets = 1 and raises = 0 and amounttocall < 17% stacksize and amounttocall < 46% potsize call force
+
+When opponents = 1 and folds = 0 and position = first and botslastpreflopaction = call and botslastaction = check and bets = 1 and raises = 0 and have2ndtoppair and not (flushpossible or straightpossible or paironboard) and amounttocall < 15% stacksize call force
+
+When opponents = 1 and folds = 0 and haveinsidestraightdraw and overcards = 2 and (hand = AK) and suitsonboard = 3 and not (straightpossible or paironboard) and bets = 0 and raises = 0 and potsize < 30% stacksize bet 50% force
+
+When opponents = 1 and folds = 0 and bets = 0 and raises = 1 and botslastaction = bet and haveinsidestraightdraw and overcards = 2 and (hand = AK) and suitsonboard = 3 and not (straightpossible or paironboard) and amounttocall < 23% stacksize call force
+
+When opponents <= 2 and (board = 22 or board = 33 or board = 44 or board = 55 or board = 66) and not (board = 8 or board = 9 or board = T or board = J or board = Q or board = K or board = A or tripsonboard) and (hand = 22 or hand = 33 or hand = 44 or hand = 55 or hand = 66 or hand = 77 or hand = 88 or hand = 99) and bets = 0 and raises = 0 and potsize < 40% stacksize bet 50% force
+
+
+When opponents = 2 and havestraightdraw and bets = 1 and raises = 0 and not (straightpossible or flushpossible or paironboard) and amounttocall < 16% stacksize call force
+
+When opponents = 2 and haveinsidestraightdraw and (suitsonboard = 3 or overcards >= 1) and bets = 1 and raises = 0 and not (straightpossible or flushpossible or paironboard) and amounttocall < 16% stacksize call force
+
+When opponents = 2 and haveinsidestraightdraw and bets = 1 and raises = 0 and not (straightpossible or flushpossible or paironboard) and amounttocall < 8% stacksize call force
+
+
+
+
+
+
+When overcards = 2 and haveinsidestraightdraw and havebackdoorflushdraw and suitsinhand = 1 and not (paironboard or flushpossible or pairinhand or threecardstraightonboard) and bets = 1 and raises = 0 and amounttocall < 15% stacksize call force
+
+When havestraightdraw and overcards >= 1 and havebackdoorflushdraw and suitsinhand = 1 and not (paironboard or flushpossible or pairinhand or threecardstraightonboard) and bets = 1 and raises = 0 and amounttocall < 13% stacksize call force
+
+When haveoverpair and opponents <= 2 and (hand = AA or hand = KK or hand = QQ or hand = JJ) and bets = 1 and raises = 0 and not (flushpossible or straightpossible or paironboard) and amounttocall > 37% stacksize raisemax force
+
+When haveoverpair and opponents <= 2 and (hand = AA or hand = KK or hand = QQ or hand = JJ) and bets = 1 and raises = 0 and not (flushpossible or straightpossible or paironboard) and amounttocall < 38% stacksize call force
+
+When have2ndtoppair and overcards = 1 and (hand = A or hand = K or hand = Q) and opponents <= 2 and havebackdoorflushdraw and suitsinhand = 1 and not (flushpossible or straightpossible or paironboard) and bets = 1 and raises = 0 and amounttocall < 40% stacksize call force
+
+
+When overcards >= 1 and haveflushdraw and havestraightdraw and bets = 1 and raises = 0 and not (flushpossible or straightpossible or paironboard) and amounttocall > 15% stacksize and amounttocall < 50% stacksize raisemax force
+
+
+
+
+
+
+//Check-raising
+
+When (inbigblind or insmallblind) and botcalledbeforeflop and not (botraisedbeforeflop) and bets = 0 and raises = 0 and (opponents <= 2) and position = first and stacksize > 25 user_crflopsetup
+
+When user_crflopsetup and opponents = 1 and folds = 0 and bets = 0 and raises = 0 and random <= 20 user_crfloptrigger
+
+When user_crflopsetup and opponents = 1 and folds = 0 and bets = 0 and raises = 0 and haveinsidestraightdraw and overcards = 2 and not (flushpossible or board = KK or board = QQ) user_crfloptrigger
+
+When user_crflopsetup and opponents = 1 and folds = 0 and bets = 0 and raises = 0 and havestraightdraw and overcards >= 1 and random <= 20 and not (flushpossible or paironboard or straightpossible) user_crfloptrigger
+
+When user_crflopsetup and opponents <= 2 and folds = 0 and bets = 0 and raises = 0 and (haveset or havetwopair) and not (flushpossible or straightpossible or paironboard) and random <= 65 user_crfloptrigger
+
+When user_crflopsetup and opponents <= 2 and folds = 0 and bets = 0 and raises = 0 and haveoverpair and not (flushpossible or straightpossible or paironboard or board = KQ or board = KJ or board = QJ) and random <= 50 user_crfloptrigger
+
+When user_crflopsetup and opponents <= 2 and folds = 0 and bets = 0 and raises = 0 and havetoppair and havebestkicker and not (flushpossible or straightpossible or paironboard or board = AK or board = AQ or board = AJ or board = AT or board = KQ or board = KJ or board = QJ or board = KT or board = QT or board = JT) and random <= 50 user_crfloptrigger
+
+When user_crfloptrigger and bets = 0 and raises = 0 and calls = 0 call force
+
+When user_crfloptrigger and bets = 1 and calls = 0 and raises = 0 and amounttocall < 15% stacksize raisepot force
+
+
+
+
+When opponents = 1 and folds = 0 and flushpossible and have2ndtoppair and (hand = A) and overcards = 1 and (havenutflushdraw or have2ndnutflushdraw) and botslastaction = bet and amounttocall < 25% stacksize call force
+
+When opponents = 1 and folds = 0 and flushpossible and havetoppair and (board = A) and (havenutflushdraw or have2ndnutflushdraw) and botslastaction = bet and raises = 1 and amounttocall < 25% stacksize call force
+
+
+When opponents = 1 and folds = 0 and haveflushdraw and haveinsidestraightdraw and overcardsonboard <= 1 and botslastaction = bet and raises = 1 and not (flushpossible or straightpossible or paironboard or board = A) and amounttocall < 30% stacksize raisemax force
+
+
+When opponents = 1 and folds = 0 and havetoppair and (board = A or board = K or board = Q or board = J) and (havebestkicker or have2ndbestkicker or have3rdbestkicker) and botslastaction = bet and raises = 1 and not (flushpossible or straightpossible or paironboard) and amounttocall < 33% stacksize call force
+
+
+When opponents = 1 and folds = 0 and ThreeCardStraightOnBoard and pairinhand and haveoverpair and havestraightdraw and not (flushpossible or board = K or board = Q or board = 2) and botslastaction = bet and raises = 1 and amounttocall < 26% stacksize call force
+
+
+When position = last and botslastaction = bet and raises = 1 and havetoppair and not (opponents >= 3 or flushpossible or paironboard or morethanonestraightpossibleonflop) and amounttocall < 25% stacksize call force
+
+
+When position = last and botslastaction = bet and raises = 1 and have2ndtoppair and overcards = 1 and (hand = A or hand = K) and not (opponents >= 3 or flushpossible or paironboard or straightpossible) and amounttocall < 25% stacksize call force
+
+
+When position = last and botslastaction = bet and raises = 1 and have2ndoverpair and not (opponents >= 3 or flushpossible or paironboard or straightpossible) and amounttocall < 25% stacksize call force
+
+
+
+
+When opponents = 1 and folds = 0 and position = last and checks = 1 and raises = 1 and botslastaction = bet and suitsinhand = 1 and havebackdoorflushdraw and (board = 22 or board = 33 or board = 44 or board = 55 or board = 66) and havetoppair and (board = A or board = K or board = Q) and amounttocall > 21% stacksize and amounttocall < 47% stacksize raisemax force
+
+When opponents = 1 and folds = 0 and position = last and checks = 1 and raises = 1 and botslastaction = bet and suitsinhand = 1 and havebackdoorflushdraw and (board = 22 or board = 33 or board = 44 or board = 55 or board = 66) and havetoppair and (board = A or board = K or board = Q or board = J) and amounttocall < 32% stacksize call force
+
+When opponents = 1 and folds = 1 and position = last and checks = 1 and raises = 1 and botslastaction = bet and haveoverpair and (board = 22 or board = 33 or board = 44 or board = 55 or board = 66 or board = 77) and (hand = 99 or hand = TT or hand = JJ or hand = QQ or hand = KK or hand = AA) and amounttocall > 21% stacksize and amounttocall < 47% stacksize raisemax force
+
+When opponents = 1 and folds = 1 and position = last and checks = 1 and raises = 1 and botslastaction = bet and haveoverpair and (board = 22 or board = 33 or board = 44 or board = 55 or board = 66 or board = 77) and (hand = 99 or hand = TT or hand = JJ or hand = QQ or hand = KK or hand = AA) and amounttocall < 18% stacksize call force
+
+When opponents = 1 and folds = 0 and position = last and checks = 1 and raises = 1 and botslastaction = bet and flushpossible and overcards = 2 and (hand = A) and (hand = K or hand = Q or hand = J) and haveflushdraw and amounttocall > 21% stacksize and amounttocall < 43% stacksize and random <= 50 raisemax force
+
+When opponents = 1 and folds = 0 and position = last and checks = 1 and raises = 1 and botslastaction = bet and flushpossible and overcards = 2 and (hand = A) and (hand = K or hand = Q or hand = J) and haveflushdraw and not (threecardstraightonboard) and amounttocall < 27% stacksize call force
+
+When opponents = 1 and folds = 0 and position = last and checks = 1 and raises = 1 and botslastaction = bet and (hand = AA or hand = KK) and haveoverpair and not (threecardstraightonboard or flushpossible or paironboard) and amounttocall > 20% stacksize raisemax force
+
+When opponents = 1 and folds = 0 and position = last and checks = 1 and raises = 1 and botslastaction = bet and (hand = AA or hand = KK or hand = QQ) and haveoverpair and not (threecardstraightonboard or flushpossible or paironboard) and amounttocall < 30% stacksize call force
+
+
+
+When opponents = 1 and folds = 0 and suitsinhand = 1 and haveinsidestraightdraw and havebackdoorflushdraw and not (straightpossible or flushpossible or paironboard or pairinhand) and bets = 1 and raises = 0 and amounttocall < 27% stacksize call force
+
+When opponents = 1 and folds = 0 and (haveinsidestraightdraw or havebackdoorflushdraw) and not (straightpossible or flushpossible or paironboard or pairinhand) and bets = 1 and raises = 0 and amounttocall < 20% stacksize call force
+
+When opponents = 1 and folds = 0 and position = first and bets = 1 and botslastaction = raise and flushpossible and haveflushdraw and havetoppair and not (haveflush or hand = 2 or hand = 3 or hand = 4 or hand = 5 or hand = 6 or morethanonestraightpossibleonflop) and (board = A or board = K or board = Q or board = J) and amounttocall > 16% stacksize and amounttocall < 33% potsize raisemax force
+
+When opponents = 1 and folds = 0 and position = first and bets = 1 and botslastaction = raise and flushpossible and haveflushdraw and havetoppair and not (haveflush or hand = 2 or hand = 3 or hand = 4 or hand = 5 or hand = 6 or morethanonestraightpossibleonflop) and (board = A or board = K or board = Q or board = J) and amounttocall < 20% stacksize call force
+
+When opponents = 1 and folds = 0 and suitsinhand = 1 and havebackdoorflushdraw and (hand = A or hand = K or hand = Q or hand = J or hand = T) and not (straightpossible or flushpossible or paironboard) and bets = 1 and raises = 0 and amounttocall < 16% stacksize call force
+
+When opponents = 1 and folds = 0 and suitsinhand = 1 and havebackdoorflushdraw and (hand = A or hand = K or hand = Q or hand = J or hand = T) and not (straightpossible or flushpossible or paironboard or overcardsonboard > 1) and (board = K or board = Q or board = J or board = T or board = 9) and bets = 1 and raises = 0 and amounttocall < 21% stacksize call force
+
+When opponents = 1 and folds = 0 and suitsinhand = 1 and havenutflushdraw and overcards >= 1 and (hand = A) and bets = 1 and raises = 0 and not (flushpossible or paironboard) and amounttocall < 16% stacksize call force
+
+When opponents = 1 and folds = 0 and suitsinhand = 1 and havenutflushdraw and overcards >= 1 and (hand = A) and bets = 1 and raises = 0 and not (flushpossible or paironboard or threecardstraightonboard) and amounttocall < 23% stacksize call force
+
+When opponents = 1 and folds = 0 and position = first and suitsinhand = 1 and havenutflushdraw and overcards >= 1 and (hand = A) and bets = 0 and raises = 0 and not (flushpossible or botislastraiser or havepair) call force
+
+
+
+When opponents >= 2 and havetoppair and not (havebestkicker or have2ndbestkicker or have3rdbestkicker or position = last or botislastraiser or haveset or havetrips or havetwopair or havenutflushdraw or havestraightdraw) and bets = 0 and raises = 0 call force
+
+
+When opponents = 2 and flushpossible and (hand = AA or hand = KK) and haveoverpair and not (straightpossible or paironboard or haveflushdraw) and bets = 1 and raises = 0 and amounttocall < 9% stacksize call force
+
+When opponents = 2 and flushpossible and (hand = AA or hand = KK) and haveoverpair and not (straightpossible or paironboard or haveflushdraw) and bets = 1 and raises = 0 and amounttocall < 46% potsize and amounttocall < 14% stacksize call force
+
+When opponents = 2 and suitsinhand = 1 and havebackdoorflushdraw and havepair and bets = 1 and raises = 0 and not (flushpossible or morethanonestraightpossibleonflop or paironboard or havetoppair) and  amounttocall < 9% stacksize call force
+
+When opponents = 2 and suitsinhand = 1 and havebackdoorflushdraw and havepair and bets = 1 and raises = 0 and not (flushpossible or morethanonestraightpossibleonflop or paironboard or havetoppair or board = A or board = K or board = Q or board = J) and  amounttocall < 16% stacksize call force
+
+When opponents <= 2 and suitsinhand = 1 and havebackdoorflushdraw and havetoppair and (board = A or board = K or board = Q) and (hand = A or hand = K or hand = Q) and not (morethanonestraightpossibleonflop or flushpossible or paironboard) and botslastaction = bet and bets = 0 and raises = 1 and amounttocall < 22% stacksize call force
+
+When opponents <= 2 and suitsinhand = 1 and haveflushdraw and (hand = A or hand = K or hand = Q or hand = J) and overcards >= 1 and (board = 22 or board = 33 or board = 44 or board = 55 or board = 66 or board = 77) and not (tripsonboard) and bets = 1 and raises = 0 and raises = 0 and amounttocall < 44% potsize and amounttocall < 17% stacksize call force
+
+When opponents <= 2 and have2ndoverpair and (hand = KK or hand = QQ or hand = JJ or hand = TT) and botslastaction = check and checks = 1 and not (position = last or morethanonestraightpossibleonflop or flushpossible or paironboard) and bets = 1 and raises = 0 and amounttocall < 45% potsize and amounttocall < 15% stacksize call force
+
+When opponents <= 2 and suitsinhand = 1 and havebackdoorflushdraw and botslastaction = check and checks = 1 and not (position = last or morethanonestraightpossibleonflop or flushpossible or paironboard or havetoppair or board = A or board = K or board = Q or board = J) and havepair and bets = 1 and raises = 0 and amounttocall < 19% stacksize call force
+
+
+
+
+
+when opponents = 1 and folds = 0 and bets = 1 and raises = 0 and amounttocall < 6 and haveinsidestraightdraw and havebackdoorflushdraw and overcards >= 1 and not (flushpossible or straightpossible or paironboard or haveoverpair or havetoppair) call force
+
+
+When havetoppair and not (havebestkicker or have2ndbestkicker or have3rdbestkicker or havetwopair or haveset or paironboard or straightpossible or flushpossible or board = A or board = K or board = Q or board = J) and opponents = 1 and folds = 0 and position = first and botslastaction = check and bets = 1 and raises = 0 and amounttocall < 9 and amounttocall < 44% potsize and amounttocall < 24% stacksize and stacksize > 14 call force 
+
+When (havetoppair or haveoverpair) and not (morethanonestraightpossibleonflop or flushpossible or board = AA or board = KK or board = QQ or board = JJ or board = TT or opponents > 2) and botslastaction = bet and totalinvested > 75% stacksize raisemax force 
+
+
+When opponents = 1 and folds = 0 and botslastpreflopaction = raise and checks = 1 and botslastaction = bet and position = last and raises = 1 and havetoppair and not (straightpossible or flushpossible or paironboard or havebestkicker or havetwopair or haveset) call force
+
+When opponents = 1 and folds = 0 and botslastpreflopaction = raise and checks = 1 and botslastaction = bet and position = last and raises = 1 and haveoverpair and not (straightpossible or flushpossible) and (board = 22 or board = 33 or board = 44 or board = 55 or board = 66 or board = 77) call force
+
+
+When opponents = 1 and folds = 0 and not (botraisedbeforeflop or flushpossible or straightpossible or paironboard or board = A or board = K or board = QJ or board = KT or board = QT or board = JT) and have2ndoverpair and bets = 1 and raises = 0 and amounttocall < 20% stacksize and random <= 20 raisepot force
+
+When opponents = 1 and folds = 0 and not (botraisedbeforeflop or flushpossible or straightpossible or paironboard or board = A or board = K or board = QJ or board = KT or board = QT or board = JT) and have2ndoverpair and bets = 1 and raises = 0 and amounttocall < 20% stacksize call force
+
+
+When botslastpreflopaction = raise and botslastaction = bet and opponents = 1 and folds = 0 and position = last and raises = 1 and checks = 1 and not (flushpossible or straightpossible or board = QQ or board = JJ or board = TT or board = 99 or board = QJ or board = KT or board = QT or board = JT or hand = AA or hand = KK) and (haveoverpair or have2ndoverpair or havetoppair or havestraightdraw) and amounttocall < 17% stacksize call force
+
+
+When botslastpreflopaction = raise and botslastaction = bet and opponents = 1 and folds = 0 and position = last and raises = 1 and not (flushpossible or straightpossible or board = A or board = QQ or board = JJ or board = TT or board = 99 or board = QJ or board = KT or board = QT or board = JT or hand = AA or hand = KK) and havebackdoorflushdraw and overcards >= 1 and (hand = A or hand = K) and suitsinhand = 1 and amounttocall < 12% stacksize call force
+
+When botslastpreflopaction = raise and botslastaction = bet and opponents = 1 and folds = 0 and position = last and raises = 1 and not (flushpossible or straightpossible or board = QQ or board = JJ or board = TT or board = 99 or board = QJ or board = KT or board = QT or board = JT or havebestkicker or have2ndbestkicker or havetrips or haveset or havetwopair) and (board = A or board = K) and havetoppair and amounttocall < 22% stacksize call force
+
+
+
+When opponents = 2 and folds = 0 and (hand = A suited) and havebottompair and overcards = 1 and havebackdoorflushdraw and not (flushpossible or straightpossible or paironboard) and bets = 1 and raises = 0 and amounttocall < 17% stacksize call force
+
+
+When opponents = 2 and folds = 0 and checks = 1 and bets = 1 and botslastaction = check and have2ndtoppair and not (flushpossible or straightpossible or paironboard or board = 2 or board = 3 or board = 4 or hand = 2 or hand = 3 or hand = 4 or hand = 5 or haveset or havetwopair) and (hand = A or hand = K or hand = Q or hand = J or hand = T or hand = 9) and amounttocall < 17% stacksize call force
+
+
+When overcards = 2 and havenutstraightdraw and opponents <= 2 and folds = 0 and bets = 0 and raises = 0 and (position = last or checks = 1 or botslastaction = raise) and not (flushpossible or board = JJ or board = TT or straightpossible) bet 50% force
+
+When opponents = 1 and folds = 0 and position = last and checks = 1 and bets = 0 and raises = 0 and not (flushpossible or paironboard) and overcards = 2 and havenutstraightdraw bet 50% force
+
+
+When opponents = 1 and folds = 0 and raisesbeforeflop and bets = 1 and raises = 0 and not (botraisedbeforeflop or flushpossible or straightpossible or paironboard or havetwopair or haveset) and (havebottompair or Have3rdOverPair) and (hand = A) and amounttocall < 39% potsize call force
+
+
+When opponents = 2 and folds = 0 and checks >= 1 and bets = 0 and raises = 0 and overcards = 2 and havestraightdraw and not (flushpossible or paironboard or morethanonestraightpossibleonflop) and potsize < 30% stacksize bet 50% force
+
+
+
+
+
+When insmallblind and opponents = 1 and folds = 0 and bets = 0 and raises = 0 and botslastaction = call and havepair and not (raisesbeforeflop or haveset or havetrips) bet 50% force
+
+When opponents = 2 and position = last and botslastaction = raise and checks = 2 and bets = 0 and raises = 0 and (haveinsidestraightdraw or havestraightdraw) and overcardsonboard <= 1 and not (straightpossible or flushpossible or paironboard or board = A)  bet 50% force
+
+When opponents >= 3 and (hand = A) and havenutflushdraw and overcards = 2 and bets = 0 and raises = 0 and checks >= 1 and not (position = first or paironboard or flushpossible) bet 50% force
+
+
+When opponents = 1 and folds = 0 and botraisedbeforeflop and raisesbeforeflop and botslastaction = call and have2ndtoppair and overcards = 1 and bets = 1 and raises = 0 and not (board = KQ or board = QJ or flushpossible or straightpossible or paironboard) and amounttocall < 45% potsize call force
+
+When opponents = 1 and folds = 0 and botraisedbeforeflop and botslastaction = raise and position = last and bets = 1 and raises = 0 and checks = 0 and have2ndtoppair and overcards = 1 and (hand = A or hand = K) and suitsinhand = 1 and havebackdoorflushdraw and not (straightpossible or paironboard) and amounttocall < 42% stacksize call force
+
+When opponents = 1 and folds = 0 and position = last and checks = 1 and raises = 1 and botslastaction = bet and havetoppair and (board = A) and (hand = K or hand = Q or hand = J or hand = T) and not (flushpossible or straightpossible or paironboard) and amounttocall > 35% stacksize raisemax force
+
+When opponents = 1 and folds = 0 and position = last and checks = 1 and raises = 1 and botslastaction = bet and havetoppair and (board = K) and (hand = A or hand = Q) and not (flushpossible or straightpossible or paironboard) and amounttocall > 35% stacksize raisemax force
+
+When opponents = 1 and folds = 0 and position = last and checks = 1 and raises = 1 and botslastaction = bet and havetoppair and (board = A) and (hand = K or hand = Q or hand = J or hand = T) and not (flushpossible or straightpossible or paironboard) call force
+
+When opponents = 1 and folds = 0 and position = last and checks = 1 and raises = 1 and botslastaction = bet and havetoppair and (board = K) and (hand = A or hand = Q) and not (flushpossible or straightpossible or paironboard) call force
+
+When opponents = 1 and folds = 0 and position = last and checks = 1 and bets = 0 and raises = 0 and havestraightdraw and overcards >= 1 and hand = A and not (flushpossible or ThreeCardStraightOnBoard or paironboard) bet 50% force
+
+When opponents = 1 and folds = 0 and position = last and checks = 1 and raises = 1 and botslastaction = bet and havestraightdraw and overcards >= 1 and hand = A and not (flushpossible or ThreeCardStraightOnBoard or paironboard) and amounttocall < 50% stacksize call force
+
+When opponents = 1 and folds = 0 and position = last and checks = 1 and raises = 1 and botslastaction = bet and havestraightdraw and overcards >= 1 and hand = A and not (flushpossible or ThreeCardStraightOnBoard or paironboard) and amounttocall < 40% stacksize raisemax force
+
+
+When opponents = 1 and folds = 0 and botraisedbeforeflop and raisesbeforeflop and botslastaction = raise and bets = 0 and raises = 0 and position = first and overcards = 2 and suitsinhand = 1 and (hand = AK or hand = AQ or hand = KQ or hand = KJ or hand = QJ) and havebackdoorflushdraw and not (morethanonestraightpossibleonflop or flushpossible or paironboard) bet 50% force
+
+When opponents = 1 and folds = 0 and botraisedbeforeflop and raisesbeforeflop and botslastaction = bet and bets = 0 and raises = 1 and position = first and overcards = 2 and suitsinhand = 1 and (hand = AK or hand = AQ or hand = KQ or hand = KJ or hand = QJ) and havebackdoorflushdraw and not (morethanonestraightpossibleonflop or flushpossible or paironboard) call force
+
+
+When opponents = 1 and folds = 0 and (botraisedbeforeflop or raisesbeforeflop) and not (botraisedbeforeflop and raisesbeforeflop) and not (flushpossible or straightpossible or paironboard) and have2ndtoppair and bets = 1 and raises = 0 call force
+
+When opponents = 1 and folds = 0 and (hand = AK) and paironboard and not (tripsonboard or board = Q or board = J or board = T or board = 9) and stacksize < 15 and raises = 0 raisemax force
+
+When opponents = 1 and folds = 0 and (hand = AK) and paironboard and not (tripsonboard or board = Q or board = J or board = T) and totalinvested > 95% stacksize raisemax force
+
+
+When opponents = 1 and folds = 0 and position = last and checks = 1 and raises = 1 and botslastaction = bet and overcards = 2 and haveflushdraw and not (board = A or board = K or board = Q or board = J or threecardstraightonboard or flushpossible or paironboard) and (hand = A) and amounttocall < 22% stacksize call force
+
+When opponents = 1 and folds = 0 and position = last and checks = 1 and raises = 1 and botslastaction = bet and overcards = 2 and haveflushdraw and not (board = A or board = K or board = Q or board = J or threecardstraightonboard or flushpossible or paironboard) and amounttocall < 21% stacksize call force
+
+When opponents = 1 and folds = 0 and flushpossible and (have2ndnutflushdraw or have3rdnutflushdraw or have4thnutflushdraw or have5thnutflushdraw) and haveinsidestraightdraw and bets = 1 and raises = 0 and not (haveflush or morethanonestraightpossibleonflop) and amounttocall < 42% potsize and amounttocall < 12% stacksize call force
+
+When opponents = 1 and folds = 0 and flushpossible and (have2ndnutflushdraw or have3rdnutflushdraw) and bets = 1 and raises = 0 and not (haveflush or morethanonestraightpossibleonflop) and amounttocall < 15% stacksize call force
+
+When opponents = 1 and folds = 0 and flushpossible and (havenutflushdraw or have2ndnutflushdraw) and (bets = 1 or raises = 1) and not (haveflush) and amounttocall < 9% stacksize call force
+
+When opponents = 2 and botslastaction = check and checks = 1 and not (position = last or board = A or flushpossible or paironboard or morethanonestraightpossibleonflop) and bets = 1 and raises = 0 and have2ndoverpair and (hand = QQ or hand = JJ or hand = TT or hand = 99 or hand = 88 or hand = 77) and amounttocall < 11% stacksize call force
+
+
+When opponents = 2 and botslastaction = check and checks = 1 and not (position = last or straightpossible) and flushpossible and bets = 1 and raises = 0 and havetoppair and (board = A or board = K or board = Q or board = J) and amounttocall < 22% stacksize call force
+
+
+When opponents = 2 and botslastaction = check and checks = 1 and not (position = last) and bets = 1 and raises = 0 and havestraightdraw and haveflushdraw and not (flushpossible or straightpossible) and amounttocall < 35% stacksize call force
+
+
+
+
+
+
+
+
+
+
+
+//improved heads up play on small pair boards 
+
+When paironboard and not (board = A or board = K or board = Q or board = J or board = T or board = 9) and opponents = 1 and folds = 0 and bets = 1 and raises = 0 and amounttocall < 20% stacksize and (hand = AK or hand = AQ or hand = AJ or havepair or haveflushdraw or havestraightdraw) and not (havetrips or havefullhouse or tripsonboard) and random <= 33 raisemin force
+
+When paironboard and not (board = A or board = K or board = Q or board = J or board = T or board = 9) and opponents = 1 and folds = 0 and bets = 1 and raises = 0 and amounttocall < 20% stacksize and (hand = AK or hand = AQ or hand = AJ or havepair or haveflushdraw or havestraightdraw) and not (havetrips or havefullhouse or tripsonboard) call force
+
+
+
+
+//better double draw board play for backdoorflushdraw
+
+when havestraightdraw and havebackdoorflushdraw and suitsinhand = 1 and opponents <= 2 and bets = 1 and raises = 0 and amounttocall < 20% stacksize and not (paironboard or flushpossible or straightpossible) and random <= 70 call force
+
+when havestraightdraw and havebackdoorflushdraw and suitsinhand = 1 and opponents = 1 and bets = 1 and raises = 0 and amounttocall < 20% stacksize and not (paironboard or flushpossible or straightpossible) raisepot force
+
+
+When opponents = 1 and folds = 0 and have2ndoverpair and not (board = A or board = K or board = Q or board = J or straightpossible or paironboard) and suitsonboard = 3 and bets = 1 and raises = 0 and amounttocall <= 5 and amounttocall < 43% potsize call force
+
+
+When (inbigblind or insmallblind) and raisesbeforeflop and botslastpreflopaction = call and position = first and opponents = 1 and bets = 1 and raises = 0 and havetoppair and not (havebestkicker or have2ndbestkicker or paironboard or flushpossible) and not ( board = K  and StraightPossible )  and not ( board = Q J T  or board = J T 9  or board = T 9 8  or board = 9 8 7  or board = 8 7 6 ) and amounttocall < 10 and stacksize > 20 call force 
+
+
+When (inbigblind or insmallblind) and raisesbeforeflop and botslastpreflopaction = call and position = first and opponents = 1 and bets = 1 and raises = 0 and have2ndtoppair and overcards = 1 and not ( board = K  and StraightPossible )  and not ( board = Q J T  or board = J T 9  or board = T 9 8  or board = 9 8 7  or board = 8 7 6 ) and amounttocall < 10 and stacksize > 20 call force 
+
+When opponents = 1  and bets = 1  and raises = 0 and folds = 0 and not (board = A or board = K or board = Q or straightpossible or paironboard) and suitsonboard = 3 and have2ndtoppair and (hand = A or hand = K) and amounttocall < 8 and stacksize > 20 call force 
+
+
+When opponents = 1 and folds = 0 and havestraightdraw and not (straightpossible or flushpossible or paironboard or board = A or havepair or haveflushdraw) and overcardsonboard <= 1 and bets = 1 and folds = 0 and amounttocall < 7 and amounttocall < 48% potsize call force
+
+When opponents = 1 and folds = 0 and haveoverpair and paironboard and botslastaction = bet and raises = 1 and amounttocall < 17% stacksize call force
+
+
+When opponents = 1 and folds = 0 and position = last and checks = 1 and raises = 1 and botslastaction = bet and have2ndtoppair and hand = A and not (havetwopair or paironboard or flushpossible or morethanonestraightpossibleonflop) and amounttocall < 21% stacksize call force
+
+When opponents = 1 and folds = 0 and position = last and checks = 1 and raises = 1 and botslastaction = bet and have2ndoverpair and not (paironboard or flushpossible or morethanonestraightpossibleonflop or board = A or board = K) and random <= 75 call force
+
+When opponents = 1 and folds = 0 and havetwopair and raises = 1 and botslastaction = bet and not (havetoptwopair or flushpossible or morethanonestraightpossibleonflop or paironboard) call force
+
+
+When (hand = AK suited or hand = AQ suited) and overcards = 2 and haveflushdraw and not (flushpossible or paironboard or straightpossible) and opponents = 1 and folds = 0 and (bets = 1 or raises = 1) and amounttocall < 33% stacksize call force
+
+When have2ndtoppair and opponents <= 2 and folds = 0 and havebackdoorflushdraw and bets = 1 and raises = 0 and not (flushpossible or straightpossible or paironboard or board = A or board = K or board = Q or board = J or havetwopair or haveset) and amounttocall < 42% potsize call force
+
+
+
+when opponents = 1 and folds = 0 and position = last and botslastaction = bet and checks = 1 and raises = 1 and overcards = 2 and (hand = A or hand = K or hand = Q or hand = J) and haveinsidestraightdraw and not (flushpossible or straightpossible or paironboard) and amounttocall < 15% stacksize call force
+
+When opponents = 1 and folds = 0 and paironboard and (havetoppair or have2ndtoppair) and not (tripsonboard or havetrips or havefullhouse or havequads or hand = 2 or hand = 3 or hand = 4) and bets = 1 and raises = 0 and (amounttocall < 46% potsize or amounttocall < 5) and amounttocall < 15% stacksize call force
+
+When (hand = KQ or hand = QJ or hand = JT) and overcards = 2 and haveinsidestraightdraw and not (paironboard or flushpossible or straightpossible) and bets = 0 and raises = 0 bet 50% force
+
+
+When hand = AK suited and opponents = 1 and folds = 0 and havebackdoorflushdraw and not (haveflushdraw or straightpossible or flushpossible or paironboard or havepair or board = Q) and (board = 2 or board = 3 or board = 4 or board = 5) and bets = 1 and raises = 0 and position = last and botslastaction = raise and amounttocall < 15% stacksize and random <= 50 raisepot force
+
+When hand = AK suited and opponents = 1 and folds = 0 and havebackdoorflushdraw and not (haveflushdraw or straightpossible or flushpossible or paironboard or havepair or board = Q) and (board = 2 or board = 3 or board = 4 or board = 5) and bets = 1 and raises = 0 and amounttocall < 21% stacksize call force
+
+When (hand = AQ suited or hand = AJ suited) and opponents = 1 and folds = 0 and overcards = 2 and havebackdoorflushdraw and not (haveflushdraw or straightpossible or flushpossible or paironboard or havepair) and (board = 2 or board = 3 or board = 4) and bets = 1 and raises = 0 and amounttocall < 18% stacksize call force
+
+When hand = AK and opponents = 1 and folds = 0 and not (straightpossible or flushpossible or paironboard or havepair or board = Q) and (board = 2 or board = 3 or board = 4) and checks = 1 and bets = 0 and raises = 1 and position = last and botslastaction = bet and amounttocall < 15% stacksize and random <= 50 raisepot force
+
+When opponents = 1 and folds = 0 and checks = 1 and bets = 0 and raises = 1 and position = last and botslastaction = bet and amounttocall < 18% stacksize and have2ndtoppair and overcards = 1 and (hand = A or hand = K or hand = Q or hand = J) and not (morethanonestraightpossibleonflop or flushpossible or paironboard) call force
+
+
+When botslastaction = raise and raisesbeforeflop and opponents = 1 and folds = 0 and bets = 0 and raises = 0 and potsize < 33% stacksize bet 50% force
+
+when botslastaction = bet and botraisedbeforeflop and opponents = 1 and folds = 0 and position = first and raises = 1 and havetoppair and (board = A or board = K or board = Q or board = J or board = T or board = 9 or board = 8) and not (botcalledbeforeflop or haveset or havetwopair or paironboard or havestraight or morethanonestraightpossibleonflop or flushpossible) and amounttocall < 18% stacksize call force
+
+
+
+When opponents = 1 and folds = 0 and checks = 1 and bets = 0 and raises = 1 and position = last and botslastaction = bet and amounttocall < 23% stacksize and havepair and flushpossible and (havenutflushdraw or have2ndnutflushdraw) call force
+
+
+When opponents = 1 and folds = 0 and (hand = A suited)  and overcards = 2 and havebackdoorflushdraw and not (straightpossible or flushpossible or paironboard) and bets = 1 and raises = 0 and amounttocall < 19% stacksize and (amounttocall < 8 or amounttocall < 46% potsize) call force
+
+
+
+When opponents = 1 and folds = 0 and raises = 1 and botslastaction = bet and amounttocall < 19% stacksize and flushpossible and havetwopair and havetoppair call force
+
+
+When opponents = 1 and folds = 0 and bets = 0 and raises = 1 and botslastaction = bet and (havetoppair or have2ndtoppair) and suitsinhand = 1 and havebackdoorflushdraw and haveinsidestraightdraw and not (ThreeCardStraightOnBoard or flushpossible or paironboard) and stacksize < 23 raisemax force
+
+
+
+When opponents = 1 and folds = 0 and bets = 0 and raises = 1 and botslastaction = bet and havetoppair and overcards = 1 and not (straightpossible or flushpossible or paironboard) and amounttocall < 43% potsize  call force
+
+When opponents = 1 and folds = 0 and bets = 0 and raises = 1 and botslastaction = bet and havestraightdraw and overcards = 2 and not (ThreeCardStraightOnBoard or flushpossible or paironboard) and amounttocall < 41% potsize  call force
+
+When opponents = 1 and folds = 0 and suitsonboard = 1 and flushpossible and haveflushdraw and (haveoverpair or havetoppair or have2ndoverpair or have2ndtoppair) and bets = 1 and raises = 0 and not (haveflush or havetwopair or havenutflushdraw) and amounttocall < 30% stacksize call force
+
+
+
+When havestraightdraw and (hand = A or hand = K) and overcards >= 1 and bets = 1 and raises = 0 and not (flushpossible or threecardstraightonboard or paironboard) and amounttocall < 36% potsize and amounttocall < 9% stacksize call force
+
+When havestraightdraw and overcards >= 1 and bets = 1 and raises = 0 and not (flushpossible or threecardstraightonboard or paironboard) and amounttocall < 6% stacksize call force
+
+When bets = 1 and raises = 0 and not (flushpossible or paironboard or threecardstraightonboard) and havestraightdraw and overcards = 2 and amounttocall < 36% potsize and amounttocall < 8% stacksize call force
+
+When opponents = 1 and folds = 0 and (hand = A suited) and havebackdoorflushdraw and haveinsidestraightdraw and (betsize = 1 or betsize = 2 or betsize = 3) and not (havepair or flushpossible or paironboard or threecardstraightonboard) and amounttocall < 8% stacksize call force
+
+
+
+When havestraightdraw and bets = 1 and raises = 0 and not (straightpossible or flushpossible or paironboard) and amounttocall < 9% stacksize call force
+
+When opponents = 1 and folds = 0 and insmallblind and position = first and not (raisesbeforeflop or botraisedbeforeflop or havetrips or tripsonboard or pairinhand or hand = 2 or hand = 3 or hand = 4 or hand = 5 or hand = 6 or board = AA or board = KK) and paironboard and havepair and botslastaction = bet and raises = 1 and amounttocall < 10% stacksize call force
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+turn
+
+
+When inbigblind and opponentsonflop = 1 and position = last and nobettingonflop and bets = 1 and raises = 0 and (havetoppair or have2ndtoppair) and not (board = AA or board = KK or board = QQ or board = JJ or board = TT or board = 99 or onecardstraightpossible or onecardflushpossible or tripsonboard or havestraight or haveflush or haveset or havetrips or havefullhouse or havetwopair) and amounttocall < 22% stacksize call force
+
+When inbigblind and opponentsonflop = 1 and position = last and nobettingonflop and bets = 1 and raises = 0 and havepair and overcards = 1 and (hand = A) and not (board = AA or board = KK or board = QQ or board = JJ or board = TT or board = 99 or onecardstraightpossible or onecardflushpossible or tripsonboard or havestraight or haveflush or haveset or havetrips or havefullhouse or havetwopair) and amounttocall < 20% stacksize call force
+
+
+When insmallblind and position = first and opponentsonflop = 1 and nobettingonflop and raises = 1 and bets = 0 and botslastaction = bet and havestraightdraw and not (raisesbeforeflop or botraisedbeforeflop or flushpossible or paironboard or morethanonestraightpossibleonturn) and potsize < 27% stacksize raisepot force
+
+When insmallblind and position = first and opponentsonflop = 1 and nobettingonflop and raises = 1 and bets = 0 and botslastaction = bet and have2ndtoppair and haveinsidestraightdraw and not (raisesbeforeflop or botraisedbeforeflop or flushpossible or paironboard or morethanonestraightpossibleonturn) and potsize < 23% stacksize raisepot force
+
+When insmallblind and position = first and opponentsonflop = 1 and nobettingonflop and raises = 1 and bets = 0 and botslastaction = bet and have2ndtoppair and haveinsidestraightdraw and not (raisesbeforeflop or botraisedbeforeflop or flushpossible or paironboard or morethanonestraightpossibleonturn) and amounttocall < 24% stacksize call force
+
+When opponentsonflop = 1 and not (raisesonflop or nobettingonflop) and position = last and bets = 1 and raises = 0 and random <= 20 raisepot force
+
+When opponentsonflop = 1 and not (raisesonflop or nobettingonflop) and position = first and botslastaction = check and bets = 1 and raises = 0 and random <= 20 raisepot force
+
+
+When opponents = 1 and folds = 0 and havenutflushdraw and haveinsidestraightdraw and overcards >= 1 and (hand = A) and bets = 1 and raises = 0 and amounttocall < 40% potsize and not (flushpossible or morethanonestraightpossibleonturn or paironboard) call force
+
+When opponents = 1 and folds = 0 and havenutflushdraw and haveinsidestraightdraw and bets = 1 and raises = 0 and amounttocall < 39% potsize and not (flushpossible or straightpossible or paironboard) call force
+
+
+When opponentsonflop = 1 and position = first and not (calledonflop or nobettingonflop or raisesonflop or flushpossible or morethanonestraightpossibleonturn or paironboard) and botslastaction = check and have2ndtoppair and overcards = 1 and (hand = A) and bets = 1 and raises = 0 and amounttocall < 24% stacksize call force
+
+When opponents = 1 and folds = 0 and position = last and checks = 1 and bets = 0 and raises = 0 and havestraightdraw and haveflushdraw and calledonflop and not (raisesonflop or nobettingonflop or flushpossible or straightpossible or paironboard) bet 60% force
+
+When opponentsonflop = 1 and position = last and (hand = AK) and botslastaction = bet and checks = 1 and bets = 0 and raises = 0 and not (raisesonflop or calledonflop or nobettingonflop or flushpossible or straightpossible or board = AA or board = KK or board = QQ or board = JJ or board = TT or paironflop) bet 60% force
+
+When opponentsonflop = 1 and position = first and have2ndoverpair and botslastpreflopaction = raise and botslastaction = bet and bets = 0 and raises = 0 and not (raisesonflop or calledonflop or nobettingonflop or flushpossible or straightpossible or board = AA or board = KK or board = QQ or tripsonboard) bet 60% force
+
+When opponents <= 2 and position = last and have2ndoverpair and nobettingonflop and checks >= 1 and bets = 0 and raises = 0 and not (flushpossible or morethanonestraightpossibleonturn or paironboard) bet 60% force
+
+
+When opponents = 2 and nobettingonflop and haveflushdraw and havepair and suitsinhand = 1 and bets = 0 and raises = 0 and not (flushpossible or straightpossible or paironboard) and potsize < 42% stacksize bet 60% force
+
+When opponentsonflop = 1 and position = first and nobettingonflop and (havestraightdraw or haveflushdraw) and not (flushpossible or morethanonestraightpossibleonturn) and potsize < 35% stacksize bet 60% force
+
+When opponents <= 2 and nobettingonflop and have2ndoverpair and bets = 0 and raises = 0 and not (flushpossible or straightpossible or board = A or board = K or board = QQ) and potsize < 35% stacksize bet 60% force
+
+When opponentsonflop = 1  and nobettingonflop and have2ndoverpair and bets = 0 and raises = 0 and not (flushpossible or straightpossible) bet 60% force
+
+When opponentsonflop = 1  and nobettingonflop and have3rdoverpair and bets = 0 and raises = 0 and not (flushpossible or straightpossible or paironboard) bet 60% force
+
+When opponentsonflop = 1  and nobettingonflop and have3rdtoppair and bets = 1 and raises = 0 and not (flushpossible or straightpossible or paironboard) and amounttocall < 22% stacksize call force
+
+When opponentsonflop = 1 and position = first and nobettingonflop and havetoppair and botslastaction = bet and raises = 1 and amounttocall < 36% stacksize call force
+
+When opponents <= 3  and nobettingonflop and havetoppair and bets = 0 and raises = 0 and checks >= 1 and not (flushpossible or straightpossible or paironboard) bet 60% force
+
+When opponentsonflop = 1  and nobettingonflop and bets = 0 and raises = 0 and not (flushpossible or straightpossible or board = AA or board = KK or board = QQ) and havepair and potsize < 31% stacksize bet 60% force
+
+
+When havestraightdraw and haveflushdraw and not (flushpossible or straightpossible or board = AA or board = KK or board = QQ or board = JJ or board = TT or board = 99 or paironflop or raisesonflop) and bets = 1 and raises = 0 and amounttocall < 16% stacksize call force
+
+When opponentsonflop = 1 and havetoppair and bets = 1 and raises = 0 and not (flushpossible or paironboard or morethanonestraightpossibleonturn or havetwopair) and amounttocall < 49% potsize and amounttocall < 25% stacksize call force
+
+
+when opponentsonflop = 1 and calledonflop and not (raisesonflop or nobettingonflop or flushpossible or paironboard or morethanonestraightpossibleonturn) and botslastaction = call and bets = 1 and raises = 0 and havestraightdraw and haveflushdraw and amounttocall < 40% potsize call force
+
+When opponentsonflop = 1 and nobettingonflop and havenutflushdraw and (hand = A) and flushpossible and overcards >= 1 and not (onecardflushpossible or straightpossible or paironboard or straightflushpossible) and bets = 1 and raises = 0 and amounttocall > 22% stacksize and amounttocall < 50% stacksize raisemax force
+
+When opponentsonflop = 1 and nobettingonflop and havenutflushdraw and (hand = A) and flushpossible and overcards >= 1 and not (onecardflushpossible or straightpossible or paironboard or straightflushpossible) and bets = 1 and raises = 0 and amounttocall < 20% stacksize call force
+
+
+When opponentsonflop = 1 and nobettingonflop and (board = AA or board = KK or board = QQ or board = JJ) and have2ndtoppair and botslastaction = bet and raises = 1 and amounttocall < 20% stacksize and amounttocall < 49% potsize call force
+
+
+When opponentsonflop = 1 and have2ndtoppair and bets = 1 and raises = 0 and not (paironboard or straightpossible or flushpossible) and amounttocall < 30% stacksize and amounttocall < 42% potsize call force
+
+When opponentsonflop = 1 and nobettingonflop and (have2ndtoppair or have2ndoverpair) and not (tripsonboard or onecardstraightpossible or onecardflushpossible) and bets = 0 and raises = 0 and potsize < 43% stacksize bet 60% force
+
+
+
+When opponentsonflop = 1 and not (raisesonflop or nobettingonflop or calledonflop or tripsonboard or straightpossible or flushpossible or havetrips) and havetoppair and (board = A or board = K or board = Q) and paironflop and not (board = KK or board = QQ or board = JJ or board = TT) and bets = 1 and raises = 0 and amounttocall < 43% stacksize call force
+
+
+
+
+
+
+When opponentsonflop = 1 and onecardstraightpossible and havestraight and not (havenutstraight or have2ndnutstraight or flushpossible) and bets = 1 and raises = 0 and amounttocall < 20% stacksize call force
+
+When opponentsonflop = 1 and calledonflop and havetoppair and (board = A or board = K or board = Q or board = J) and not (havebestkicker or have2ndbestkicker or raisesonflop or nobettingonflop or flushpossible or straightpossible or board = KK or board = QQ or board = JJ or board = TT or board = 99) and bets = 1 and raises = 0 and amounttocall < 32% stacksize call force
+
+When opponentsonflop = 1 and havetoppair and (board = A or board = K or board = Q or board = J) and (havebestkicker or have2ndbestkicker) and (havenutflushdraw or have2ndnutflushdraw) and flushpossible and not (onecardflushpossible or onecardstraightpossible) and (bets = 1 or raises = 1) and amounttocall > 60% stacksize raisemax force
+
+When opponentsonflop = 1 and havetoppair and (board = A or board = K or board = Q or board = J) and (havebestkicker or have2ndbestkicker) and (havenutflushdraw or have2ndnutflushdraw) and flushpossible and not (onecardflushpossible or onecardstraightpossible) and (bets = 1 or raises = 1) and amounttocall < 32% stacksize call force
+
+When opponentsonflop = 1 and nobettingonflop and position = last and havenutflushdraw and not (flushpossible or onecardstraightpossible or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88) and bets = 1 and raises = 0 and amounttocall < 25% stacksize raisepot force
+
+When opponentsonflop = 1 and tripsonboard and havefullhouse and (havetoppair or have2ndtoppair) and not (pairinhand or havequads) and bets = 1 and raises = 0 and amounttocall < 46% stacksize call force
+
+When opponentsonflop = 1 and havetoppair and overcards = 1 and (hand = A) and (board = K or board = Q or board = J or board = T or board = 9) and bets = 1 and raises = 0 and not (paironboard or straightpossible or flushpossible) and amounttocall < 50% stacksize call force
+
+When opponents = 1 and folds = 0 and position = last and have2ndoverpair and checks = 1 and bets = 0 and raises = 0 and not (onecardflushpossible or morethanonestraightpossibleonturn or board = KK or board = QQ or board = JJ or board = TT or nobettingonflop or raisesonflop) and calledonflop and potsize < 43% stacksize bet 60% force
+
+
+
+When opponents = 1 and folds = 0 and havepair and haveflushdraw and havestraightdraw and bets = 1 and raises = 0 and not (flushpossible or paironboard or onecardstraightpossible or haveset or havetwopair or havestraight or amounttocall = 1 or haveoverpair) and amounttocall < 33% stacksize call force
+
+When opponentsonflop = 1 and (hand = AK) and overcards = 2 and nobettingonflop and position = last and bets = 1 and raises = 0 and not (flushpossible or morethanonestraightpossibleonturn or board = KK or board = QQ or board = JJ or board = TT or board = 99) and amounttocall < 18% stacksize call force
+
+When opponentsonflop = 1 and have2ndoverpair and not (flushpossible or morethanonestraightpossibleonturn or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88 or board = 77) and bets = 1 and raises = 0 and amounttocall < 44% potsize and amounttocall < 9% stacksize call force 
+
+
+When opponents = 2 and position = last and have2ndoverpair and nobettingonflop and checks = 2 and bets = 0 and raises = 0 and not (onecardstraightpossible or onecardflushpossible) bet 60% force
+
+When opponents = 2 and position = first and nobettingonflop and paironflop and (board = 88 or board = 77 or board = 66 or board = 55) and not (twopaironboard or tripsonboard or flushpossible or straightpossible) and bets = 0 and raises = 0 and overcards = 2 and (hand = AK or hand = AQ or hand = AJ) bet 60% force
+
+When opponents = 2 and nobettingonflop and bets = 0 and raises = 0 and (have2ndoverpair or have2ndtoppair) and not (flushpossible or straightpossible or board = AA or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88 or board = 77 or board = 66) and potsize < 48% stacksize bet 60% force
+
+When opponents = 2 and position = last and nobettingonflop and checks = 2 and bets = 0 and raises = 0 and havepair and havestraightdraw and not (flushpossible or threecardstraightonboard or tripsonboard or board = AA or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88 or board = 77 or board = 66) and potsize < 46% stacksize bet 60% force
+
+When opponents >= 3 and nobettingonflop and (board = 22 or board = 33 or board = 44 or board = 55 or board = 66) and havetoppair and (board = A or board = K or board = Q) and not (flushpossible or straightpossible) and bets = 0 and raises = 0 and potsize < 48% stacksize bet 60% force
+
+
+
+When opponentsonflop = 1 and position = last and raisesonflop and botslastaction = call and checks = 1 and bets = 0 and raises = 0 and have2ndtoppair and overcards = 1 and (hand = A) and not (botraisedonflop or flushpossible or morethanonestraightpossibleonturn or paironboard) and potsize < 46% stacksize bet 60% force
+
+When opponentsonflop = 1 and position = last and (board = A or board = K or board = Q) and havetoppair and havebestkicker and bets = 1 and raises = 0 and not (flushpossible or onecardstraightpossible or paironboard or board = KQ or board = KJ or board = KT or board = QJ or board = QT or board = JT or board = T9) and amounttocall < 32% stacksize call force
+
+When opponentsonflop = 1 and (board = A or board = K) and havetoppair and bets = 1 and raises = 0 and not (flushpossible or straightpossible or paironboard or havebestkicker or havetwopair or haveset or haveflushdraw or havestraightdraw) and amounttocall < 23
+
+
+
+
+
+
+
+
+When opponentsonflop = 1 and nobettingonflop and flushpossible and (have2ndoverpair or have2ndtoppair) and (havenutflushdraw or have2ndnutflushdraw or have3rdnutflushdraw) and not (onecardflushpossible or board = AA or board = KK or board = QQ or board = JJ or havetrips or haveflush or havetwopair or haveset or havefullhouse or havestraight or onecardstraightpossible) and bets = 1 and raises = 0 and amounttocall < 30% stacksize call force
+
+When opponents <= 2 and nobettingonflop and (board = AA or board = KK or board = QQ or board = JJ) and not (paironflop or flushpossible or onecardstraightpossible) and (have2ndoverpair or have2ndtoppair) and bets = 0 and raises = 0 bet 60% force
+
+When opponentsonflop = 1 and nobettingonflop and (board = AA or board = KK or board = QQ or board = JJ) and not (tripsonboard or flushpossible or straightpossible) and (have2ndoverpair or have2ndtoppair) and bets = 0 and raises = 0 bet 60% force
+
+When opponentsonflop = 1 and not (paironboard or flushpossible or straightpossible) and haveinsidestraightdraw and haveflushdraw and bets = 1 and raises = 0 and amounttocall < 15% stacksize call force
+
+
+
+
+When opponentsonflop = 1 and nobettingonflop and bets = 1 and raises = 0 and haveflushdraw and haveinsidestraightdraw and not (flushpossible or straightpossible or paironboard) and position = last and amounttocall < 20% stacksize raisepot force
+
+When opponentsonflop = 1 and nobettingonflop and bets = 1 and raises = 0 and haveflushdraw and haveinsidestraightdraw and not (flushpossible or straightpossible or board = AA or board = KK or board = QQ or board = JJ or board = TT) and amounttocall < 8 and amounttocall < 51% potsize and stacksize > 51 call force
+
+
+When position = last and bets = 1 and raises = 0 and amounttocall > 3 and (board = A or board = KK or board = KQ or board = KJ or board = KT or board = QQ or board = QJ or board = QT or board = JT or board = T9) and not (havepair or havetrips or haveset or havequads or havefullhouse or havetwopair or havestraight or haveflush or havestraightdraw or haveflushdraw or totalinvested > 90% stacksize or stacksize < 10) fold force
+
+
+
+When opponentsonflop = 1 and position = last and botslastaction = bet and not (raisesonflop or botsactionsonthisround >= 1 or flushpossible or paironboard or morethanonestraightpossibleonturn) and bets = 1 and raises = 0 and havetoppair and not (havebestkicker or havetwopair or haveset or havestraight) and amounttocall < 44% potsize and amounttocall < 35% stacksize call force
+
+
+When havetoppair and opponents = 1 and not (flushpossible or paironboard or morethanonestraightpossibleonturn or raisesonflop) and (board = A or board = K or board = Q or board = J or board = T or board = 9 or board = 8) and bets = 0 and raises = 0 and potsize < 50% stacksize bet 65% force
+
+
+When havetoppair and (havebestkicker or have2ndbestkicker) and opponents <= 2 and not (flushpossible or paironboard or morethanonestraightpossibleonturn or raisesonflop) and (board = A or board = K or board = Q or board = J or board = T or board = 9 or board = 8) and bets = 0 and raises = 0 and potsize < 50% stacksize bet 65% force
+
+
+When opponentsonflop = 1 and botslastaction = bet and botsactionsonthisround = 0 and bets = 1 and raises = 0 and have2ndtoppair and overcards = 1 and (hand = A or hand = K) and not (raisesonflop or nobettingonflop or flushpossible or straightpossible or paironboard) and amounttocall < 44% potsize and amounttocall < 22% stacksize and stacksize > 45 call force
+
+
+
+When opponentsonflop = 1 and havestraightdraw and (have2ndtoppair or have3rdtoppair or havebottompair) and not (flushpossible or paironboard or board = A or board = KQ or board = KJ or board = KT or board = K9 or board = K8 or board = QJ or board = QT or board = Q9 or board = Q8 or board = JT or board = J9 or board = J8 or board = T9 or board = T8 or board = 98 or board = 87) and bets = 1 and raises = 0 and amounttocall < 10 and amounttocall < 44% potsize and stacksize > 60 call force
+
+When opponents <= 2 and nobettingonflop and paironboard and not (paironflop or flushpossible or straightpossible) and have2ndtoppair and bets = 0 and raises = 0 and potsize < 20% stacksize bet 65% force
+
+
+
+When havetoppair and not (HadTopPairOnFlop or paironboard) and opponentsonflop = 1 and nobettingonflop and (flushpossible or straightpossible) and bets = 1 and raises = 0 and amounttocall < 7 and (amounttocall < 42% potsize or stacksize > 41) call force
+
+
+When paironflop and opponentsonflop = 1 and not (board = AA or board = KK or board = QQ or tripsonboard or quadsonboard or twopaironboard or raisesonflop or straightpossible or flushpossible) and HaveTopNonBoardPairedPair and (havebestkicker or have2ndbestkicker or have3rdbestkicker) and bets = 0 and raises = 0 bet 65% force
+
+when opponents = 1 and acepresentonflop and not (paironflop or flushpossible or onecardstraightpossible or raisesonflop) and board = AA and have2ndtoppair and (havebestkicker or have2ndbestkicker) and potsize < 25% stacksize and bets = 0 and raises = 0 bet 65% force
+
+when opponents = 2 and acepresentonflop and not (paironflop or flushpossible or onecardstraightpossible) and nobettingonflop and board = AA and have2ndtoppair and (havebestkicker or have2ndbestkicker) and potsize < 25% stacksize and bets = 0 and raises = 0 bet 65% force
+
+
+when haveoverpair and opponents <= 2 and folds = 0 and bets = 0 and raises = 0 and not (raisesonflop or paironboard or flushpossible or morethanonestraightpossibleonturn or board = KQ or board = KJ or board = QJ or board = KT or board = QT or board = JT) and potsize < 27% stacksize bet 65% force
+
+when havetwopair and opponents <= 2 and folds = 0 and bets = 0 and raises = 0 and not (raisesonflop or paironboard or flushpossible or morethanonestraightpossibleonturn) and potsize < 27% stacksize bet 65% force
+
+when havetoppair and opponents <= 2 and folds = 0 and bets = 0 and raises = 0 and not (raisesonflop or paironboard or flushpossible or morethanonestraightpossibleonturn or board = AK or board = AQ or board = AJ or board = AT or board = KQ or board = KJ or board = QJ or board = KT or board = QT or board = JT) and potsize < 25% stacksize bet 65% force
+
+
+When opponents = 1 and folds = 0 and bets = 0 and raises = 0 and havetoppair and not (havebestkicker or have2ndbestkicker or flushpossible or paironboard or MoreThanOneStraightPossibleOnTurn or nobettingonflop or raisesonflop) and potsize < 40% stacksize bet 65% force
+
+When (amounttocall = 1 and potsize > 7) and stacksize > 10 and (havepair or overcards >= 1 or haveflushdraw or haveinsidestraightdraw) and not (haveoverpair or havetoppair or havetwopair or haveset or havetrips or havefullhouse or haveflush or havestraight or havequads) call force
+
+When (amounttocall = 2 and potsize > 14) and opponents = 1 and stacksize > 15 and (havepair or overcards >= 1 or haveflushdraw or haveinsidestraightdraw) and not (haveoverpair or havetoppair or havetwopair or haveset or havetrips or havefullhouse or haveflush or havestraight or havequads) call force
+
+When (amounttocall = 3 and potsize > 20) and opponents = 1 and stacksize > 27 and (havepair or overcards >= 1 or haveflushdraw or haveinsidestraightdraw) and not (haveoverpair or havetoppair or havetwopair or haveset or havetrips or havefullhouse or haveflush or havestraight or havequads) call force
+
+When bets = 1 and raises = 0 and opponents = 1 and folds = 0 and betsize = 1 and potsize > 7 and stacksize > 15 and random <= 30 raise 3 force
+
+
+When opponentsonflop = 1 and nobettingonflop and position = last and checks = 1 and bets = 0 and raises = 0 and potsize < 13 and stacksize > 20 and random <= 60 bet 65% force
+
+When opponentsonflop = 1 and nobettingonflop and position = first and bets = 0 and raises = 0 and potsize < 13 and stacksize > 22 and random <= 55 bet 65% force
+
+
+When opponentsonflop = 1 and calledonflop and not (raisesonflop or flushpossible or straightpossible or paironboard) and position = first and bets = 0 and raises = 0 and havetwopair and havetoppair and random <= 75 call force
+
+When opponentsonflop = 1 and calledonflop and not (raisesonflop or flushpossible or straightpossible or paironboard) and position = first and botslastaction = check and bets = 1 and raises = 0 and havetwopair and havetoppair and potsize < 23% stacksize raisepot force
+
+
+when opponentsonflop = 1 and nobettingonflop and not (paironboard or flushpossible) and havestraightdraw and overcards = 2 and bets = 1 and raises = 0 and amounttocall <= 5 and amounttocall <= 37% potsize and stacksize > 15 call force
+
+when opponentsonflop = 1 and not (nobettingonflop or calledonflop or raisesonflop or straightpossible or flushpossible or paironboard) and bets = 0 and raises = 0 and botraisedbeforeflop and haveinsidestraightdraw and stacksize > 25 and potsize < 20 bet 65% force
+
+when opponentsonflop = 1 and nobettingonflop and not (morethanonestraightpossibleonturn or flushpossible or paironboard) and hand = A and havestraightdraw and bets = 1 and raises = 0 and amounttocall <= 5 and amounttocall <= 34% potsize and stacksize > 17 call force
+
+when opponentsonflop = 1 and nobettingonflop and paironflop and not (board = A or board = K or board = Q or board = J or board = T or tripsonboard or twopaironboard or flushpossible or straightpossible) and hand = AK and bets = 1 and raises = 0 and amounttocall <= 3 and amounttocall <= 31% potsize and stacksize > 15 call force
+
+when opponentsonflop = 1 and nobettingonflop and position = last and not (morethanonestraightpossibleonturn or flushpossible or paironboard) and haveinsidestraightdraw and havepair and not (havestraight or haveoverpair or havetoppair) and bets = 1 and raises = 0 and amounttocall <= 6 and amounttocall <= 44% potsize and stacksize > 39 call force
+
+When opponentsonflop = 1 and calledonflop and botslastaction = call and have2ndtoppair and haveinsidestraightdraw and not (raisesonflop or flushpossible or paironboard or morethanonestraightpossibleonturn or havetwopair or haveset) and bets = 1 and raises = 0 and amounttocall < 44% potsize and amounttocall < 18% stacksize call force
+
+When opponentsonflop = 1 and calledonflop and botslastaction = call and have2ndtoppair and position = last and checks = 1 and bets = 0 and raises = 0 and not (raisesonflop or flushpossible or paironboard or morethanonestraightpossibleonturn) and potsize < 38% stacksize bet 60% force
+
+When opponentsonflop = 1 and nobettingonflop and position = first and botslastaction = bet and raises = 1 and havetoppair and not (hadtoppaironflop or flushpossible or paironboard or straightpossible or havetwopair or haveset) and amounttocall < 22% stacksize call force
+
+When opponentsonflop = 1 and havetoppair and (hand = A or hand = K or hand = Q or hand = J) and (have3rdbestkicker or have2ndbestkicker or havebestkicker) and calledonflop and not (raisesonflop or morethanonestraightpossibleonturn or onecardflushpossible or paironboard) and bets = 1 and raises = 0 and (amounttocall < 7 or amounttocall < 44% potsize) and amounttocall < 20% stacksize call force
+
+When opponentsonflop = 1 and nobettingonflop and position = last and (have2ndoverpair or have2ndtoppair) and bets = 1 and raises = 0 and not (flushpossible or straightpossible) and (amounttocall < 5 or amounttocall < 42% potsize) and amounttocall < 20% stacksize call force
+
+When opponentsonflop = 1 and nobettingonflop and position = last and havepair and (haveflushdraw or hand = A) and bets = 1 and raises = 0 and not (flushpossible or morethanonestraightpossibleonturn or board = AA or board = KK or board = QQ or havetrips or havetwopair) and amounttocall < 22% stacksize call force
+
+
+When opponentsonflop = 1 and nobettingonflop and position = last and (hand = AK or hand = AQ) and overcards = 2 and bets = 1 and raises = 0 and not (straightpossible or flushpossible) and amounttocall < 16% stacksize and random <= 20 raisepot force
+
+
+When opponentsonflop = 1 and nobettingonflop and position = last and (hand = AK or hand = AQ) and overcards = 2 and bets = 1 and raises = 0 and not (straightpossible or flushpossible) and amounttocall < 20% stacksize and random <= 67 call force
+
+
+When opponentsonflop = 1 and position = last and botslastaction = bet and havetoppair and bets = 1 and raises = 0 and not (raisesonflop or morethanonestraightpossibleonturn or onecardflushpossible or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88 or havetrips or havefullhouse or havenutflushdraw or havetwopair) and amounttocall < 22% stacksize call force
+
+
+
+When opponentsonflop = 1 and nobettingonflop and havetoppair and (board = 22 or board = 33 or board = 44 or board = 55 or board = 66 or board = 77) and havetoppair and not (tripsonboard or twopaironboard or havebestkicker or flushpossible or straightpossible or havetrips or havefullhouse) and bets = 1 and raises = 0 and amounttocall < 22% stacksize call force
+
+
+When nobettingonflop and flushpossible and suitsonflop = 1 and havetoppair and havenutflushdraw and bets = 1 and raises = 0 and amounttocall < 22% stacksize call force
+
+
+
+When opponents = 1 and folds = 0 and (hand = A or hand = K or board = Q) and havetoppair and (havebestkicker or have2ndbestkicker or have3rdbestkicker) and not (flushpossible or MoreThanOneStraightPossibleOnTurn or board = AA or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88 or raisesonflop or board = AKQ or board = AQJ or board = AKT or board = AQT or board = KQ9 or board = KJ9 or board = KT9 or board = QJ8) and bets = 1 and raises = 0 and amounttocall < 47% potsize call force
+
+
+When opponentsonflop = 1 and (hand = A or hand = K) and havetoppair and not (flushpossible or MoreThanOneStraightPossibleOnTurn or board = AA or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88 or board = 77 or raisesonflop or board = AKQ or board = AQJ or board = AKT or board = AQT or board = KQ9 or board = KJ9 or board = KT9 or board = QJ8) and bets = 1 and raises = 0 and amounttocall < 31% stacksize call force
+
+
+When opponentsonflop = 1 and nobettingonflop and suitsonflop = 1 and (havenutflushdraw or have2ndnutflushdraw) and overcards >= 1 and bets = 1 and raises = 0 and not (onecardflushpossible or morethanonestraightpossibleonturn or paironboard) and (amounttocall < 38% potsize or amounttocall < 6) call force
+
+
+
+When opponentsonflop = 1 and hadtoppaironflop and have2ndtoppair and (havebestkicker or have2ndbestkicker or have3rdbestkicker) and bets = 1 and raises = 0 and not (raisesonflop or flushpossible or straightpossible or paironboard or haveset or havetwopair) and amounttocall < 40% stacksize call force
+
+
+When opponentsonflop = 1 and position = last and have2ndoverpair and calledonflop and checks = 1 and bets = 0 and raises = 0 and not (flushpossible or straightpossible or raisesonflop or quadsonboard)  bet 60% force
+
+
+When opponents = 1 and folds = 0 and havetoppair and havebestkicker and (board = A or board = K or board = Q or board = J) and bets = 1 and raises = 0 and not (hadtoppaironflop or raisesonflop or flushpossible or morethanonestraightpossibleonturn or paironboard) and amounttocall > 38% stacksize raisemax force
+
+
+When opponents = 1 and folds = 0 and haveoverpair and havestraightdraw and (nobettingonflop or position = last) and bets = 0 and raises = 0 and not (flushpossible or paironboard) and potsize < 39% stacksize bet 60% force
+
+When opponents = 1 and folds = 0 and haveoverpair and havestraightdraw and (nobettingonflop or position = last) and bets = 0 and raises = 0 and not (flushpossible or paironboard) betmax force
+
+
+
+
+
+When opponentsonflop = 1 and inbigblind and position = last and bets = 1 and raises = 0 and have2ndtoppair and overcards = 1 and (hand = A) and not (onecardstraightpossible or onecardflushpossible or board = AA or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88 or board = 77 or tripsonboard or twopaironboard or havetrips) and amounttocall < 12% stacksize and amounttocall < 38% potsize call force
+
+When opponentsonflop = 1 and inbigblind and position = last and nobettingonflop and bets = 0 and raises = 1 and botslastaction = bet and havetoppair and (board = A or board = K or board = Q or board = J or board = T) and not (havetwopair or haveset or havebestkicker or flushpossible or straightpossible or board = AA or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88) and amounttocall < 18% stacksize call force
+
+
+
+When opponentsonflop = 1 and (hand = KK or hand = QQ) and have2ndoverpair and flushpossible and haveflushdraw and not (onecardflushpossible or board = AA or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88) and bets = 1 and raises = 0 and amounttocall < 41% potsize call force
+
+When opponentsonflop = 1 and nobettingonflop and haveinsidestraightdraw and overcardsonboard <= 1 and bets = 0 and raises = 0 and not (flushpossible or straightpossible or board = A or board = KK or board = QQ or board = JJ or board = TT) bet 60% force
+
+When opponentsonflop = 1 and nobettingonflop and bets = 1 and raises = 0 and havestraightdraw and overcards = 2 and (hand = A) and not (flushpossible or onecardstraightpossible or paironboard) and amounttocall < 24% stacksize and amounttocall < 44% potsize call force
+
+
+When opponentsonflop = 1 and position = last and botslastaction = call and not (nobettingonflop or raisesonflop or botraisedonflop or flushpossible or onecardstraightpossible or paironboard) and checks = 1 and bets = 0 and raises = 0 and overcards = 2 and haveinsidestraightdraw bet 60% force
+
+When opponentsonflop = 1 and botslastaction = bet and not (nobettingonflop or raisesonflop or botraisedonflop or flushpossible or onecardstraightpossible or board = AA or board = KK or board = QQ or board = JJ or board = TT or board = 99) and haveoverpair and bets = 0 and raises = 0 bet 60% force
+
+When opponentsonflop = 1 and not (flushpossible or onecardstraightpossible or paironboard or board = A or board = K or board = Q or raisesonflop or botraisedonflop) and have2ndoverpair and bets = 1 and raises = 0 and amounttocall < 11% stacksize and amounttocall < 45% potsize call force
+
+When opponentsonflop = 1 and position = last and botslastaction = call and checks = 1 and bets = 0 and raises = 0 and havetoppair and not (onecardstraightpossible or onecardflushpossible or raisesonflop or botraisedonflop) bet 60% force
+
+
+When opponentsonflop = 1 and botslastaction = bet and bets = 0 and raises = 0 and haveoverpair and not (flushpossible or raisesonflop or nobettingonflop or board = A or board = K or board = Q or board = J or board = T or board = 9 or board = 8) bet 60% force
+
+
+
+
+
+When opponents = 2 and position = last and nobettingonflop and checks = 2 and bets = 0 and raises = 0 and (have2ndoverpair or have2ndtoppair) and not (flushpossible or morethanonestraightpossibleonturn) bet 60% force
+
+When opponents = 2 and not (position = last) and nobettingonflop and checks = 1 and bets = 1 and botslastaction = check and have2ndtoppair and haveinsidestraightdraw and not (straightpossible or onecardflushpossible or board = AA or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88 or board = 77) and amounttocall < 11% potsize call force
+
+When opponents = 2 and nobettingonflop and haveset and bets = 0 and raises = 0 bet 60% force
+
+When opponents = 2 and nobettingonflop and bets = 0 and raises = 0 and haveinsidestraightdraw and haveflushdraw and suitsinhand = 1 and not (flushpossible or straightpossible or board = AA or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = AK or board = AQ or board = AJ or board = AT or board = KQ or board = KJ or board = KT or board = QJ or board = QT or board = JT) bet 60% force
+
+When opponents = 2 and nobettingonflop and haveflushdraw and suitsinhand = 1 and checks = 1 and bets = 1 and calls = 0 and botslastaction = check and not (position = last or flushpossible or onecardstraightpossible or board = AA or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88 or board = 77 or board = AK or board = AQ or board = AJ or board = AT or board = KQ or board = KJ or board = KT or board = QJ or board = QT or board = JT) and amounttocall < 13% potsize and random <= 50 raisepot force
+
+When opponents = 2 and nobettingonflop and haveflushdraw and suitsinhand = 1 and checks = 1 and bets = 1 and botslastaction = check and not (position = last or flushpossible or onecardstraightpossible or board = AA or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88 or board = 77 or board = AK or board = AQ or board = AJ or board = AT or board = KQ or board = KJ or board = KT or board = QJ or board = QT or board = JT) and amounttocall < 10% potsize call force
+
+When opponents = 2 and nobettingonflop and havetoppair and (hand = A) and bets = 0 and raises = 0 and calls = 0 and not (onecardstraightpossible or onecardflushpossible or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88) and stacksize < 18 raisemax force
+
+When opponents = 2 and nobettingonflop and havetoppair and (hand = A) and bets = 1 and raises = 0 and calls = 0 and not (onecardstraightpossible or onecardflushpossible or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88 or haveset or havetwopair or havestraight or haveflush) call force
+
+When opponents = 2 and nobettingonflop and haveoverpair and bets = 0 and raises = 0 and not (onecardstraightpossible or onecardflushpossible) bet 60% force
+
+When opponents = 2 and nobettingonflop and position = last and paironboard and pairinhand and bets = 0 and raises = 0 and checks = 2 and not (morethanonestraightpossibleonturn or onecardflushpossible) bet 60% force
+
+When opponents = 2 and nobettingonflop and position = last and paironboard and pairinhand and bets = 0 and raises = 0 and checks = 2 and not (straightpossible or flushpossible or paironflop) bet 60% force
+
+When opponents = 2 and nobettingonflop and position = last and paironboard and have2ndtoppair and bets = 0 and raises = 0 and checks = 2 and not (morethanonestraightpossibleonturn or onecardflushpossible) bet 60% force
+
+When opponents = 2 and nobettingonflop and position = last and paironboard and have2ndtoppair and bets = 0 and raises = 0 and checks = 2 and not (straightpossible or flushpossible or paironflop) bet 60% force
+
+
+When opponentsonflop = 1 and nobettingonflop and paironboard and havepair and not (straightpossible or flushpossible or tripsonboard or hand = 2 or hand = 3 or hand = 4 or hand = 5 or havetrips) and bets = 1 and raises = 0 and amounttocall < 20% stacksize call force
+
+
+When opponentsonflop = 1 and nobettingonflop and paironboard and (havetoppair or have2ndtoppair or have2ndoverpair or haveoverpair) and not (straightpossible or flushpossible or tripsonboard or hand = 2 or hand = 3 or hand = 4 or hand = 5 or havetrips) and bets = 1 and raises = 0 and amounttocall < 28% stacksize call force
+
+When opponents = 1 and havetoppair and (board = A or board = K or board = Q) and hadtoppaironflop and straightpossible and not (straightpossibleonflop or hand = 2 or hand = 3 or hand = 4 or hand = 5 or hand = 6 or flushpossible or paironboard or morethanonestraightpossibleonturn or board = AKQ or board = AKJ or board = AKT or board = AQJ or board = AQT) and bets = 1 and raises = 0 and amounttocall < 46% potsize and amounttocall < 26% stacksize call force
+
+When opponents = 1 and havetoppair and (board = A or board = K or board = Q) and hadtoppaironflop and straightpossible and not (straightpossibleonflop or hand = 2 or hand = 3 or hand = 4 or hand = 5 or hand = 6 or flushpossible or paironboard or board = AKQ or board = AKJ or board = AKT or board = AQJ or board = AQT or board = KQ or board = KJ or board = QJ or board = QT or board = JT or board = J9 or board = T9) and bets = 1 and raises = 0 and amounttocall < 46% potsize and amounttocall < 26% stacksize call force
+
+
+When opponents = 1 and haveoverpair and (hand = AA or hand = KK or hand = QQ or hand = JJ or hand = TT or hand = 99) and straightpossible and not (straightpossibleonflop or flushpossible or paironboard or morethanonestraightpossibleonturn or board = AKQ or board = AKJ or board = AKT or board = AQJ or board = AQT) and bets = 1 and raises = 0 and amounttocall < 46% potsize and amounttocall < 32% stacksize call force
+
+When opponents = 1 and haveoverpair and (hand = AA or hand = KK or hand = QQ or hand = JJ or hand = TT or hand = 99) and straightpossible and not (straightpossibleonflop or flushpossible or paironboard or board = AKQ or board = AKJ or board = AKT or board = AQJ or board = AQT or board = KQ or board = KJ or board = QJ or board = QT or board = JT or board = J9 or board = T9) and bets = 1 and raises = 0 and amounttocall < 46% potsize and amounttocall < 32% stacksize call force
+
+
+When opponents = 2 and nobettingonflop and position = last and checks = 2 and bets = 0 and raises = 0 and (have2ndtoppair or have2ndoverpair or havetoppair or haveoverpair or havetwopair) and not (onecardstraightpossible or onecardflushpossible) bet 62% force
+
+
+
+
+
+
+When opponents = 2 and nobettingonflop and bets = 1 and raises = 0 and haveflushdraw and havepair and not (flushpossible or straightpossible or paironboard) and amounttocall < 40% potsize and amounttocall < 38% stacksize call force
+
+When opponents = 2 and nobettingonflop and bets = 1 and raises = 0 and haveflushdraw and have2ndtoppair and not (flushpossible or straightpossible or board = AA or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88 or board = 77) and amounttocall < 29% stacksize call force
+
+When opponents = 1 and havenutflushdraw and overcards >= 1 and (hand = A) and bets = 1 and raises = 0 and not (havepair or havestraight or haveflush) and amounttocall < 8% stacksize call force
+
+When opponents = 1 and havenutflushdraw and overcards >= 1 and (hand = A) and bets = 1 and raises = 0 and not (havepair or havestraight or haveflush) and amounttocall < 37% potsize and amounttocall < 13% stacksize call force
+
+
+When opponentsonflop = 1 and havepair and overcards = 1 and (hand = A or hand = K or hand = Q) and bets = 1 and raises = 0 and not (havetoppair or flushpossible or havetrips or board = KK or board = QQ or board = JJ or onecardstraightpossible) and amounttocall < 16% stacksize call force
+
+When opponentsonflop = 1 and havepair and overcards = 1 and (hand = A or hand = K or hand = Q) and bets = 1 and raises = 0 and not (havetoppair or flushpossible or havetrips or board = KK or board = QQ or board = JJ or onecardstraightpossible) and (amounttocall < 40% potsize or amounttocall < 6) and amounttocall < 29% stacksize call force
+
+When opponentsonflop = 1 and havetoppair and (board = A or board = K or board = Q) and flushpossible and straightpossible and (havenutflushdraw or have2ndnutflushdraw or have3rdnutflushdraw) and bets = 1 and raises = 0 and not (haveflush or paironboard or haveset or havetwopair or onecardstraightpossible) and amounttocall < 37% stacksize call force
+
+When opponentsonflop = 1 and havetoppair and (board = A or board = K or board = Q) and (havebestkicker or have2ndbestkicker or have3rdbestkicker) and bets = 1 and raises = 0 and not (onecardflushpossible or onecardstraightpossible or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88 or raisesonflop) and amounttocall < 37% stacksize call force
+
+When opponentsonflop = 1 and havetoppair and (board = A or board = K or board = Q) and (havebestkicker or have2ndbestkicker or have3rdbestkicker) and bets = 1 and raises = 0 and not (onecardflushpossible or onecardstraightpossible or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88 or raisesonflop) and amounttocall < 36% stacksize call force
+
+When opponentsonflop = 1 and havetoppair and (board = A or board = K or board = Q) and (havebestkicker or have2ndbestkicker or have3rdbestkicker) and bets = 1 and raises = 0 and not (flushpossible or morethanonestraightpossibleonturn or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88 or board = 77 or tripsonboard or raisesonflop) and amounttocall < 36% stacksize call force
+
+When opponentsonflop = 1 and haveoverpair and (hand = AA or hand = KK or hand = QQ or hand = JJ or hand = TT or hand = 99) and paironboard and not (tripsonboard or flushpossible or onecardstraightpossible or board = QQ or raisesonflop) and bets = 1 and raises = 0 and amounttocall < 34% stacksize call force
+
+
+
+When opponentsonflop = 1 and nobettingonflop and have2ndtoppair and not (position = last and botslastpreflopaction = raise) and not (flushpossible or straightpossible or paironboard) and (hand = AK or hand = AQ or hand = AJ or hand = AT or hand = KQ or hand = KJ or hand = KT or hand = QJ or hand = QT or hand = JT) and bets = 1 and raises = 0 and amounttocall < 24% stacksize call force
+
+When opponentsonflop = 1 and nobettingonflop and paironboard and havepair and overcards = 1 and (hand = A or hand = K or hand = Q) and not (morethanonestraightpossibleonturn or flushpossible or tripsonboard or havetrips or amounttocall = 1) and bets = 1 and raises = 0 and amounttocall < 28% stacksize call force
+
+When opponentsonflop = 1 and nobettingonflop and paironboard and havepair and overcards = 1 and (hand = A or hand = K or hand = Q) and not (morethanonestraightpossibleonturn or flushpossible or tripsonboard or havetrips or amounttocall = 1) and bets = 1 and raises = 0 and amounttocall < 39% potsize and amounttocall < 28% stacksize call force
+
+When opponentsonflop = 1 and nobettingonflop and paironboard and havepair and overcards = 1 and (hand = A or hand = K or hand = Q) and not (morethanonestraightpossibleonturn or flushpossible or tripsonboard or havetrips or amounttocall = 1) and bets = 1 and raises = 0 and amounttocall < 41% potsize and amounttocall < 24% stacksize call force
+
+
+When opponentsonflop = 1 and nobettingonflop and (hand = AK or hand = AQ) and (board = 22 or board = 33 or board = 44 or board = 55 or board = 66) and overcards = 2 and not (tripsonboard or flushpossible or straightpossible) and bets = 1 and raises = 0 and amounttocall < 17% stacksize call force
+
+
+When opponentsonflop = 1 and have2ndoverpair and (hand = QQ or hand = JJ or hand = TT or hand = 99) and position = first and not (calledonflop or nobettingonflop or raisesonflop or paironboard or flushpossible or straightpossible) and botslastaction = check and bets = 1 and raises = 0 and amounttocall < 28% stacksize call force
+
+When opponentsonflop = 1 and have2ndoverpair and (hand = QQ or hand = JJ or hand = TT or hand = 99) and position = first and not (calledonflop or nobettingonflop or raisesonflop or paironboard or flushpossible or straightpossible or board = A) and botslastaction = check and bets = 1 and raises = 0 and amounttocall < 40% potsize and amounttocall < 23% stacksize call force
+
+
+
+When opponentsonflop = 1 and position = last and botslastaction = call and raisesonflop and bets = 1 and raises = 0 and havetoppair and (board = A or board = K or board = Q or board = J) and (havebestkicker or have2ndbestkicker or have3rdbestkicker) and not (paironboard or flushpossible or straightpossible) and amounttocall < 37% stacksize call force
+
+
+When opponentsonflop = 1 and position = last and botslastaction = call and raisesonflop and bets = 1 and raises = 0 and havetoppair and (board = A or board = K or board = Q) and (havebestkicker or have2ndbestkicker) and not (paironboard or flushpossible or straightpossible) and amounttocall < 37% stacksize call force
+
+When opponentsonflop = 1 and havetoppair and (board = A or board = K or board = Q or board = J or board = T or board = 9) and haveflushdraw and paironboard and not (flushpossible or threecardstraightonboard or tripsonboard or board = AA or board = KK or board = QQ or board = JJ or board = TT or board = 99) and bets = 1 and raises = 0 and amounttocall < 37% stacksize call force
+
+When opponentsonflop = 1 and havetoppair and (board = A or board = K or board = Q or board = J) and haveflushdraw and paironboard and not (flushpossible or straightpossible or tripsonboard or board = AA or board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88 or board = 77) and bets = 1 and raises = 0 and amounttocall < 41% potsize and amounttocall < 38% stacksize call force
+
+When opponentsonflop = 1 and havetoppair and (board = A or board = K or board = Q or board = J) and not (paironboard or flushpossible or straightpossible or haveset or havetwopair or hand = 2 or hand = 3 or hand = 4 or hand = 5 or hand = 6 or hand = 7) and bets = 1 and raises = 0 and amounttocall < 43% potsize and amounttocall < 38% stacksize call force
+
+
+When opponents = 1 and nobettingonflop and bets = 1 and raises = 0 and havepair and not (havebottompair or haveunderpair or onecardflushpossible or morethanonestraightpossibleonturn or paironboard) and amounttocall < 36% potsize and amounttocall < 9% stacksize call force
+
+
+When havetoppair and have2ndbestkicker and (board = A or board = K or board = Q) and bets = 1 and raises = 0 and not (flushpossible or threecardstraightonboard or paironboard or raisesonflop or opponents > 2) and (board = 2 or board = 3 or board = 4 or board = 5 or board = 6) and amounttocall < 15% stacksize call force
+
+
+
+When opponentsonflop = 1 and havetoppair and (board = A) and not (flushpossible or straightpossible or paironboard or raisesonflop or botraisedonflop) and bets = 1 and raises = 0 and amounttocall < 44% potsize and amounttocall < 35% stacksize call force
+
+
+When opponentsonflop = 1 and position = last and paironboard and (board = 22 or board = 33 or board = 44 or board = 55) and (havetoppair or have2ndtoppair) and not (havetrips or havefullhouse or flushpossible or straightpossible or board = A or board = K or board = Q or board = J or board = T) and bets = 1 and raises = 0 and amounttocall < 9% stacksize call force
+
+
+When opponents = 1 and nobettingonflop and bets = 1 and raises = 0 and havepair and not (havebottompair or haveunderpair or onecardflushpossible or morethanonestraightpossibleonturn or paironboard) and amounttocall < 5% stacksize call force
+
+
+
+
+When opponentsonflop = 1 and flushpossible and havenutflushdraw and overcards = 2 and (hand = AK or hand = AQ or hand = AJ) and not (board = KK or board = QQ or board = JJ or board = TT or board = 99 or board = 88 or haveflush or havefullhouse) and bets = 1 and raises = 0 and amounttocall < 44% potsize and amounttocall < 15% stacksize call force
+
+
+
+
+
+
+
+river
+
+
+When opponentsonflop = 1 and nobettingonflop and position = last and (board = 22 or board = 33 or board = 44 or board = 55 or board = 66) and not (flushpossible or straightpossible or tripsonboard or HadTopPairOnFlop) and havetoppair and checks = 1 and bets = 0 and raises = 0 and potsize < 55% stacksize bet 55% force
+
+
+When opponentsonflop = 1 and position = last and checks = 1  and bets = 0 and raises = 0 and havetoppair and (hand = A) and (board = A) and not (flushpossible or onecardstraightpossible) and potsize > 130% stacksize and stacksize < 13 betmax force
+
+
+
+When opponentsonflop = 1 and nobettingonturn and position = first and bets = 0 and raises = 0 and random <= 20 bet 55% force
+
+
+When nobettingonturn and opponents = 1 and folds = 0 and onecardflushpossible and bets = 1 and raises = 0 and haveflush and not (havenuts) and amounttocall < 19% stacksize call force
+
+When nobettingonturn and opponents = 1 and folds = 0 and tripsonboard and havefullhouse and bets = 1 and raises = 0 and amounttocall < 42% potsize and not (havenuts or NutFullHouseOrFourOfAKind = 1 or NutFullHouseOrFourOfAKind = 2 or NutFullHouseOrFourOfAKind = 3) call force
+
+
+When opponentsonflop = 1 and havetwopair and bets = 1 and raises = 0 and amounttocall < 37% stacksize and not (paironboard) and (straightpossible or flushpossible) call force
+
+When opponentsonflop = 1 and havetoppair and nobettingonturn and (hand = A or hand = K or hand = Q or hand = J or hand = T) and bets = 1 and raises = 0 and amounttocall < 47% potsize and amounttocall < 36% stacksize and not (havetrips or havefullhouse or havequads or haveflush or havestraight or havenuts or onecardstraightpossible or onecardflushpossible) call force
+
+When opponentsonflop = 1 and nobettingonturn and twopaironboard and havefullhouse and not (tripsonboard or havequads or NutFullHouseOrFourOfAKind = 1 or NutFullHouseOrFourOfAKind = 2 or NutFullHouseOrFourOfAKind = 3 or havetoppair) and amounttocall < 47% potsize and amounttocall < 36% stacksize call force
+
+When opponentsonflop = 1 and nobettingonturn and paironflop and (board = 22 or board = 33 or board = 44 or board = 55 or board = 66 or board = 77) and not (tripsonboard or twopaironboard or straightpossible or flushpossible or havetrips) and bets = 1 and raises = 0 and havepair and amounttocall < 39% potsize and amounttocall < 14% stacksize call force
+
+When opponentsonflop = 1 and position = last and havetrips and checks = 1 and bets = 0 and raises = 0 and not (onecardflushpossible or onecardstraightpossible) bet 60% force
+
+
+
+
+When opponentsonflop = 1 and haveset and (onecardstraightpossible or onecardflushpossible) and not (onecardstraightpossible and onecardflushpossible or paironboard) and bets = 1 and raises = 0 and amounttocall < 29% stacksize call force
+
+When opponentsonflop = 1 and haveset and onecardstraightpossible and not (onecardflushpossible or paironboard) and bets = 1 and raises = 0 and amounttocall < 43% potsize and amounttocall < 29% stacksize call force
+
+When opponentsonflop = 1 and haveset and onecardstraightpossible and not (flushpossible or paironboard) and bets = 1 and raises = 0 and amounttocall < 29% stacksize call force
+
+
+
+
+
+When nobettingonturn and opponentsonflop = 1 and position = last and checks = 1 and bets = 0 and raises = 0 and not (onecardstraightpossible or onecardflushpossible) and havetoppair and (board = A or board = K or board = Q or board = J) bet 55% force
+
+When nobettingonflop and opponentsonflop = 1 and bets = 0 and raises = 0 and not (onecardstraightpossible or onecardflushpossible or MoreThanOneStraightPossibleOnTurn or board = AA or board = KK or board = QQ or board = JJ or hadtoppaironflop or raisesonturn) and havetoppair and (board = A or board = K or board = Q) and (havebestkicker or have2ndbestkicker) bet 55% force
+
+When opponents = 1 and folds = 0 and havestraight and bets = 0 and raises = 0 and not (havenutstraight or flushpossible or board = AA or board = KK or board = QQ or board = JJ or raisesonturn or straightonboard) bet 55% force
+
+When opponents = 1 and folds = 0 and haveoverpair and (hand = AA or hand = KK or hand = QQ or hand = JJ) and bets = 0 and raises = 0 and not (onecardstraightpossible or flushpossible or MoreThanOneStraightPossibleOnTurn or board = AA or board = KK or board = QQ or board = JJ or raisesonturn or calledonturn) bet 55% force
+
+When opponents = 1 and folds = 0 and haveoverpair and (hand = AA or hand = KK or hand = QQ or hand = JJ) and bets = 0 and raises = 0 and not (onecardstraightpossible or flushpossible or MoreThanOneStraightPossibleOnTurn or board = AA or board = KK or board = QQ or board = JJ or raisesonturn) and position = last and checks = 1 bet 55% force
+
+When opponents = 1 and folds = 0 and havetoppair and (havebestkicker or have2ndbestkicker) and (board = A or board = K or board = Q) and bets = 0 and raises = 0 and not (onecardstraightpossible or flushpossible or MoreThanOneStraightPossibleOnTurn or board = AA or board = KK or board = QQ or board = JJ or raisesonturn or calledonturn) bet 55% force
+
+When opponents = 1 and folds = 0 and havetoppair and (havebestkicker or have2ndbestkicker) and (board = A or board = K or board = Q) and bets = 0 and raises = 0 and not (onecardstraightpossible or flushpossible or MoreThanOneStraightPossibleOnTurn or board = AA or board = KK or board = QQ or board = JJ or raisesonturn) and position = last and checks = 1 bet 55% force
+
+
+
+When amounttocall = 1 and raises <= 1 and potsize >= 3 and (havebestkicker or havepair) and not (havequads or havetrips or havefullhouse or haveflush or havestraight or haveset or havetwopair or havetoppair) call force
+
+When amounttocall = 2 and raises = 0 and potsize >= 8 and (havebestkicker or havepair) and not (havequads or havetrips or havefullhouse or haveflush or havestraight or haveset or havetwopair or havetoppair) call force
+
+When amounttocall = 3 and raises = 0 and potsize >= 14 and havepair and not (havequads or havetrips or havefullhouse or haveflush or havestraight or haveset or havetwopair or havetoppair) call force
+
+
+
+When nobettingonturn and opponentsonflop = 1 and position = first and bets = 0 and raises = 0 and potsize < 22% stacksize and not (havepair or hand = A or havebestkicker or onecardflushpossible or MoreThanOneStraightPossibleOnTurn or onecardstraightpossible) and random <= 50 bet 55% force
+
+
+When nobettingonturn and opponentsonflop = 1 and bets = 1 and raises = 0 and amounttocall < 49% potsize and (have2ndtoppair or have2ndoverpair or havetoppair or haveoverpair) and not (onecardflushpossible or onecardstraightpossible or board = AA or board = KK or board = QQ or board = JJ or havetrips or havefullhouse or haveset or havetwopair or haveflush or havestraight or amounttocall = 1) call force
+
+
+When nobettingonturn and opponentsonflop = 1 and bets = 0 and raises = 0 and (havetoppair or haveoverpair) and not (onecardflushpossible or MoreThanOneStraightPossibleOnTurn or onecardstraightpossible or board = AA or board = KK or board = QQ or board = JJ) and potsize < 33% stacksize and random <= 75 bet 60% force
+
+
+When (havepair or hand = A or havebestkicker) and bets = 0 and raises = 0 and amounttocall = 0 and not (haveoverpair or havetoppair or havetwopair or haveset or havetrips or havefullhouse or havequads or haveflush or havestraight) call force
+
+
+When opponents = 1 and folds = 0 and (board = A) and havetoppair and (board = 22 or board = 33 or board = 44 or board = 55 or board = 66 or board = 77 or board = 88 or board = 99) and not (flushpossible or straightpossible or havetrips or haveset or havefullhouse) and bets = 1 and raises = 0 and amounttocall < 44% potsize call force
+
+
+When nobettingonturn and opponents = 1 and folds = 0 and bets = 1 and raises = 0 and amounttocall < 34% potsize and (have2ndtoppair or have2ndoverpair or havetoppair or haveoverpair) and not (flushpossible or onecardstraightpossible or morethanonestraightpossibleonturn or board = AA or board = KK or board = QQ or board = JJ or board = TT or havetrips or havefullhouse or haveset or havetwopair or haveflush or havestraight) call force
+
+
+When nobettingonturn and opponents = 1 and folds = 0 and bets = 1 and raises = 0 and amounttocall < 25% potsize and (have3rdtoppair or have3rdoverpair) and not (flushpossible or onecardstraightpossible or morethanonestraightpossibleonturn or board = AA or board = KK or board = QQ or board = JJ or board = TT or havetrips or havefullhouse or haveset or havetwopair or haveflush or havestraight or amounttocall = 1) and random <= 75 call force
+
+
+
+
+
+when opponentsonflop = 1 and not (flushpossible or onecardstraightpossible or havepair or hand = A) and paironboard and nobettingonturn and position = first and potsize < 22% stacksize and random <= 60 bet 60% force
+
+
+When nobettingonturn and opponents = 1 and folds = 0 and potsize < 22% stacksize and bets = 0 and raises = 0 and havenothing and not (hand = A or onecardflushpossible or onecardstraightpossible or board = AA or board = KK or board = QQ or board = JJ or board = TT or board = 99) and random <= 28 bet 57% force
+
+
+When nobettingonturn and opponents = 1 and folds = 0 and position = last and not (calledonflop or raisesonflop or nobettingonflop or onecardflushpossible or onecardstraightpossible or board = AA or board = KK or board = QQ or board = JJ or board = TT or tripsonboard) and (have2ndtoppair or have2ndoverpair) and bets = 1 and raises = 0 and amounttocall < 17% stacksize and random <= 75 call force
+
+
+When nobettingonturn and opponentsonflop = 1 and have2ndoverpair and bets = 1 and raises = 0 and not (onecardflushpossible or onecardstraightpossible) and amounttocall < 20% stacksize call force
+
+
+When havetrips and not (paironturn or onecardflushpossible or onecardstraightpossible) and opponents <= 2 and nobettingonturn and potsize < 35% stacksize and bets = 0 and raises = 0 bet 60% force
+
+When opponents = 1 and folds = 0 and position = first and bets = 0 and raises = 0 and havefullhouse and (NutFullHouseOrFourOfAKind = 1 or NutFullHouseOrFourOfAKind = 2 or NutFullHouseOrFourOfAKind = 3) and not (raisesonturn) and random <= 50 call force
+
+When opponents = 1 and folds = 0 and position = first and bets = 1 and raises = 0 and havefullhouse and (NutFullHouseOrFourOfAKind = 1 or NutFullHouseOrFourOfAKind = 2 or NutFullHouseOrFourOfAKind = 3) and not (raisesonturn) and amounttocall < 20% stacksize raisepot force
+
+When opponents = 1 and folds = 0 and position = first and bets = 1 and raises = 0 and havefullhouse and (NutFullHouseOrFourOfAKind = 1 or NutFullHouseOrFourOfAKind = 2 or NutFullHouseOrFourOfAKind = 3) and not (raisesonturn) raisemax force
+
+When nobettingonturn and opponentsonflop = 1 and position = last and checks = 1 and bets = 0 and raises = 0 and potsize < 22% stacksize and not (havepair or hand = A or onecardflushpossible or MoreThanOneStraightPossibleOnTurn or onecardstraightpossible) bet 55% force
+
+
+
+When opponentsonflop = 1 and havetoppair and paironboard and (board = A or board = K or board = Q or board = J or board = T) and (board = 22 or board = 33 or board = 44 or board = 55 or board = 66) and not (raisesonflop or raisesonturn or flushpossible or straightpossible or tripsonboard or twopaironboard) and bets = 0 and raises = 0 and potsize > 8 and potsize < 50% stacksize bet 57% force
+
+When opponentsonflop = 1 and nobettingonflop and position = first and havetoppair and botslastaction = check and bets = 1 and raises = 0 and (board = A or board = K or board = Q or board = J) and not (onecardflushpossible or onecardstraightpossible or board = AA or board = KK or board = QQ or board = JJ or board = TT or board = 99 or tripsonboard or twopaironboard or raisesonturn or morethanonestraightpossibleonturn) call force
+
+
+
+When opponentsonflop = 1 and haveoverpair and not (raisesonflop or raisesonturn or onecardflushpossible or onecardstraightpossible or board = KK or board = QQ or board = JJ or board = TT or flushpossibleonturn or morethanonestraightpossibleonturn) and bets = 1 and raises = 0 and random <= 60 call force
+
+When opponentsonflop = 1 and havetoppair and havebestkicker and (hand = AK or hand = AQ) and not (raisesonflop or raisesonturn or onecardflushpossible or onecardstraightpossible or board = AA or board = KK or board = QQ or board = JJ or board = TT or flushpossibleonturn or morethanonestraightpossibleonturn) and bets = 1 and raises = 0 and random <= 50 call force

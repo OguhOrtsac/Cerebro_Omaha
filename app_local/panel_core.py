@@ -123,8 +123,14 @@ OMAHA_MODEL_LABELS = {
     "SUELTO": "Suelto",
     "MUY_SUELTO": "Muy suelto",
 }
-#: Perfiles de Hold'em (los del mapa HOLDEM_PROFILE_BY_GEAR de
-#: feed_core, declarado sin medir como el cerebro entero).
+#: Perfiles de Hold'em de ``holdem_brain`` (los del mapa
+#: HOLDEM_PROFILE_BY_GEAR de feed_core, declarado sin medir
+#: como el cerebro entero). Desde 2026-12-08 el catálogo de
+#: Hold'em suma los perfiles Shanky ejecutados por nuestro
+#: intérprete PPL (ver ``holdem_model_core`` y
+#: docs/enchufe_perfiles_shanky.md): estos dos quedan PRIMEROS
+#: y sin tocar (los defaults de siempre); el catálogo completo
+#: y su orden viven en ``holdem_model_core.holdem_model_catalog``.
 HOLDEM_MODELS = ("EQUILIBRADO", "AGRESIVO")
 #: De perfil de Hold'em a la marcha que lo produce en el
 #: selector por asiento: EQUILIBRADO es la foto de BASE y de
@@ -154,7 +160,8 @@ def models_for_variant(variant) -> list[dict]:
         return [{"id": g, "label": OMAHA_MODEL_LABELS[g]}
                 for g in OMAHA_MODELS]
     if v == "HOLDEM":
-        return [{"id": p, "label": p.title()} for p in HOLDEM_MODELS]
+        from holdem_model_core import holdem_model_catalog
+        return holdem_model_catalog()
     if v in ("MATA_ASES", "MATA ASES", "MATA-ASES"):
         return [{"id": "V3", "label": "Cerebro v3"}]
     return []

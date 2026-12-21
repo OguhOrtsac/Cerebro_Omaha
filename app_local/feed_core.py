@@ -389,6 +389,25 @@ def clip_raise_to_legal(action: str, amount: float, *, limits,
     if action not in ("RAISE", "BET"):
         return action, amount, None
     limits = limits or {}
+    # Resubida que NO supera la apuesta vigente (vivo
+    # 2026-12-08, mano 921): si hay algo que igualar y el
+    # añadido no pasa del por_igualar, el total de calle queda
+    # en o bajo la apuesta vigente — eso no es una subida, es
+    # igualar (corto si el stack no llega), y como RAISE es
+    # inejecutable: no hay botón de «resubir» a un total que
+    # no supera lo puesto. Cae a CALL con el monto de igualar
+    # vigente ANTES de cualquier otra cuenta — la excepción
+    # del all-in corto del piso legal (más abajo) dejaba
+    # pasar justo este caso: total == all-in del héroe pero
+    # aun así ≤ apuesta vigente salía como RAISE intacta.
+    if _money(limits.get("to_call") or 0) > 0 \
+            and _money(amount) <= _money(limits.get("to_call") or 0):
+        return "CALL", _money(limits.get("call_amount") or 0), {
+            "pedido": _money(amount), "tope": None,
+            "accion": "CALL",
+            "motivo": "la «subida» no supera la apuesta "
+                      "vigente: degradada a igualar",
+        }
     cap_total = limits.get("effective_max_raise_to")
     if cap_total is None:
         cap_total = limits.get("max_raise_to")
@@ -836,7 +855,8 @@ class FeedHub:
                  set_big_blind=None, grow_table=None, seat_one=None,
                  config_path=None, advice_sims: int = 300,
                  log_path=None, historial_path=None, hand_recorder=None,
-                 gear_store=None, set_variant=None) -> None:
+                 gear_store=None, set_variant=None,
+                 holdem_model_store=None) -> None:
         self._get_table = get_table
         self._get_session = get_session
         self._reset_session = reset_session
@@ -880,6 +900,13 @@ class FeedHub:
         # sin almacén inyectado, el consejo es el de siempre, bit a
         # bit (ninguna marcha se resuelve ni se anota).
         self._gear_store = gear_store
+        # Modelos Shanky de Hold'em por asiento (2026-12-08,
+        # docs/enchufe_perfiles_shanky.md): sin almacén inyectado,
+        # el consejo de Hold'em es el de siempre, bit a bit (la
+        # ruta de marchas -> holdem_brain). Con almacén, un
+        # asiento con modelo SHANKY_* lo decide el intérprete
+        # PPL; el resto sigue por la ruta de siempre.
+        self._holdem_model_store = holdem_model_store
         self._lock = threading.RLock()
         self._feeds: dict[int, _TableFeed] = {}
         #: Hilo barredor perezoso de la unión (redisparo del
@@ -3158,14 +3185,18 @@ class FeedHub:
         }
 
     def _guardar_cache_consejo(self, feed, target: int,
-                                 firma, result) -> None:
+                                 firma, result, spot=None) -> None:
         """Guarda el consejo calculado bajo su firma de estado
         (falla 4a): solo consejos disponibles, y en copia
         profunda — quien recibe el consejo puede tocar su dict
-        sin envenenar la caché."""
+        sin envenenar la caché. La entrada guarda además la
+        CLAVE DEL SPOT (2026-12-08): la caché se SIRVE por el
+        spot, no por la firma — el primer consejo de un turno
+        es EL consejo de ese turno aunque el estado parpadee
+        (ver advice())."""
         if isinstance(result, dict) and result.get("available"):
             feed.advice_cache[int(target)] = (
-                firma, copy.deepcopy(result))
+                firma, copy.deepcopy(result), spot)
 
     def _advice_for_stream(self, table_id: int, stream):
         """El consejo del héroe de UNA pantalla de la unión (el de
@@ -5180,6 +5211,54 @@ class FeedHub:
                 problema = ("No hay bote que otorgar (el bote es 0): "
                             "revisa los posteos de la mano o "
                             "resincroniza con un snapshot.")
+            if problema is None and session.pot_total > 0:
+                # Estructura rota (vivo 2026-12-08, mesa 24, mano
+                # 1059-6): un ganador que según la sesión canónica
+                # no aportó NADA en toda la mano — la firma de un
+                # alimentador desincronizado cuyos posteos y
+                # acciones nunca llegaron (esa mano quedó grabada
+                # «ganada con aportado 0» y nadie se enteró). El
+                # cierre es válido (la mano terminó en la
+                # realidad; bloquearlo repetiría el atasco de
+                # 2026-12-03): se otorga el bote y se deja la
+                # alarma en el historial y en la bitácora, que es
+                # lo que faltó en vivo.
+                for w in winners:
+                    if snap[w]["hand_bet"] <= 0:
+                        feed.note("mano_estructura_rota", {
+                            "hand_id": feed.hand_id,
+                            "asiento_ganador": w,
+                            "bote": session.pot_total})
+                        if self._historial_path is not None:
+                            try:
+                                ctx = extraer_contexto(event)
+                                _roomid, mano = parsear_gameid(
+                                    feed.hand_id) \
+                                    if isinstance(feed.hand_id, str) \
+                                    else (None, None)
+                                registrar_incidente(
+                                    self._historial_path,
+                                    tipo="MANO_ESTRUCTURA_ROTA",
+                                    detalle=(
+                                        "La mano %s cierra con el "
+                                        "asiento %s ganando un bote "
+                                        "de %s sin haber aportado "
+                                        "nada según la sesión "
+                                        "canónica (alimentador "
+                                        "desincronizado: sus posteos/"
+                                        "acciones no llegaron)"
+                                        % (feed.hand_id, w,
+                                           session.pot_total)),
+                                    usuario=ctx.get("usuario"),
+                                    roomid=_roomid
+                                    if _roomid is not None
+                                    else table_id,
+                                    gameid=feed.hand_id
+                                    if isinstance(feed.hand_id, str)
+                                    else None,
+                                    mano=mano)
+                            except Exception:
+                                pass
         if problema is not None:
             result = self._force_close_hand(
                 table_id, table, feed,
@@ -5270,8 +5349,30 @@ class FeedHub:
                 error_code=exc.code)
             return {"available": False, "note": exc.message}
         target = hero if hero_seat is None else int(hero_seat)
-        target_cards = list(feed.hero_cards) if target == hero \
-            else list(feed.known_cards.get(target, []))
+        if target == hero:
+            target_cards = list(feed.hero_cards)
+            if not target_cards:
+                # Cartas del primario SOLO en las conocidas
+                # (vivo 2026-12-08, mesa 24): la fusión de la
+                # unión o una migración de asiento dejó las
+                # cartas del héroe en known_cards sin poblar
+                # hero_cards, y la puerta SIN_CARTAS dejaba el
+                # turno mudo en silencio. Si la mesa conoce las
+                # cartas de SU héroe por cualquier vía, son las
+                # suyas: se usan para el consejo y queda
+                # registrado (la puerta lo anota una vez por
+                # mano, como todas las puertas).
+                conocidas = list(feed.known_cards.get(hero, []))
+                if conocidas:
+                    target_cards = conocidas
+                    self._registrar_puerta_consejo(
+                        table_id, feed, target,
+                        "CARTAS_DEL_HEROE_DESDE_CONOCIDAS",
+                        "hero_cards vacío: el consejo usa las "
+                        "cartas conocidas del héroe (fusión de "
+                        "la unión).")
+        else:
+            target_cards = list(feed.known_cards.get(target, []))
         session = self._get_session(table)
         snap = session.snapshot()
         if not snap["hand_active"]:
@@ -5440,8 +5541,65 @@ class FeedHub:
             num_boards=num_boards,
             n_sims=sims if sims else self._advice_sims,
             vista_companeros=self.vista_companeros())
+        # Clave del SPOT (2026-12-08, mano 921 de mesa 24): lo
+        # que el héroe ENFRENTA — mano, calle, por_igualar, su
+        # apuesta de calle, la apuesta vigente, sus cartas y
+        # los boards. Durante un turno real NADA de eso puede
+        # cambiar (nadie más actúa mientras él decide), así
+        # que cualquier cambio de la firma completa dentro del
+        # mismo spot es PARPADEO de la reconstrucción del
+        # estado: la unión re-fusiona las fotos de las
+        # pantallas y el bote salta (5.0M -> 7.5M) y el log
+        # gana copias de acciones ya conocidas (7 -> 10) sin
+        # que el spot se mueva. Con la firma completa de clave,
+        # cada parpadeo recalculaba el Monte Carlo con otra
+        # semilla (nº de mano x 100000 + largo del log) y el
+        # consejo del MISMO turno salió CALL, RAISE, CALL,
+        # CALL. Desde hoy la caché se sirve por el spot: el
+        # primer consejo calculado para el spot ES el consejo
+        # del turno. La firma completa se sigue guardando en
+        # la entrada, como registro del estado con el que se
+        # calculó.
+        _clave_spot = (
+            feed.hand_id,
+            snap.get("hand_number"),
+            snap.get("street"),
+            target,
+            (limits or {}).get("to_call"),
+            hero_row.get("street_bet"),
+            snap.get("current_bet"),
+            tuple(target_cards or ()),
+            _boards_firma,
+            # Las manos de los compañeros conocidos: son un
+            # insumo de la decisión (cartas muertas del mazo y
+            # capa de equipo) y SÍ pueden completarse a mitad
+            # de turno sin parpadeo — la pantalla del compañero
+            # aterriza tarde (la familia de las cartas tardías)
+            # y el consejo debe recalcularse con ellas, como
+            # hacía la firma completa. Lo que parpadea es el
+            # bote y el log, no las cartas.
+            tuple(tuple(h) for h in partner_hands_list),
+            tuple(partner_actives_list),
+            _gear_id_firma,
+            _variant,
+            num_boards,
+            sims if sims else self._advice_sims,
+            # Lo que NO es estado de la mesa pero SÍ cambia la
+            # decisión sin tocar el spot: el interruptor de
+            # vista de compañeros (las cartas del compañero
+            # son muertas o rivales según él), el tipo de mano
+            # y el contexto de torneo/declarado que la capa
+            # ICM consume. Cambiar cualquiera a mitad de turno
+            # ES otro consejo, no parpadeo (lo cazó la batería
+            # del interruptor de compañeros).
+            self.vista_companeros(),
+            feed.hand_kind,
+            _congelar(feed.tournament),
+            _congelar(feed.declared),
+        )
         _cache_hit = feed.advice_cache.get(target)
-        if _cache_hit is not None and _cache_hit[0] == _firma_consejo:
+        if _cache_hit is not None and len(_cache_hit) >= 3 \
+                and _cache_hit[2] == _clave_spot:
             return copy.deepcopy(_cache_hit[1])
         # Mano bomba (Hugo 2026-12-03, mesa 11 PLO6_DB): en mesa
         # bomba la mano arranca en el flop — no hay decisión
@@ -5479,7 +5637,8 @@ class FeedHub:
                 sims=sims,
                 hero_cards=(None if target == hero else target_cards))
             self._guardar_cache_consejo(
-                feed, target, _firma_consejo, _res_pozo)
+                feed, target, _firma_consejo, _res_pozo,
+                _clave_spot)
             return _res_pozo
         # Hold'em (v2.9): la mesa HOLDEM la aconseja SU cerebro
         # (holdem_brain), con su estado propio — 2 cartas, un
@@ -5493,10 +5652,40 @@ class FeedHub:
                 hero_row=hero_row, limits=limits,
                 bet_limit=session.bet_limit,
                 partner_hands_list=partner_hands_list,
-                sims=sims, target_cards=target_cards)
+                sims=sims, target_cards=target_cards, ctx=ctx)
             self._guardar_cache_consejo(
-                feed, target, _firma_consejo, _res_holdem)
+                feed, target, _firma_consejo, _res_holdem,
+                _clave_spot)
             return _res_holdem
+        # Estado en cero (vivo 2026-12-08 19:39:57 UTC, mesa
+        # 24): una foto reconstruida sin posteos dejó la sesión
+        # con el bote en 0 y nada que igualar en pleno turno del
+        # héroe, y el estado degenerado llegaba hasta decide(),
+        # que lanzaba InvalidCardError («Bote y cantidad por
+        # igualar no pueden ser ambos 0»): el turno moría EN LA
+        # EXCEPCIÓN, sin consejo y sin respaldo. Un turno real
+        # nunca tiene el bote en 0 — las ciegas o los antes ya
+        # lo forman antes de que nadie decida —, así que bote 0
+        # con por_igualar 0 es una foto a medio reconstruir: se
+        # niega el consejo AQUÍ, con su puerta registrada, y la
+        # capa de envío pone el respaldo legal si la foto viva
+        # confirma el turno (feed_server, empuje de consejos).
+        # La puerta va en el camino de Omaha (aquí, tras los
+        # desvíos de pozo y Hold'em): Hold'em tiene su propio
+        # tratamiento del bote en cero (el «posteo forzado» de
+        # la ciega) y no se le cambia la nota.
+        if float(snap["pot_total"]) <= 0 \
+                and float(limits["to_call"]) <= 0:
+            self._registrar_puerta_consejo(
+                table_id, feed, target, "ESTADO_SIN_BOTE",
+                "Estado degenerado: bote y cantidad por "
+                "igualar son ambos 0 en pleno turno (foto a "
+                "medio reconstruir); no se aconseja.",
+                street=snap.get("street"))
+            return {"available": False,
+                    "note": "Estado degenerado: bote 0 y nada "
+                            "que igualar (foto a medio "
+                            "reconstruir)."}
         state = DecisionState(
             hand=list(target_cards),
             boards=boards_state,
@@ -5782,13 +5971,13 @@ class FeedHub:
             result["gear"] = gear_id
             result["gear_label"] = gear_label(gear_id)
         self._guardar_cache_consejo(
-            feed, target, _firma_consejo, result)
+            feed, target, _firma_consejo, result, _clave_spot)
         return result
 
     def _holdem_advice(self, *, feed, snap, table, target,
                        hero_row, limits, bet_limit,
                        partner_hands_list, sims,
-                       target_cards) -> dict:
+                       target_cards, ctx=None) -> dict:
         """Consejo de Hold'em (v2.9): el cerebro de Hold'em.
 
         Estado propio de ese cerebro: 2 cartas, un board, el
@@ -5800,6 +5989,13 @@ class FeedHub:
         (los compañeros no son oponentes). La marcha del
         asiento se traduce a su perfil con
         HOLDEM_PROFILE_BY_GEAR (declarado sin medir).
+
+        Ruta Shanky (2026-12-08): si el asiento tiene un modelo
+        SHANKY_* del panel fijado para esta mano (ver
+        ``holdem_model_core``), el consejo lo da el intérprete
+        PPL con ese perfil (``_holdem_advice_shanky``) y la
+        puerta ICM no se apila sobre él; la ruta de marchas de
+        arriba queda intacta para los demás asientos.
         """
         # Sin bote ni cantidad por igualar no hay decisión que
         # tomar: es el posteo forzado de la ciega (el héroe es la
@@ -5861,14 +6057,49 @@ class FeedHub:
             position=position_name(occupied, snap["button"], target),
             bet_limit=bet_limit,
             dead_cards=dead_cards,
+            # Memoria de subidas (2026-12-08, Cuadrilla C): la
+            # misma fuente que Omaha (``decision_context`` de la
+            # sesión, ya calculada por ``advice`` antes del
+            # despacho); sin ctx (llamadas directas) el estado va
+            # con la memoria en sus defaults y el freno de
+            # Hold'em no puede disparar.
+            raises_faced_street=(ctx or {}).get("raises_faced_street", 0),
+            raises_faced_hand=(ctx or {}).get("raises_faced_hand", 0),
+            hero_last_action=(ctx or {}).get("hero_last_action"),
+            raises_since_hero_action=(ctx or {}).get(
+                "raises_since_hero_action", 0),
         )
         n_sims = sims if sims else self._advice_sims
         seed = snap["hand_number"] * 100000 + len(snap["action_log"])
-        decision = decide_holdem(state, num_simulations=n_sims,
-                                 seed=seed, profile=profile)
-        ex = decision.explanation
-        action = decision.action.value
-        amount = decision.amount
+        # Ruta Shanky (2026-12-08, docs/enchufe_perfiles_shanky.md):
+        # si el asiento tiene un modelo SHANKY_* fijado para esta
+        # mano, decide NUESTRO intérprete PPL con ese perfil sobre
+        # el mismo estado vivo; si no, el cerebro de Hold'em de
+        # siempre, bit a bit. El modelo se fija por mano en el
+        # almacén (un cambio a mitad de mano no se cuela).
+        shanky_model = None
+        # La identidad de la mano para la fijación: el hand_id
+        # del tráfico + el número de la sesión (el número solo
+        # NO basta: la sesión lo mantiene entre manos cuando el
+        # snapshot resincroniza, y la fijación se colaría a la
+        # mano siguiente).
+        hand_key = (feed.hand_id, snap["hand_number"])
+        if self._holdem_model_store is not None:
+            shanky_model = self._holdem_model_store.model_for_hand(
+                int(table["id"]), target, hand_key)
+        if shanky_model is not None:
+            action, amount, ex = self._holdem_advice_shanky(
+                model=shanky_model, feed=feed, snap=snap,
+                table=table, target=target, state=state,
+                limits=limits, n_sims=n_sims, seed=seed,
+                hand_key=hand_key)
+            profile = shanky_model
+        else:
+            decision = decide_holdem(state, num_simulations=n_sims,
+                                     seed=seed, profile=profile)
+            ex = decision.explanation
+            action = decision.action.value
+            amount = decision.amount
         # Capa ICM / burbuja (v2.10) en Hold'em: con el bloque
         # de torneo declarado, la decisión cash pasa por la
         # puerta y los pisos de la capa de torneo, replicados
@@ -5889,7 +6120,24 @@ class FeedHub:
                 for s in snap["seats"]
                 if s["kind"] != "empty" and s["seat"] != target),
             jugadores_mesa=len(occupied))
-        if tctx is not None:
+        if tctx is not None and shanky_model is not None:
+            # DECISIÓN DE CAPAS (docs/enchufe_perfiles_shanky.md):
+            # la puerta ICM NO se apila sobre un perfil Shanky.
+            # Los perfiles MTT ya traen su lógica de torneo
+            # (juegan por stack en ciegas, con sus push/fold) y
+            # los de cash no se midieron con la puerta encima:
+            # apilarla sería una mezcla sin medir que además
+            # reescribiría decisiones del perfil. El perfil
+            # decide solo; la omisión queda anotada.
+            ex = dict(ex)
+            ex["tournament"] = {
+                "puerta_icm": "omitida",
+                "motivo": "el perfil Shanky decide sin la puerta "
+                          "ICM (su lógica de torneo es la suya)",
+                "contexto": "declarado" if feed.tournament
+                            else "por_defecto",
+            }
+        if tctx is not None and shanky_model is None:
             action, amount, torneo_info = feed_icm.puerta_icm_holdem(
                 action=action, amount=float(amount), ex=ex,
                 to_call=float(limits["to_call"]),
@@ -6002,6 +6250,85 @@ class FeedHub:
             result["gear"] = gear_id
             result["gear_label"] = gear_label(gear_id)
         return result
+
+    def _holdem_advice_shanky(self, *, model, feed, snap, table,
+                              target, state, limits, n_sims, seed,
+                              hand_key):
+        """La decisión de un asiento con modelo Shanky (2026-12-08).
+
+        El perfil lo ejecuta NUESTRO intérprete PPL
+        (``holdem_model_core`` + ``plo6_engine.holdem_profiles``)
+        sobre el PPLState construido del MISMO estado vivo que
+        alimenta a ``holdem_brain``. La equity se simula SOLO
+        como dato informativo para la foto y el registro (la
+        decisión es del perfil, no de la equity). Devuelve
+        (acción, monto a añadir, explicación) en el mismo
+        formato que ``decide_holdem`` para que la cola común
+        (recorte legal, guarda FOLD->CHECK, validación de
+        frescura) se aplique igual a las dos rutas.
+        """
+        from plo6_engine.cards import as_cards
+        from plo6_engine.holdem import simulate_holdem_equity
+
+        from holdem_model_core import (
+            SHANKY_REGISTRY,
+            build_ppl_state,
+            shanky_key,
+        )
+
+        store = self._holdem_model_store
+        hand = as_cards(state.hand)
+        board = as_cards(state.board)
+        dead = as_cards(state.dead_cards)
+        res = simulate_holdem_equity(
+            [hand], board=board, num_simulations=n_sims, seed=seed,
+            unknown_opponents=state.num_opponents, dead_cards=dead)
+        hero = res.players[0]
+        session = self._get_session(table)
+        ctx = session.decision_context(target)
+        occupied = [s["seat"] for s in snap["seats"]
+                    if s["kind"] != "empty"]
+        ppl_state = build_ppl_state(
+            snap=snap, hero_seat=target, hero_cards=hand,
+            position=position_name(occupied, snap["button"], target),
+            still_to_act=ctx["still_to_act"],
+            to_call=float(limits["to_call"]))
+        player = store.player(int(table["id"]), target, model,
+                              hand_key, seed=seed)
+        decision = player.decide(ppl_state)
+        last = player.last_decision
+        _fname, kind, name = SHANKY_REGISTRY[shanky_key(model)]
+        if last is not None:
+            detalle = f"regla de la sección {last.section}: " \
+                      f"«{last.rule_text}»"
+        else:
+            detalle = "ninguna regla disparó: default del " \
+                      "intérprete (check sin apuesta, fold con " \
+                      "apuesta)"
+        ex = {
+            "variant": "Texas Hold'em",
+            "bet_limit": state.bet_limit,
+            "street": snap["street"],
+            "profile": model,
+            "engine": "shanky_ppl",
+            "shanky_kind": kind,
+            "position": state.position,
+            "equity": hero.equity,
+            "equity_ci": [hero.equity_ci_low, hero.equity_ci_high],
+            "adjusted_equity": hero.equity,
+            "equity_informativa": True,
+            "num_simulations": n_sims,
+            "seed": seed,
+            "num_opponents": state.num_opponents,
+            "dead_cards": [str(c) for c in dead],
+            "ppl_rule": last.rule_text if last is not None else None,
+            "ppl_action": decision.explanation.get("ppl_action"),
+            "reason": f"Perfil Shanky {name} ({kind}) vía el "
+                      f"intérprete PPL propio: {detalle}. "
+                      f"[Modelo {model}; la equity mostrada es "
+                      f"informativa: decide el perfil.]",
+        }
+        return decision.action.value, decision.amount, ex
 
     def _pozo_advice(self, *, feed, snap, hero, hero_row, limits,
                      boards_state, num_boards, partner_hands_list,

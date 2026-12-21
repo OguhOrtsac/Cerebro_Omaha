@@ -194,7 +194,8 @@ class _BaseEnvio(unittest.TestCase):
         self._guardados = {}
         for nombre in ("_CONSEJOS_ENVIADOS",
                        "_ULTIMO_CONSEJO_PANTALLA", "_FOTO_ENVIO",
-                       "_RESYNC_PENDIENTE", "_ULTIMO_CONSEJO"):
+                       "_RESYNC_PENDIENTE", "_ULTIMO_CONSEJO",
+                       "_TURNOS_ENVIADOS"):
             d = getattr(feed_server, nombre)
             self._guardados[nombre] = dict(d)
             d.clear()
@@ -278,9 +279,16 @@ class TestFirmaVigenteAlEnviar(_BaseEnvio):
                                         firma=firma)
         self.assertEqual(self.bridge.sent, [])
 
-    def test_fold_con_to_call_vigente_cero_no_sale_jamas(self):
-        # Aunque la firma coincida (el consejo se calculó ya
-        # con to_call 0), un FOLD gratis no sale: sería CHECK.
+    def test_fold_con_to_call_vigente_cero_sale_como_check(self):
+        # ACTUALIZADO 2026-12-08 (regla de oro: nunca un turno
+        # sin decisión). La versión de la ronda 2 frenaba el
+        # FOLD gratis y no salía NADA — en vivo (mesa 26,
+        # 19:40:49 UTC) eso dejó el turno MUDO y el jugador
+        # picó a mano. La guarda se mantiene (un FOLD jamás
+        # sale como FOLD con to_call ≤ 0) pero ahora la puerta
+        # CONVIERTE: sale el CHECK que la propia guarda
+        # nombraba. Aunque la firma coincida (el consejo se
+        # calculó ya con to_call 0), lo que sale es CHECK.
         advice_fold = {"available": True, "seat": 4,
                        "street": "flop",
                        "decision": {"action": "FOLD",
@@ -293,7 +301,11 @@ class TestFirmaVigenteAlEnviar(_BaseEnvio):
         with redirect_stdout(buf):
             feed_server._cc_send_advice(2, "A", advice_fold,
                                         firma=firma)
-        self.assertEqual(self.bridge.sent, [])
+        self.assertEqual(len(self.bridge.sent), 1,
+                         self.bridge.sent)
+        _dev, decision = self.bridge.sent[0]
+        self.assertEqual(decision["action"], "CHECK")
+        self.assertEqual(decision["amount"], 0.0)
         self.assertIn("to_call", buf.getvalue())
 
     def test_consejo_vigente_no_se_bloquea(self):

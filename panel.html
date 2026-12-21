@@ -589,6 +589,8 @@ async function cargarVivo(forzar) {
     const mo = (data.modelos || []).find(x => x.id === id);
     return mo ? mo.label : (id || "—");
   };
+  const esRecomendado = id =>
+    !!((data.modelos || []).find(x => x.id === id) || {}).recomendado;
   const filaJugador = j => {
     let extra = "";
     if (j.kind === "rival" && j.rival_ref) {
@@ -607,7 +609,9 @@ async function cargarVivo(forzar) {
     }
     if (j.kind !== "rival" && j.usuario) {
       extra += `<div class="detalle" style="margin-top:6px;">Modelo: ` +
-        `<b>${esc(etiquetaModelo(j.modelo))}</b>` +
+        (esRecomendado(j.modelo)
+          ? `<b style="color:#1a7f37;">★ ${esc(etiquetaModelo(j.modelo))}</b>`
+          : `<b>${esc(etiquetaModelo(j.modelo))}</b>`) +
         (j.modelo_pendiente
           ? ` → <b>${esc(etiquetaModelo(j.modelo_pendiente))}</b> desde la siguiente mano`
           : "") + `</div>`;
@@ -615,7 +619,7 @@ async function cargarVivo(forzar) {
         extra += `<div style="margin-top:6px;">` +
           `<select data-modelo-de="${esc(j.letra)}">` +
           data.modelos.map(mo =>
-            `<option value="${mo.id}" ${mo.id === j.modelo ? "selected" : ""}>${esc(mo.label)}</option>`
+            `<option value="${mo.id}" ${mo.id === j.modelo ? "selected" : ""}${mo.recomendado ? ' style="color:#1a7f37;font-weight:700;"' : ""}>${mo.recomendado ? "★ " : ""}${esc(mo.label)}</option>`
           ).join("") + `</select> ` +
           `<button class="acento" data-cambiar-modelo="${esc(j.letra)}">Cambiar</button></div>` +
           `<div class="detalle">El cambio entra en la siguiente mano.</div>`;

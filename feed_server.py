@@ -123,6 +123,10 @@ from feed_keys import (  # noqa: E402
 )
 from gear_core import GearStore  # noqa: E402
 from hand_recorder import HandRecorder  # noqa: E402
+from holdem_model_core import (  # noqa: E402
+    HoldemModelStore,
+    is_shanky_model,
+)
 from link_config import detect_center_ip, load_link_config  # noqa: E402
 from mesas_dinamicas import (  # noqa: E402
     TableResolutionError,
@@ -316,6 +320,14 @@ _GEARS = GearStore(
     defaults_path=os.environ.get("PLO6_GEARS_DEFAULTS") or None,
 )
 
+# Modelos Shanky de Hold'em por asiento (2026-12-08,
+# docs/enchufe_perfiles_shanky.md): la sincronización del panel
+# escribe aquí el modelo SHANKY_* YA APLICADO de cada asignación
+# de Hold'em, y el enchufe lo consulta al aconsejar. Sin estado
+# en disco: la fuente de verdad es la asignación del panel, que
+# se resincroniza en cada evento.
+_HOLDEM_MODELS = HoldemModelStore()
+
 
 def _build_recorder():
     raw = os.environ.get("PLO6_HANDS_DB")
@@ -351,6 +363,7 @@ _FEED = FeedHub(
                            300, 50, 5000),
     hand_recorder=_RECORDER,
     gear_store=_GEARS,
+    holdem_model_store=_HOLDEM_MODELS,
     grow_table=_grow_table,
     set_variant=_set_variant,
 )
@@ -502,8 +515,24 @@ def _panel_sync_gears(table_id):
     for a in assignments:
         if not a["modelo"]:
             continue
-        gear = gear_for_model(table["variant"], a["modelo"])
         seat = screen_seat.get(a["letra"])
+        if table["variant"] == "HOLDEM" and seat is not None:
+            # Modelos Shanky de Hold'em (2026-12-08): no se
+            # traducen a marcha; van al almacén de modelos del
+            # enchufe. Se escribe el modelo YA APLICADO de la
+            # asignación (nunca el pendiente): el cambio entra
+            # en la siguiente mano por el mecanismo del panel,
+            # y el almacén además lo fija por mano. Un modelo
+            # nuestro (EQUILIBRADO/AGRESIVO) LIMPIA la selección
+            # Shanky del asiento: vuelve la ruta de marchas.
+            try:
+                _HOLDEM_MODELS.set_selection(
+                    int(table_id), seat,
+                    a["modelo"] if is_shanky_model(a["modelo"])
+                    else None)
+            except Exception:
+                pass
+        gear = gear_for_model(table["variant"], a["modelo"])
         if gear is None or seat is None:
             continue
         try:
@@ -1404,14 +1433,20 @@ def _cc_send_advice(table_id, screen, advice, firma=None):
         return
     if _PANEL is None or not screen:
         return
-    # Guarda dura (ronda 2, 2026-12-05): un FOLD con to_call
-    # vigente ≤ 0 NO sale jamás — con 0 por igualar la jugada
-    # es CHECK, y un FOLD así solo puede venir de un estado
-    # anterior en el que sí había algo que igualar (el FOLD
-    # rancio de la sonda de cartas tardías llegó con el turno
-    # del flop ya gratis). Se juzga contra la foto anotada del
-    # último evento aplicado; sin foto no se puede juzgar y el
-    # envío sigue su curso.
+    # Guarda dura (ronda 2, 2026-12-05; convertida 2026-12-08):
+    # un FOLD con to_call vigente ≤ 0 NO sale como FOLD jamás —
+    # con 0 por igualar la jugada es CHECK, y un FOLD así solo
+    # puede venir de un estado anterior en el que sí había algo
+    # que igualar (el FOLD rancio de la sonda de cartas tardías
+    # llegó con el turno del flop ya gratis). Hasta el
+    # 2026-12-08 la puerta lo TIRABA y el turno quedaba MUDO
+    # (vivo 19:40:49 UTC, mesa 26, jugador1: el cerebro dijo
+    # FOLD, la puerta lo frenó «sería CHECK» y no salió NADA —
+    # el jugador picó a mano). Desde la regla de oro (nunca un
+    # turno sin decisión) la puerta CONVIERTE: el consejo sale
+    # como CHECK 0 por el resto de la puerta, como debió ser.
+    # Se juzga contra la foto viva; sin foto no se puede juzgar
+    # y el envío sigue su curso.
     if str(decision.get("action") or "") == "FOLD" \
             and advice.get("seat") is not None:
         # Foto VIVA primero (ronda 6): la anotada puede ser la
@@ -1427,11 +1462,15 @@ def _cc_send_advice(table_id, screen, advice, firma=None):
                     if to_call is not None and float(to_call) <= 0:
                         print(f"CC: consejo FOLD "
                               f"{decision.get('amount')} mesa "
-                              f"{table_id} letra {screen} NO "
-                              f"enviado: el to_call vigente del "
-                              f"héroe es {to_call} (un FOLD no "
-                              f"sale con to_call ≤ 0; sería CHECK)")
-                        return
+                              f"{table_id} letra {screen} "
+                              f"convertido a CHECK al envío: el "
+                              f"to_call vigente del héroe es "
+                              f"{to_call} (un FOLD no sale con "
+                              f"to_call ≤ 0; la jugada es CHECK "
+                              f"y el turno no se queda mudo)")
+                        decision = {**decision,
+                                    "action": "CHECK",
+                                    "amount": 0.0}
                     break
     # Anti-duplicado y consejo rancio (falla 5, diagnóstico CC
     # fases 1 y 2, 2026-12-04): con la firma del estado material
@@ -1511,6 +1550,46 @@ def _cc_send_advice(table_id, screen, advice, firma=None):
                   f"{decision.get('amount')} mesa {table_id} "
                   f"letra {screen} NO enviado: duplicado del "
                   f"mismo turno y estado ({duplicado})")
+            return
+    # Un solo consejo por TURNO (2026-12-08, mano 921 de mesa
+    # 24): el anti-duplicado por firma no basta — la firma
+    # incluye el largo del log y el bote, que PARPADEAN cuando
+    # la unión re-fusiona el estado entre pantallas, y en la
+    # 921 el mismo spot preflop salió CALL, RAISE, CALL, CALL
+    # con cuatro firmas «distintas» (en la APK cada SCAction
+    # nueva cancela la anterior: el jugador se quedó sin poder
+    # mover a media ejecución). Aquí el turno se identifica
+    # por su SPOT (lo que el héroe enfrenta, según la foto
+    # viva) y la primera decisión enviada ES la del turno:
+    # cualquier consejo posterior para el mismo spot no sale,
+    # traiga la firma que traiga. Vale para los consejos con
+    # firma (el camino de siempre) y para los de respaldo
+    # (firma None pero marcados): las llamadas directas sin
+    # firma y sin marca conservan el comportamiento histórico.
+    clave_turno = None
+    if table_id is not None and advice.get("seat") is not None \
+            and (firma is not None or advice.get("respaldo")):
+        foto_turno = foto_viva or _foto_viva_envio(table_id) \
+            or _foto_envio_vigente(table_id)
+        hand_ref = None
+        try:
+            if _FEED is not None:
+                hand_ref = (_FEED.status(int(table_id))
+                            or {}).get("hand_id")
+        except Exception:
+            hand_ref = None
+        clave_turno = _clave_turno(advice, foto_turno,
+                                   hand_ref=hand_ref)
+        if clave_turno is not None and _turno_ya_enviado(
+                table_id, screen, clave_turno):
+            print(f"CC: consejo {decision.get('action')} "
+                  f"{decision.get('amount')} mesa {table_id} "
+                  f"letra {screen} NO enviado: este turno ya "
+                  f"recibió su decisión (spot mano "
+                  f"{clave_turno[0]}, {clave_turno[1]}, asiento "
+                  f"{clave_turno[2]}); un turno, una decisión")
+            if reservado:
+                _liberar_envio_en_curso(clave_curso)
             return
     # Puerta de legalidad AL ENVÍO (ronda 8, 2026-12-06): la
     # última corrección antes del socket — el consejo se juzga
@@ -1653,6 +1732,15 @@ def _cc_send_advice(table_id, screen, advice, firma=None):
                                 (int(table_id),
                                  str(dispositivo))] = \
                                 (_FEED, ahora_m)
+                except Exception:
+                    pass
+            # El turno queda decidido para esta pantalla
+            # (2026-12-08): el spot se anota SOLO si el consejo
+            # salió — un envío fallido no quema el turno.
+            if clave_turno is not None:
+                try:
+                    _registrar_turno_enviado(
+                        table_id, screen, clave_turno)
                 except Exception:
                     pass
             # Captura del historial (etapa 1.5, 2026-12-06): el
@@ -1809,6 +1897,114 @@ _FOTO_ENVIO: dict = {}
 # mesas marcadas para re-sincronización tras una acción
 # rechazada (hallazgo C); las procesa el vigilante.
 _RESYNC_PENDIENTE: dict = {}
+# (mesa, pantalla) -> (hub, {"hand": identidad de la mano,
+# "spots": {clave, ...}}): los TURNOS que ya recibieron su
+# decisión (2026-12-08, mano 921 de mesa 24). La firma del
+# consejo parpadea con la reconstrucción del estado de la
+# unión (largo del log, bote), así que el anti-duplicado por
+# firma no basta: en la 921 salieron CUATRO consejos para el
+# mismo spot con cuatro firmas distintas, y el registro por
+# firma se limpia además con cada snapshot aplicado. Un
+# turno se identifica por su SPOT — (identidad de la mano:
+# el hand_id del feed o, sin él, el nº de mano de la sesión;
+# calle, asiento, por_igualar, apuesta de calle del héroe,
+# apuesta vigente, boards) —, que es justo lo que NO cambia
+# mientras el turno es el mismo. Este registro NO se limpia con los snapshots:
+# se limpia solo cuando el vigilante procesa una
+# resincronización por acción rechazada (el consejo no cuajó
+# en la mesa y el turno sigue abierto de verdad) y se acota
+# solo a la mano vigente de cada pantalla.
+_TURNOS_ENVIADOS: dict = {}
+
+
+def _clave_turno(advice, photo, hand_ref=None):
+    """La clave del TURNO (spot) de un consejo según la foto:
+    lo que el héroe enfrenta, sin nada que parpadee. None si
+    la foto no puede decir el spot (sin mano activa, sin la
+    fila del asiento). ``hand_ref`` es la identidad de la
+    mano leída del hub (su hand_id) cuando el llamador la
+    pudo leer: la foto del envío sale del callback de fotos
+    del hub y NO trae el bloque «feed» con el hand_id, así
+    que el llamador la aporta aparte."""
+    if not isinstance(advice, dict) \
+            or not isinstance(photo, dict):
+        return None
+    hand = photo.get("hand")
+    if not isinstance(hand, dict) or not hand.get("hand_active"):
+        return None
+    seat = advice.get("seat")
+    if seat is None:
+        return None
+    row = None
+    for s in hand.get("seats") or []:
+        if isinstance(s, dict) and s.get("seat") == seat:
+            row = s
+            break
+    if row is None:
+        return None
+    boards = hand.get("boards") or []
+    # La identidad de la mano manda el hand_id del feed (el
+    # gameid de la sala): el hand_number de la SESIÓN no
+    # basta — tras el cierre forzado de una mano atorada y
+    # la reapertura, la sesión reconstruida numera la mano
+    # nueva con el MISMO número que la muerta (las dos
+    # aperturas de la batería del atorón son «mano 2» para
+    # la sesión) y el spot saldría idéntico siendo OTRA
+    # mano. El hand_id llega por el parámetro (leído del
+    # hub) o por el bloque «feed» de la foto si lo trae; sin
+    # ninguno, manda el número de siempre.
+    if hand_ref is None:
+        feed_block = photo.get("feed")
+        if isinstance(feed_block, dict):
+            hand_ref = feed_block.get("hand_id")
+    if hand_ref is None:
+        hand_ref = hand.get("hand_number")
+    return (
+        hand_ref,
+        advice.get("street") or hand.get("street"),
+        seat,
+        float(row.get("to_call") or 0),
+        float(row.get("street_bet") or 0),
+        float(hand.get("current_bet") or 0),
+        tuple(tuple(b) for b in boards),
+    )
+
+
+def _turno_ya_enviado(table_id, screen, clave):
+    """True si ESTE turno (spot) ya recibió su decisión en
+    esta pantalla: la primera decisión del turno es LA
+    decisión, aunque el consejo nuevo traiga otra firma."""
+    with _ENVIO_LOCK:
+        ent = _valor_vigente(
+            _TURNOS_ENVIADOS, (int(table_id), str(screen)))
+    if not ent:
+        return False
+    return ent.get("hand") == clave[0] \
+        and clave in ent.get("spots", ())
+
+
+def _registrar_turno_enviado(table_id, screen, clave):
+    """Anota el spot como decidido para esta pantalla. La
+    entrada se acota a la mano vigente: al cambiar el nº de
+    mano, los spots de la mano muerta se descartan."""
+    with _ENVIO_LOCK:
+        key = (int(table_id), str(screen))
+        ent = _valor_vigente(_TURNOS_ENVIADOS, key)
+        if ent is None or ent.get("hand") != clave[0]:
+            ent = {"hand": clave[0], "spots": set()}
+        ent["spots"].add(clave)
+        _TURNOS_ENVIADOS[key] = (_FEED, ent)
+
+
+def _limpiar_turnos_mesa(table_id):
+    """Descarta los turnos registrados de una mesa: SOLO lo
+    llama la resincronización por acción rechazada — el
+    consejo enviado no cuajó en la mesa, el turno sigue
+    abierto y una decisión fresca debe poder salir."""
+    with _ENVIO_LOCK:
+        for k in [k for k in _TURNOS_ENVIADOS
+                  if k[0] == int(table_id)]:
+            _TURNOS_ENVIADOS.pop(k, None)
 
 
 def _valor_vigente(registro, clave):
@@ -2466,6 +2662,42 @@ _EMPUJE_HILO = None
 _EMPUJE_HILO_LOCK = threading.Lock()
 
 
+def _consejo_respaldo(table_id, seat, motivo):
+    """La acción de respaldo de un turno que el cerebro no
+    pudo decidir (regla de oro del Ingeniero, 2026-12-08:
+    NUNCA un turno sin decisión). Solo se construye si la
+    FOTO VIVA confirma que es el turno de este asiento y que
+    sigue en la mano con fichas: CHECK si no hay nada que
+    igualar; FOLD si lo hay. Si la foto no confirma el turno,
+    no sale nada — el respaldo no inventa turnos. Ruidoso
+    siempre: un respaldo es un síntoma, no un consejo."""
+    photo = _photo(table_id)
+    hand = (photo or {}).get("hand")
+    if not isinstance(hand, dict) or not hand.get("hand_active"):
+        return None
+    if hand.get("turn_seat") != seat:
+        return None
+    row = None
+    for s in hand.get("seats") or []:
+        if isinstance(s, dict) and s.get("seat") == seat:
+            row = s
+            break
+    if row is None or row.get("folded"):
+        return None
+    if float(row.get("stack") or 0) <= 0:
+        return None
+    to_call = float(row.get("to_call") or 0)
+    action = "CHECK" if to_call <= 0 else "FOLD"
+    print(f"RESPALDO mesa {table_id} asiento {seat}: el "
+          f"cerebro no dio consejo ({motivo}); sale {action} "
+          f"de respaldo para no dejar el turno mudo",
+          flush=True)
+    return {"available": True, "seat": seat,
+            "street": hand.get("street"),
+            "respaldo": True, "motivo_respaldo": motivo,
+            "decision": {"action": action, "amount": 0.0}}
+
+
 def _empuje_consejos_pendientes():
     """Envía los consejos disponibles que ningún evento
     transportó. Nunca lanza: un fallo aquí no debe tumbar la
@@ -2508,8 +2740,37 @@ def _empuje_consejos_pendientes():
             if ultimo is not None \
                     and ahora - ultimo < _EMPUJE_CADA_S:
                 continue
-            consejo = _FEED.advice(table_id, hero_seat=int(seat))
+            motivo_respaldo = None
+            try:
+                consejo = _FEED.advice(table_id,
+                                        hero_seat=int(seat))
+            except Exception as exc:
+                # Ni siquiera la excepción deja el turno mudo
+                # (vivo 2026-12-08 19:39:57 UTC: advice() lanzó
+                # InvalidCardError y el turno murió sin una
+                # sola acción): se cae al respaldo de abajo.
+                consejo = None
+                motivo_respaldo = (
+                    f"advice() lanzó {type(exc).__name__}: {exc}")
             if not consejo or not consejo.get("available"):
+                # Respaldo (regla de oro, 2026-12-08): si la
+                # foto viva confirma que es el turno de ESTE
+                # héroe, el turno no se queda mudo — sale la
+                # acción legal de respaldo por la puerta normal
+                # de envío (que aplica el anti-duplicado por
+                # turno: un solo respaldo por spot). Sin
+                # confirmación de turno, no sale nada.
+                if motivo_respaldo is None:
+                    motivo_respaldo = (
+                        (consejo or {}).get("note")
+                        or "sin consejo")
+                respaldo = _consejo_respaldo(
+                    table_id, int(seat), motivo_respaldo)
+                if respaldo is None:
+                    continue
+                _anotar_foto_envio(table_id, _photo(table_id))
+                _cc_send_advice(table_id, letra, respaldo,
+                                firma=None)
                 continue
             photo = _photo(table_id)
             firma = _firma_consejo(consejo, photo)
@@ -2599,6 +2860,14 @@ def _procesar_resync_pendientes(por_mesa, ahora):
         tr = por_mesa.get(int(table_id))
         if tr is None:
             continue
+        # El consejo enviado fue RECHAZADO por la mesa: no
+        # cuajó, el turno sigue abierto y la re-sincronización
+        # reemite el estado — los spots registrados de esta
+        # mesa se descartan ANTES de reemitir, para que la
+        # decisión fresca pueda salir (es el ÚNICO borrado del
+        # registro de turnos: un snapshot ordinario no lo toca,
+        # que era el agujero de la mano 921).
+        _limpiar_turnos_mesa(table_id)
         resync = False
         try:
             resync = bool(tr._resync_snapshot())
