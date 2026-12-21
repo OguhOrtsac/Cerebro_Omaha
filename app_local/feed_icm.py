@@ -142,7 +142,11 @@ def puerta_icm_holdem(*, action: str, amount: float, ex: dict,
                       to_call: float, call_amount: float,
                       max_additional: float, hero_behind: float,
                       hero_contrib: float, pot: float,
-                      tctx: TournamentContext) -> tuple[str, float, dict]:
+                      tctx: TournamentContext,
+                      sng_call_extra_margin: float = 0.0,
+                      sng_final_call_extra_margin: float = 0.0,
+                      call_final: bool = False
+                      ) -> tuple[str, float, dict]:
     """Aplica la capa de torneo a una decisión de Hold'em.
 
     ``action``/``amount`` son la decisión del cerebro cash
@@ -153,6 +157,40 @@ def puerta_icm_holdem(*, action: str, amount: float, ex: dict,
     evaluó). Réplica NL de las tres piezas de
     ``decide_tournament``, en su mismo orden: empuje,
     desesperación, puerta ICM.
+
+    INTERACCIÓN CON EL FRENO DE HOLD'EM ANTE RESUBIDA
+    (2026-12-08, Cuadrilla E; docs/freno_torneo_holdem.md):
+    el freno vive DENTRO de ``decide_holdem`` (su veredicto
+    viaja en ``ex["holdem_reraised_brake"]``), así que esta
+    capa lo recibe ya aplicado. La interacción, spot por
+    spot:
+
+    - Preflop (cualquier tier): el freno es solo postflop,
+      nunca dispara; empuje y desesperación mandan solos.
+      Sin interacción.
+    - Postflop, tier normal o empuje (> 4 BB): la puerta
+      ICM solo convierte CALL/RAISE en FOLD, jamás resucita
+      un FOLD. Un CALL topado por el freno (veredicto CAP)
+      puede caer además por la puerta si la equity no cubre
+      q*: los dos filtros solo QUITAN igualadas, nunca las
+      añaden. Sin conflicto.
+    - Postflop, tier desesperación (<= 4 BB): la ÚNICA
+      pieza de la capa que resucita un FOLD (a CALL, con la
+      equity cruda contra el precio puro). CONFLICTO REAL
+      con un FOLD del freno, y el criterio asentado es:
+      **ante resubida postflop manda el freno** — si el
+      veredicto del freno es FOLD, la desesperación NO
+      resucita la igualada. Motivo: la desesperación precia
+      contra manos aleatorias con la equity cruda, y el
+      spot de resubida trae la información de que un rival
+      resubió al héroe postflop — justo donde la equity
+      contra aleatorias sobreestima (la enfermedad medida
+      del banco real: los CALL finales ante resubida). Y
+      el caso all-in del freno (to_call >= stack) haría de
+      la resurrección una igualada por la vida del torneo
+      sin la mejor mano. La desesperación conserva toda su
+      fuerza en los spots SIN memoria de resubida (el freno
+      calla -> identidad bit a bit).
     """
     bb = float(tctx.big_blind_chips)
     hero_total_bb = float(tctx.hero_stack_chips) / bb
@@ -168,6 +206,16 @@ def puerta_icm_holdem(*, action: str, amount: float, ex: dict,
     street = ex["street"]
     equity = float(ex["equity"])
     adjusted = float(ex["adjusted_equity"])
+    # Veredicto del FRENO de Hold'em ante resubida, si el
+    # cerebro lo emitió en este spot (solo postflop y solo
+    # con la acción resubida de vuelta; ver la interacción
+    # declarada en el docstring). Sin veredicto, esta capa
+    # se comporta bit a bit como siempre.
+    _brake = ex.get("holdem_reraised_brake") or {}
+    brake_verdict = _brake.get("verdict") if isinstance(_brake, dict) else None
+    brake_grade = _brake.get("grade") if isinstance(_brake, dict) else None
+    if brake_verdict is not None:
+        info["freno_resubida"] = brake_verdict
 
     # -- Empuje (preflop): igualar comprometiendo mucho con
     # equity sobre la puerta -> all-in.
@@ -208,7 +256,20 @@ def puerta_icm_holdem(*, action: str, amount: float, ex: dict,
                     f"{hero_total_bb:.1f} BB -> iguala en vez de foldear")
         else:
             pot_odds = float(ex["pot_odds"])
-            if equity >= pot_odds and call_amount > 0:
+            if brake_verdict == "FOLD":
+                # Ante resubida postflop manda el freno (ver
+                # la interacción declarada en el docstring):
+                # la desesperación no resucita un FOLD que el
+                # freno emitió por la resubida.
+                info["adjustments"].append(
+                    f"desesperación postflop NO resucita: el FRENO "
+                    f"de Hold'em ante resubida foldeó este spot "
+                    f"(grado {brake_grade}) y ante resubida "
+                    f"postflop manda el freno sobre la "
+                    f"desesperación (equity cruda {equity:.3f} "
+                    f"contra precio puro {pot_odds:.3f}, sin "
+                    f"aplicar)")
+            elif equity >= pot_odds and call_amount > 0:
                 action = "CALL"
                 amount = float(call_amount)
                 info["adjustments"].append(
@@ -264,4 +325,70 @@ def puerta_icm_holdem(*, action: str, amount: float, ex: dict,
                     f"{float(ex['pot_odds']):.3f}) comprometiendo el "
                     f"{commit_frac:.0%} del stack -> FOLD")
                 return "FOLD", 0.0, info
+
+    # -- Puerta SNG de autopsia (banco de autopsia de torneo,
+    # 2026-12-14; docs/banco_autopsia_torneo_resultado.md):
+    # margen extra a los CALL en burbuja o caros. Con el margen
+    # en 0.0 la rama ni se evalúa: identidad bit a bit. Fuera
+    # del tier de desesperación (ahí manda el precio puro, como
+    # en la puerta ICM) y solo sobre CALL: solo quita igualadas.
+    if (
+        sng_call_extra_margin > 0.0
+        and action == "CALL"
+        and to_call > 0
+        and hero_total_bb > DESPERATION_TIER_BB
+    ):
+        on_bubble = bool(tctx.on_bubble)
+        expensive = float(to_call) >= 0.25 * float(pot)
+        if on_bubble or expensive:
+            pot_odds = float(ex["pot_odds"])
+            required = pot_odds + float(sng_call_extra_margin)
+            info["sng_call_gate"] = {
+                "bubble": on_bubble,
+                "expensive": bool(expensive),
+                "equity": round(equity, 4),
+                "required": round(required, 4),
+            }
+            if equity < required:
+                motivo = ("burbuja" if on_bubble else "call caro")
+                info["adjustments"].append(
+                    f"autopsia torneo: puerta SNG en {motivo}: "
+                    f"equity {equity:.3f} < pot odds "
+                    f"{pot_odds:.3f} + margen "
+                    f"{float(sng_call_extra_margin):.2f} -> FOLD")
+                return "FOLD", 0.0, info
+
+    # -- Puerta SNG de CALLS FINALES (banco de torneo de
+    # calls finales, 2026-12-15;
+    # docs/banco_torneo_calls_finales_resultado.md):
+    # variante de la puerta anterior SIN rama de burbuja y
+    # SIN condición de precio: el margen extra se exige solo
+    # si el llamador marca el CALL como FINAL (cierra la
+    # acción: tras él el héroe no puede volver a decidir en
+    # la mano). La puerta anterior firmó en contra por su
+    # rama de burbuja; su corte de calls finales mejoró en
+    # los tres perfiles. Con el margen en 0.0 la rama ni se
+    # evalúa: identidad bit a bit. Fuera del tier de
+    # desesperación y solo sobre CALL: solo quita igualadas.
+    if (
+        sng_final_call_extra_margin > 0.0
+        and call_final
+        and action == "CALL"
+        and to_call > 0
+        and hero_total_bb > DESPERATION_TIER_BB
+    ):
+        pot_odds = float(ex["pot_odds"])
+        required = pot_odds + float(sng_final_call_extra_margin)
+        info["sng_final_call_gate"] = {
+            "equity": round(equity, 4),
+            "required": round(required, 4),
+        }
+        if equity < required:
+            info["adjustments"].append(
+                f"autopsia torneo final: puerta SNG en call "
+                f"final: equity {equity:.3f} < pot odds "
+                f"{pot_odds:.3f} + margen "
+                f"{float(sng_final_call_extra_margin):.2f} "
+                f"-> FOLD")
+            return "FOLD", 0.0, info
     return action, amount, info

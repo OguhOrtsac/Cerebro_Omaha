@@ -58,6 +58,7 @@ from typing import Sequence
 from .brain import Action, Decision, DecisionState, Policy, decide, pot_limit_limits
 from .cards import FULL_DECK, Card
 from .ppl import STREETS, PPLPlayer, PPLState
+from .semillas import OrdinalesDecision, mezclar_semilla, semilla_decision
 from .table import NUM_SEATS, settle_pots
 from .tournament_brain import TournamentContext, decide_tournament
 
@@ -115,7 +116,7 @@ class BrainSeat:
         self.decision_simulations = decision_simulations
         self.stats = {"decisions": 0, "by_action": {}}
 
-    def new_hand(self) -> None:
+    def new_hand(self, hand_no=0, seat=-1) -> None:
         pass
 
     def decide(self, view: "_DecisionView") -> Decision:
@@ -153,7 +154,7 @@ class TournamentBrainSeat:
         self.decision_simulations = decision_simulations
         self.stats = {"decisions": 0, "by_action": {}, "adjustments": 0}
 
-    def new_hand(self) -> None:
+    def new_hand(self, hand_no=0, seat=-1) -> None:
         pass
 
     def decide(self, view: "_DecisionView") -> Decision:
@@ -184,8 +185,8 @@ class PPLSeat:
         self.player = player
         self.stats = {"decisions": 0, "by_action": {}, "defaults": 0}
 
-    def new_hand(self) -> None:
-        self.player.new_hand()
+    def new_hand(self, hand_no=0, seat=-1) -> None:
+        self.player.new_hand(hand_no, seat)
 
     def decide(self, view: "_DecisionView") -> Decision:
         state = view.ppl_state()
@@ -321,8 +322,7 @@ class Tournament:
         self.prizes = tuple(float(p) for p in prizes)
         self.max_hands = int(max_hands)
         self.check_invariants = check_invariants
-        self.rng = Random(seed)
-        self._decision_seq = 0
+        self._decision_ordinals = OrdinalesDecision()
         self.stacks: list[int] = [self.start_stack] * TOTAL_SEATS
         self.total_chips = self.start_stack * TOTAL_SEATS
         self._button = (start_button - 1) % TOTAL_SEATS
@@ -337,14 +337,12 @@ class Tournament:
     # -- utilidades -----------------------------------------------------------
 
     def _decision_seed(self, hand_no: int, street_index: int, seat: int) -> int:
-        self._decision_seq += 1
-        return (
-            self.seed * 1_000_003
-            + hand_no * 10_007
-            + street_index * 1_009
-            + seat * 37
-            + self._decision_seq
-        ) % (2**31 - 1)
+        # A-186: pura por spot; ordinal solo de este asiento/calle/mano.
+        ordinal = self._decision_ordinals.siguiente(hand_no, street_index, seat)
+        return semilla_decision(
+            self.seed, hand_no, street_index, seat, ordinal,
+            dominio="omaha-torneo-cerebro",
+        )
 
     def _level_for_hand(self, hand_no: int) -> tuple[int, int, int]:
         idx = min(hand_no // self.hands_per_level, len(self.levels) - 1)
@@ -418,6 +416,7 @@ class Tournament:
             self._finish[s] = (n_finished + 1 + i, None)
 
     def _play_hand(self, hand_no: int) -> None:
+        self._decision_ordinals.nueva_mano()
         level_index, sb_chips, bb_chips = self._level_for_hand(hand_no)
         alive = self._alive_seats()
         # Botón: siguiente jugador vivo tras el botón anterior.
@@ -434,7 +433,8 @@ class Tournament:
             s = (s + 1) % TOTAL_SEATS
 
         deck = list(FULL_DECK)
-        self.rng.shuffle(deck)
+        Random(mezclar_semilla(
+            self.seed, hand_no, dominio="omaha-torneo-mazo")).shuffle(deck)
         holes: list[tuple[Card, ...]] = [()] * TOTAL_SEATS
         pos = 0
         for seat in order:
@@ -467,7 +467,7 @@ class Tournament:
         self._first_actor = {}
         self._opponents_on_flop = None
         for seat in order:
-            self.seats[seat].new_hand()
+            self.seats[seat].new_hand(hand_no, seat)
 
         # Ciegas (HU: el botón pone la pequeña).
         if len(order) == 2:

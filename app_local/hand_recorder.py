@@ -235,6 +235,22 @@ CREATE TABLE IF NOT EXISTS registro_errores (
 """
 
 
+def _familia_accion(tipo) -> str:
+    """Familia de una acción para el apareo consejo↔acción real.
+
+    El consejo del cerebro nombra RAISE a toda subida, pero en
+    la mesa la misma jugada sin apuesta previa se registra como
+    BET (y viceversa según la ruta): son la misma familia y
+    cuentan como consejo seguido. Todo lo demás se compara por
+    su nombre. Sin este mapeo, la columna ``seguida`` marcaba
+    como no seguidos los consejos de subida que el jugador sí
+    ejecutó como apuesta (verificación 2026-12-08: 112
+    decisiones mal marcadas en la base viva).
+    """
+    t = str(tipo or "").strip().lower()
+    return "raise" if t in ("bet", "raise") else t
+
+
 class _HandTrack:
     """Reconstrucción en memoria de la mano en curso de una mesa."""
 
@@ -432,7 +448,8 @@ class HandRecorder:
         self._conn.execute(
             "UPDATE decisiones SET seguida = ?, accion_real = ? "
             "WHERE id = ?",
-            (1 if row["tipo"] == tipo_real else 0, tipo_real,
+            (1 if _familia_accion(row["tipo"])
+             == _familia_accion(tipo_real) else 0, tipo_real,
              row["id"]))
         self._conn.commit()
 

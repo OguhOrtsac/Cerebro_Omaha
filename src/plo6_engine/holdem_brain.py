@@ -40,22 +40,27 @@ es la de Hold'em (mejor 5 de 7), no la de Omaha.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from itertools import combinations
 from typing import Sequence
 
 from . import brain as _omaha_brain
 from .brain import Action, Decision, street_of
 from .cards import (
+    FULL_DECK,
     Card,
     CardLike,
     InvalidCardError,
     as_cards,
     ensure_no_duplicates,
 )
+from .evaluator import _EVALUATOR
 from .holdem import (
+    _holdem_score,
     simulate_holdem_equity,
     validate_holdem_board,
     validate_holdem_hole,
 )
+from .nuts import GRADE_NOT_NUTS, GRADE_NUTS, GRADE_SECOND
 
 BET_LIMIT_NO_LIMIT = "NO_LIMIT"
 BET_LIMIT_POT_LIMIT = "POT_LIMIT"
@@ -101,6 +106,80 @@ class HoldemPolicy:
         )
     )
     position_postflop_margin_shift: dict[str, float] = field(default_factory=dict)
+    # FRENO ANTE RESUBIDA (2026-12-08, Cuadrilla C;
+    # docs/freno_db_holdem.md): el tope duro del informe de Nena
+    # §4 en la puerta PROPIA de Hold'em (este cerebro no comparte
+    # el ``decide()`` de Omaha). Solo postflop y solo si la acción
+    # le volvió resubida al héroe (memoria del estado: la misma
+    # definición que en Omaha). Sin la mejor mano posible del
+    # board (grado NUTS de la escalera Hold'em, ver
+    # ``holdem_nut_grade``): prohibido resubir; igualar solo con
+    # proyecto real (``holdem_reraised_brake_min_strong_outs`` outs fuertes — color o
+    # escalera, como los ``strong_outs`` de Omaha) y precio
+    # barato (pot odds <= ``holdem_reraised_brake_max_call_pot_frac`` y to_call <=
+    # ``holdem_reraised_brake_max_call_stack_frac`` * hero_stack) en flop/turn, con la
+    # equity recalculada contra rango fuerte
+    # (``holdem_reraised_brake_range_discount``) cubriendo el precio; en river y
+    # ante all-in rival, fold. False = apagado (identidad: ni la
+    # memoria ni el grado se computan).
+    holdem_reraised_brake: bool = False
+    holdem_reraised_brake_max_call_pot_frac: float = 0.25
+    holdem_reraised_brake_max_call_stack_frac: float = 0.25
+    holdem_reraised_brake_min_strong_outs: int = 8
+    holdem_reraised_brake_range_discount: float = 0.0
+    # Descuento por compromiso de stack (Cuadrilla F2, 2026-12-08;
+    # docs/autopsia_showdown_holdem.md): cuando igualar se lleva al
+    # menos ``stack_commit_frac`` de lo que le queda detrás al héroe,
+    # el rango que apuesta por el stack NO es aleatorio — la equity
+    # Monte Carlo (contra manos aleatorias) se multiplica por
+    # (1 - ``stack_commit_equity_discount``) antes de TODAS las
+    # puertas (continuación y raise; preflop y postflop). Con el
+    # descuento en 0.0 la rama ni se evalúa: identidad bit a bit.
+    # ADOPTADO 2026-12-13 en los perfiles vivos (HOLDEM_PROFILES
+    # llevan 0.20; docs/adopciones_2026-12-13.md): re-medición
+    # A-186, banco 1 z +5.61 y banco 2 z +5.65. El default de la
+    # CLASE queda en 0.0 a propósito: las políticas de laboratorio
+    # (holdem_lab_policies) heredan de la clase y sus tests de
+    # identidad lo asumen; lo vivo manda vía perfil.
+    stack_commit_frac: float = 0.5
+    stack_commit_equity_discount: float = 0.0
+    # PUERTA SNG DE AUTOPSIA (banco de autopsia de torneo,
+    # 2026-12-14; docs/banco_autopsia_torneo_resultado.md):
+    # margen extra de equity exigido a un CALL en la capa ICM
+    # (``puerta_icm_holdem``) cuando el spot es burbuja o el
+    # call es caro (to_call >= 0.25 * pot) — la autopsia de la
+    # liga de torneo midió ahí la pérdida de los tres perfiles
+    # T (calls finales y calls caros de burbuja). NO es el
+    # freno de torneo (descartado, z −3.67): ese vive en
+    # ``decide_holdem`` sobre spots resubidos; esta puerta vive
+    # en la capa ICM y solo quita igualadas. El cerebro cash no
+    # la ve: viaja del perfil a la puerta por parámetro. Con
+    # 0.0 la rama ni se evalúa en la puerta: identidad bit a
+    # bit. Default de clase Y de perfiles en 0.0: nada adoptado.
+    sng_call_gate_extra_margin: float = 0.0
+    # PUERTA SNG DE CALLS FINALES (banco de torneo de calls
+    # finales, 2026-12-15; docs/banco_torneo_calls_finales_
+    # resultado.md): variante de la puerta anterior SIN la
+    # rama de burbuja y sin condición de precio. La puerta de
+    # burbuja + caros firmó EN CONTRA (pooled z −3.63) porque
+    # su rama de burbuja foldeaba calls caros netamente
+    # ganadores (+63,578 en el brazo OFF), mientras su corte
+    # de calls finales mejoraba en los tres perfiles
+    # (+39,867 fichas). Esta perilla hermana exige el mismo
+    # margen extra SOLO a los CALL que CIERRAN LA ACCIÓN
+    # (tras ellos el héroe no puede volver a decidir en la
+    # mano: call que lo deja all-in, todos los rivales vivos
+    # all-in, o river sin rival con fichas que pueda actuar
+    # tras él) — la operacionalización al decidir de la
+    # definición de «call final» de la autopsia (mano cuyo
+    # registro cierra con hero_last_action == "call"). La
+    # bandera de cierre la computa el llamador (el motor del
+    # banco) y viaja a ``puerta_icm_holdem`` por parámetro,
+    # como la anterior. NO es el freno de torneo (descartado,
+    # z −3.67). Con 0.0 la rama ni se evalúa: identidad bit a
+    # bit. Default de clase Y de perfiles en 0.0: nada
+    # adoptado.
+    sng_final_call_extra_margin: float = 0.0
     # (equity mínima, fracción del bote tras igualar), de mayor a menor
     sizing_tiers: tuple[tuple[float, float], ...] = (
         (0.75, 1.0),
@@ -118,10 +197,19 @@ class HoldemProfileName:
 
 
 # Presets oficiales: los mismos números que los perfiles de Omaha
-# (filosofía portada, declarada en el docstring del módulo).
+# (filosofía portada, declarada en el docstring del módulo), con
+# F2 ENCENDIDO (stack_commit_equity_discount=0.20) en los tres
+# desde la adopción del 2026-12-13 (docs/adopciones_2026-12-13.md).
+# MARGEN 0.12 ENCENDIDO (safety_margin=0.12) en los tres desde la
+# adopción del 2026-12-15 (docs/adopcion_margen_holdem_2026-12-15.md;
+# banco de autopsia Hold'em: firma en los tres perfiles y en el
+# pooled, z +5.74). El default de CLASE sigue en 0.03 a propósito:
+# es la base del laboratorio (LAB_M012 ya trae su 0.12 explícito)
+# y EQUILIBRADO lo fija aquí de forma explícita desde esta
+# adopción, ya no por herencia de la clase.
 HOLDEM_PROFILES: dict[str, HoldemPolicy] = {
     HoldemProfileName.SEGURO: HoldemPolicy(
-        safety_margin=0.05,
+        safety_margin=0.12,
         raise_edge=0.20,
         raise_min_equity=0.62,
         bet_min_equity=0.68,
@@ -129,15 +217,20 @@ HOLDEM_PROFILES: dict[str, HoldemPolicy] = {
         preflop_rel_floor=1.10,
         preflop_raise_rel_edge=0.60,
         preflop_raise_min_rel=1.24,
+        stack_commit_equity_discount=0.20,
     ),
-    HoldemProfileName.EQUILIBRADO: HoldemPolicy(),
+    HoldemProfileName.EQUILIBRADO: HoldemPolicy(
+        safety_margin=0.12,
+        stack_commit_equity_discount=0.20,
+    ),
     HoldemProfileName.AGRESIVO: HoldemPolicy(
         preflop_rel_margin=-0.22,
         preflop_rel_floor=0.95,
         preflop_raise_rel_edge=0.40,
         preflop_raise_min_rel=1.05,
-        safety_margin=0.04,
+        safety_margin=0.12,
         bet_min_equity=0.62,
+        stack_commit_equity_discount=0.20,
     ),
 }
 
@@ -187,6 +280,26 @@ class HoldemDecisionState:
     #: estar ni en un rival ni en el board, y salen del mazo de la
     #: simulación. Vacío = el comportamiento de siempre.
     dead_cards: Sequence[CardLike] = ()
+    #: Memoria de subidas de la mano en curso (2026-12-08,
+    #: Cuadrilla C): la MISMA memoria que el ``DecisionState`` de
+    #: Omaha, con la misma semántica — ``raises_faced_street``:
+    #: subidas que ya ocurrieron en ESTA calle antes de la
+    #: decisión (la apuesta inicial postflop vale 1; preflop, la
+    #: primera subida libre vale 1 y las ciegas no cuentan);
+    #: ``raises_faced_hand``: el acumulado de toda la mano;
+    #: ``hero_last_action``: última acción del héroe en esta
+    #: calle ("bet"/"raise"/"call"/"check"/"post"/"fold" o
+    #: None); ``raises_since_hero_action``: subidas posteriores a
+    #: esa acción. Con ``hero_last_action`` presente y
+    #: ``raises_since_hero_action >= 1`` y ``to_call > 0``, la
+    #: acción le volvió RESUBIDA al héroe. La plomea la sesión
+    #: (``decision_context``, la misma fuente que Omaha) vía
+    #: ``feed_core``; sin memoria declarada (los defaults), el
+    #: freno no puede disparar y la decisión es la de siempre.
+    raises_faced_street: int = 0
+    raises_faced_hand: int = 0
+    hero_last_action: str | None = None
+    raises_since_hero_action: int = 0
 
 
 @dataclass(frozen=True)
@@ -228,6 +341,33 @@ def _validate_state(state: HoldemDecisionState) -> None:
     if state.bet_limit not in BET_LIMITS:
         raise InvalidCardError(
             f"bet_limit desconocido: {state.bet_limit!r}; válidos: {BET_LIMITS}"
+        )
+    # Memoria de subidas: la misma validación que el
+    # ``DecisionState`` de Omaha (conteos enteros >= 0, la mano
+    # no puede traer menos que la calle, acción válida).
+    for name, value in (
+        ("raises_faced_street", state.raises_faced_street),
+        ("raises_faced_hand", state.raises_faced_hand),
+        ("raises_since_hero_action", state.raises_since_hero_action),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise InvalidCardError(f"{name} debe ser un entero >= 0: {value!r}")
+    if state.raises_faced_hand < state.raises_faced_street:
+        raise InvalidCardError(
+            "raises_faced_hand no puede ser menor que raises_faced_street: "
+            f"{state.raises_faced_hand} < {state.raises_faced_street}"
+        )
+    if state.hero_last_action is not None and state.hero_last_action not in (
+        "bet",
+        "raise",
+        "call",
+        "check",
+        "post",
+        "fold",
+    ):
+        raise InvalidCardError(
+            f"hero_last_action inválida: {state.hero_last_action!r} "
+            "(válidas: bet, raise, call, check, post, fold)"
         )
 
 
@@ -284,6 +424,130 @@ def _sizing_fraction(equity: float, policy: HoldemPolicy) -> float:
     return policy.sizing_tiers[-1][1]
 
 
+@dataclass(frozen=True)
+class HoldemNutGrade:
+    """Grado de nuts de la mano hecha en Hold'em (escalera del board)."""
+
+    grade: str  # GRADE_NUTS | GRADE_SECOND | GRADE_NOT_NUTS
+    hero_score: int  # puntuación treys de su mejor 5 (menor = mejor)
+    hero_category_name: str
+    nuts_score: int  # mejor puntuación alcanzable por un par no visto
+    rungs_above: int  # escalones distintos por encima de su mano
+
+    def to_dict(self) -> dict:
+        return {
+            "grade": self.grade,
+            "hero_category": self.hero_category_name,
+            "rungs_above": self.rungs_above,
+        }
+
+
+def holdem_nut_grade(
+    hand: Sequence[CardLike],
+    board: Sequence[CardLike],
+    dead_cards: Sequence[CardLike] = (),
+) -> HoldemNutGrade:
+    """Clasifica la mano hecha del héroe por cercanía a las nuts.
+
+    El equivalente Hold'em de ``nuts.nut_grade`` (que es de Omaha:
+    exactamente 2 de mano + 3 del board). Aquí la mano es la mejor
+    5 entre las 2 propias y el board parcial (3, 4 o 5 cartas), y
+    la escalera rival se construye enumerando todos los pares de
+    cartas NO vistas (las muertas declaradas salen del conjunto):
+    el grado cuenta cuántos resultados DISTINTOS de esos pares
+    quedan estrictamente por encima de la mano del héroe —
+    0 → NUTS (nadie puede tener algo mejor; a lo sumo empatan),
+    1 → SEGUNDA_NUTS, 2+ → NO_NUTS. Es el «traer lo mejor» del
+    freno: exacto y determinista, sin leer rangos ni historia.
+    En flop/turn es el grado de la mano ACTUAL: las cartas por
+    venir pueden cambiar las nuts.
+    """
+    hole_cards = validate_holdem_hole(as_cards(hand), context="la mano del héroe")
+    board_cards = validate_holdem_board(as_cards(board), context="el board")
+    if len(board_cards) not in (3, 4, 5):
+        raise InvalidCardError(
+            f"holdem_nut_grade requiere un board de 3, 4 o 5 cartas; "
+            f"recibidas: {len(board_cards)}"
+        )
+    dead = as_cards(dead_cards)
+    ensure_no_duplicates(
+        list(hole_cards) + list(board_cards) + list(dead),
+        "mano + board + cartas muertas (grado de nuts Hold'em)",
+    )
+    board_ints = [c.treys_int for c in board_cards]
+    hero_score = _holdem_score([c.treys_int for c in hole_cards], board_ints)
+    known = set(hole_cards) | set(board_cards) | set(dead)
+    unseen = [c for c in FULL_DECK if c not in known]
+    ladder: set[int] = set()
+    for pair in combinations(unseen, 2):
+        ladder.add(
+            _holdem_score([pair[0].treys_int, pair[1].treys_int], board_ints)
+        )
+    nuts_score = min(ladder) if ladder else hero_score
+    rungs_above = sum(1 for s in ladder if s < hero_score)
+    if rungs_above == 0:
+        grade = GRADE_NUTS
+    elif rungs_above == 1:
+        grade = GRADE_SECOND
+    else:
+        grade = GRADE_NOT_NUTS
+    return HoldemNutGrade(
+        grade=grade,
+        hero_score=hero_score,
+        hero_category_name=_EVALUATOR.class_to_string(
+            _EVALUATOR.get_rank_class(hero_score)
+        ),
+        nuts_score=nuts_score,
+        rungs_above=rungs_above,
+    )
+
+
+def holdem_strong_outs(
+    hand: Sequence[CardLike],
+    board: Sequence[CardLike],
+    dead_cards: Sequence[CardLike] = (),
+) -> int:
+    """Outs fuertes de Hold'em: cartas no vistas que completan
+    color o escalera en la siguiente carta.
+
+    Espejo de los ``strong_outs`` de Omaha (``team_policy``: solo
+    proyecto de color + escalera, sin contar mejoras de par): se
+    enumeran las cartas no vistas y cuenta cada una que, al
+    sumarse al board, le da al héroe color o escalera hecha
+    (clases treys 1, 4 o 5). Si el héroe YA trae color o escalera
+    hecha, no hay proyecto que contar: 0 (su mano está hecha, no
+    «va a» una carta). Solo flop/turn; en river no hay carta que
+    ver y devuelve 0.
+    """
+    hole_cards = validate_holdem_hole(as_cards(hand), context="la mano del héroe")
+    board_cards = validate_holdem_board(as_cards(board), context="el board")
+    if len(board_cards) not in (3, 4):
+        return 0
+    dead = as_cards(dead_cards)
+    ensure_no_duplicates(
+        list(hole_cards) + list(board_cards) + list(dead),
+        "mano + board + cartas muertas (outs Hold'em)",
+    )
+    board_ints = [c.treys_int for c in board_cards]
+    hole_ints = [c.treys_int for c in hole_cards]
+    current_class = _EVALUATOR.get_rank_class(
+        _holdem_score(hole_ints, board_ints)
+    )
+    if current_class in (1, 4, 5):
+        return 0  # ya trae color o escalera hecha: no es proyecto
+    known = set(hole_cards) | set(board_cards) | set(dead)
+    outs = 0
+    for card in FULL_DECK:
+        if card in known:
+            continue
+        new_class = _EVALUATOR.get_rank_class(
+            _holdem_score(hole_ints, board_ints + [card.treys_int])
+        )
+        if new_class in (1, 4, 5):
+            outs += 1
+    return outs
+
+
 def decide_holdem(
     state: HoldemDecisionState,
     *,
@@ -329,6 +593,17 @@ def decide_holdem(
     limits = holdem_limits(state)
     call_amount = limits.call_amount
     pot_odds = call_amount / (state.pot + call_amount) if call_amount > 0 else 0.0
+
+    # Descuento por compromiso de stack (F2): ver HoldemPolicy. La
+    # equity «cruda» queda en la explicación; las puertas usan la
+    # ajustada. Descuento 0.0 ⇒ ni se toca la variable (identidad).
+    stack_commit_applied = (
+        policy.stack_commit_equity_discount > 0.0
+        and state.hero_stack > 0
+        and state.to_call >= policy.stack_commit_frac * state.hero_stack
+    )
+    if stack_commit_applied:
+        equity = equity * (1.0 - policy.stack_commit_equity_discount)
 
     # Umbrales: preflop en escala relativa (con desplazamiento por
     # posición), postflop en pot odds + margen, igual que Omaha v1.
@@ -382,6 +657,10 @@ def decide_holdem(
         "equity": hero.equity,
         "equity_ci": [hero.equity_ci_low, hero.equity_ci_high],
         "adjusted_equity": equity,
+        "stack_commit_applied": bool(stack_commit_applied),
+        "stack_commit_equity_discount": (
+            policy.stack_commit_equity_discount if stack_commit_applied else 0.0
+        ),
         "pot_odds": pot_odds,
         "continue_threshold": continue_threshold,
         "raise_threshold": raise_threshold if state.to_call > 0 else None,
@@ -423,6 +702,71 @@ def decide_holdem(
         "dead_cards": [str(c) for c in dead],
     }
 
+    # FRENO ANTE RESUBIDA (Cuadrilla C, 2026-12-08;
+    # docs/freno_db_holdem.md): veredicto del tope duro del §4 en
+    # esta puerta propia. «Me volvieron a subir» se deriva de la
+    # memoria del estado con la MISMA definición que en Omaha.
+    # Vale None (no ata), "CAP" (prohibido resubir; la igualada
+    # queda la de las puertas) o "FOLD" (fold forzado). Con la
+    # perilla en False no se computa nada: identidad.
+    hero_was_reraised = bool(
+        state.to_call > 0
+        and state.hero_last_action
+        in ("bet", "raise", "check", "call", "post")
+        and state.raises_since_hero_action >= 1
+    )
+    holdem_brake_verdict: str | None = None
+    holdem_brake_note = ""
+    holdem_brake_grade: HoldemNutGrade | None = None
+    holdem_brake_outs: int | None = None
+    if (
+        policy.holdem_reraised_brake
+        and street != "preflop"
+        and hero_was_reraised
+    ):
+        holdem_brake_grade = holdem_nut_grade(hand, board, dead)
+        if holdem_brake_grade.grade != GRADE_NUTS:
+            holdem_brake_equity = equity * (1.0 - policy.holdem_reraised_brake_range_discount)
+            if state.to_call >= state.hero_stack:
+                # All-in rival: fold salvo las nuts (ya filtrado).
+                holdem_brake_verdict = "FOLD"
+            elif street == "river":
+                # Sin carta que ver y sin lo mejor: fold.
+                holdem_brake_verdict = "FOLD"
+            else:
+                holdem_brake_outs = holdem_strong_outs(hand, board, dead)
+                holdem_brake_cheap = (
+                    pot_odds <= policy.holdem_reraised_brake_max_call_pot_frac
+                    and state.to_call
+                    <= policy.holdem_reraised_brake_max_call_stack_frac * state.hero_stack
+                )
+                holdem_brake_verdict = (
+                    "CAP"
+                    if (
+                        holdem_brake_outs >= policy.holdem_reraised_brake_min_strong_outs
+                        and holdem_brake_cheap
+                        and holdem_brake_equity >= pot_odds
+                    )
+                    else "FOLD"
+                )
+        if holdem_brake_verdict is not None:
+            explanation["hero_was_reraised"] = True
+            explanation["holdem_reraised_brake"] = {
+                "grade": holdem_brake_grade.grade if holdem_brake_grade else None,
+                "verdict": holdem_brake_verdict,
+                "strong_outs": holdem_brake_outs,
+            }
+            holdem_brake_note = (
+                f"; FRENO Hold'em ante resubida: grado "
+                f"{holdem_brake_grade.grade if holdem_brake_grade else '?'}, "
+                f"veredicto {holdem_brake_verdict}"
+                + (
+                    f", outs fuertes {holdem_brake_outs}"
+                    if holdem_brake_outs is not None
+                    else ""
+                )
+            )
+
     def finish(action: Action, amount: float, reason: str) -> Decision:
         if street == "preflop":
             reference_note = (
@@ -450,7 +794,7 @@ def decide_holdem(
         explanation["reason"] = (
             f"{reason} [Perfil {profile_label}; Hold'em "
             f"{state.bet_limit}; calle {street}; margen aplicado "
-            f"{margin:.2f}{reference_note}{position_note}.]"
+            f"{margin:.2f}{reference_note}{position_note}{holdem_brake_note}.]"
         )
         return Decision(action=action, amount=float(amount), explanation=explanation)
 
@@ -475,7 +819,23 @@ def decide_holdem(
             f"valor {bet_min_equity:.2f} y no hay apuesta enfrente.",
         )
 
-    # Con apuesta enfrente.
+    # Con apuesta enfrente. El freno, si forzó fold, manda sobre
+    # las puertas; si topó la subida (CAP), la rama de raise se
+    # salta y la decisión cae a la igualada de las puertas (que
+    # el propio freno ya juzgó pagable: proyecto real y precio
+    # barato con la equity recalculada cubriendo el precio).
+    if holdem_brake_verdict == "FOLD":
+        return finish(
+            Action.FOLD,
+            0.0,
+            f"Fold por el FRENO de Hold'em ante resubida: la "
+            f"acción le volvió resubida y no trae la mejor mano "
+            f"posible del board (grado "
+            f"{holdem_brake_grade.grade if holdem_brake_grade else '?'}); sin "
+            f"lo mejor no se resube y solo se paga con proyecto "
+            f"real a precio barato — este spot no lo cumple "
+            f"(equity {equity:.3f} contra precio {pot_odds:.3f}).",
+        )
     if equity < continue_threshold:
         return finish(
             Action.FOLD,
@@ -484,7 +844,7 @@ def decide_holdem(
             f"+ margen {margin:.2f} (umbral {continue_threshold:.3f}).",
         )
 
-    if equity >= raise_threshold and limits.can_raise:
+    if equity >= raise_threshold and limits.can_raise and holdem_brake_verdict is None:
         fraction = _sizing_fraction(equity, policy)
         increment = fraction * limits.pot_after_call
         increment = max(increment, limits.min_raise_increment or increment)

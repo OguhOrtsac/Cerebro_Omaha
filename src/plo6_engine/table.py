@@ -56,6 +56,7 @@ from . import brain as _brain_module
 from .brain import Action, DecisionState, Policy, decide, pot_limit_limits
 from .cards import FULL_DECK, Card
 from .evaluator import _best_score
+from .semillas import OrdinalesDecision, mezclar_semilla, semilla_decision
 
 BB_CENTS = 100  # ciega grande = 1.0 unidad = 100 centavos
 SB_CENTS = 50
@@ -65,7 +66,13 @@ RIVAL_SEATS = (2, 3, 4, 5)
 
 CONFIG_INDEPENDIENTES = "independientes"
 CONFIG_PAREJA = "pareja"
-CONFIGS = (CONFIG_INDEPENDIENTES, CONFIG_PAREJA)
+CONFIG_TRIO = "trio"
+CONFIGS = (CONFIG_INDEPENDIENTES, CONFIG_PAREJA, CONFIG_TRIO)
+
+#: Asientos héroe de la config «trio» (banco de equipo PLO5,
+#: 2026-12-15): tres héroes en equipo (0, 1, 2) contra tres
+#: rivales (3, 4, 5) en la misma mesa de 6.
+TRIO_HERO_SEATS = (0, 1, 2)
 
 _POSITION_NAMES = ("BTN", "SB", "BB", "UTG", "MP", "CO")
 
@@ -154,6 +161,14 @@ class _HandContext:
     # cuya apuesta enfrenta el héroe (``bettor_aggressive_actions``);
     # sin la candidata del cerebro activa no cambian ninguna
     # decisión (no consumen RNG ni alteran la acción).
+    # Liga de cash (2026-12-14): stacks iniciales de ESTA mano por
+    # asiento, para sesiones con stacks persistentes. Vacío = la
+    # disciplina clásica (todos parten de ``start_stack_cents``);
+    # con la lista llena, la conservación se verifica contra su
+    # suma y ``total_invested_pct`` se mide contra el stack inicial
+    # del propio asiento. Identidad: con todos los valores iguales
+    # a ``start_stack_cents`` el comportamiento es idéntico.
+    start_stacks: list[int] = field(default_factory=list)
     aggressive_hand: list[int] = field(
         default_factory=lambda: [0] * NUM_SEATS
     )
@@ -252,6 +267,9 @@ class Table:
         hero_policy: Policy | None = None,
         rival_policies: dict[int, Policy] | None = None,
         check_invariants: bool = False,
+        seat_policies: dict[int, Policy] | None = None,
+        team_shadow_count: bool = False,
+        team_vision: bool = True,
     ) -> None:
         if variant not in VARIANTS:
             raise ValueError(
@@ -265,13 +283,48 @@ class Table:
         self.decision_simulations = decision_simulations
         self.start_stack_cents = int(round(start_stack_bb * BB_CENTS))
         self.check_invariants = check_invariants
-        self.rng = Random(seed)
-        self._decision_seq = 0
+        self._decision_ordinals = OrdinalesDecision()
         hero = hero_policy if hero_policy is not None else Policy()
         rivals = rival_policies or {}
         self.policies: dict[int, Policy] = {s: hero for s in HERO_SEATS}
         for s in RIVAL_SEATS:
             self.policies[s] = rivals.get(s, Policy())
+        if seat_policies:
+            # Sobrescritura por asiento (banco de equipo: cada
+            # asiento héroe con su propio modelo). Sin este
+            # argumento, las policies son las de siempre.
+            self.policies.update(seat_policies)
+        # Contador en sombra de la capa de equipo (solo config
+        # «trio» y solo si se pide): por cada decisión héroe se
+        # computa además la decisión SIN la vista de equipo, con
+        # la misma semilla pura del spot, y se cuenta si la capa
+        # cambió la acción o el monto. Apagado (default) no
+        # computa nada y no altera ninguna decisión.
+        self.team_shadow_count = bool(team_shadow_count)
+        # Interruptor de la vista de equipo en config «trio»
+        # (banco ON/OFF de la capa, 2026-12-17): True (default) =
+        # la conducta de siempre, el héroe decide con las cartas
+        # de sus compañeros inyectadas. False = el compañero se
+        # trata como rival desconocido (equivalente al interruptor
+        # ``vista_companeros`` del producto): sin inyección de
+        # manos, sin descuento de desconocidos y sin exención de
+        # plomería del apostador-socio. Solo lo lee la ruta de
+        # trío; en las demás configs no cambia nada.
+        self.team_vision = bool(team_vision)
+        self.team_change_stats: dict = {
+            "decisions": 0,
+            "action_changed": 0,
+            "amount_changed": 0,
+        }
+        # Eventos por decisión del conteo en sombra, en orden de
+        # decisión: [hand_no, street_index, asiento, código] con
+        # código 0 = sin cambio, 1 = cambió la acción, 2 = misma
+        # acción, otro monto. Vacía si el conteo está apagado.
+        self.team_change_events: list[list[int]] = []
+        if config == CONFIG_TRIO:
+            # El constructor del estado ya sabe no plomear la
+            # agresión de un compañero (lee ``team_seats``).
+            self.team_seats = frozenset(TRIO_HERO_SEATS)
 
     # -- utilidades internas -------------------------------------------------
 
@@ -279,20 +332,23 @@ class Table:
         if not self.check_invariants:
             return
         total = sum(ctx.stacks) + sum(ctx.hand_contrib)
-        expected = NUM_SEATS * self.start_stack_cents
+        expected = (
+            sum(ctx.start_stacks)
+            if ctx.start_stacks
+            else NUM_SEATS * self.start_stack_cents
+        )
         assert total == expected, (
             f"Conservación violada: stacks+bote={total} != {expected}"
         )
 
     def _decision_seed(self, hand_no: int, street_index: int, seat: int) -> int:
-        self._decision_seq += 1
-        return (
-            self.seed * 1_000_003
-            + hand_no * 10_007
-            + street_index * 1_009
-            + seat * 37
-            + self._decision_seq
-        ) % (2**31 - 1)
+        # A-186: pura por spot; el ordinal es solo de este
+        # asiento en esta calle y mano, nunca del bloque.
+        ordinal = self._decision_ordinals.siguiente(hand_no, street_index, seat)
+        return semilla_decision(
+            self.seed, hand_no, street_index, seat, ordinal,
+            dominio="omaha-cash-cerebro",
+        )
 
     def _decide_for(
         self,
@@ -348,6 +404,106 @@ class Table:
                 )
             finally:
                 _brain_module.simulate_equity = original
+        if self.config == CONFIG_TRIO and seat in TRIO_HERO_SEATS:
+            if not self.team_vision:
+                # Brazo OFF del banco ON/OFF de la capa
+                # (2026-12-17): sin inyección de socios ni
+                # envoltura de la simulación — la decisión
+                # individual de siempre, con el compañero como
+                # rival desconocido más.
+                return decide(
+                    state,
+                    num_simulations=self.decision_simulations,
+                    seed=seed,
+                    policy=policy,
+                )
+            # Banco de equipo PLO5 (2026-12-15): el héroe decide
+            # conociendo las cartas de sus DOS compañeros (asientos
+            # TRIO_HERO_SEATS). Generalización de la pareja: las
+            # manos de los compañeros activos viajan como manos
+            # conocidas extra en la simulación (salen del mazo y
+            # descuentan un rival desconocido por cabeza); las de
+            # los compañeros ya retirados viajan como cartas
+            # muertas si la policy así lo declara
+            # (``folded_partner_dead_only``, el default adoptado),
+            # o como manos conocidas sin descontar rival, como en
+            # la pareja. El estado lleva la lista completa
+            # (``partner_hands``/``partner_actives``) para las
+            # jugadas de equipo y los techos del cerebro.
+            mates = [s for s in TRIO_HERO_SEATS if s != seat]
+            mate_hands = tuple(tuple(ctx.holes[s]) for s in mates)
+            mate_actives = tuple(not ctx.folded[s] for s in mates)
+            shadow = None
+            if self.team_shadow_count:
+                # Contrafactual SIN equipo: mismo estado original
+                # (sin socios), misma semilla pura del spot y la
+                # ``simulate_equity`` sin envolver. No toca los
+                # ordinales de la mesa (la semilla es explícita):
+                # la decisión real sale idéntica con o sin conteo.
+                shadow = decide(
+                    state,
+                    num_simulations=self.decision_simulations,
+                    seed=seed,
+                    policy=policy,
+                )
+            state = replace(
+                state,
+                partner_hand=mate_hands[0],
+                partner_hands=mate_hands,
+                partner_actives=mate_actives,
+            )
+            original = _brain_module.simulate_equity
+            active_hands = [
+                mate_hands[i] for i in range(len(mates)) if mate_actives[i]
+            ]
+            folded_hands = [
+                mate_hands[i] for i in range(len(mates)) if not mate_actives[i]
+            ]
+            dead_only = policy.folded_partner_dead_only
+            known_extra = list(active_hands)
+            if not dead_only:
+                known_extra += folded_hands
+
+            def _wrapped_trio(hands, **kwargs):  # noqa: ANN001, ANN202
+                if folded_hands and dead_only:
+                    prev = kwargs.get("dead_cards") or ()
+                    kwargs["dead_cards"] = tuple(prev) + tuple(
+                        c for h in folded_hands for c in h
+                    )
+                if known_extra:
+                    uo = kwargs.get("unknown_opponents", 0)
+                    if uo >= 1:
+                        kwargs["unknown_opponents"] = max(
+                            0, uo - len(active_hands)
+                        )
+                    return original([hands[0], *known_extra], **kwargs)
+                return original(hands, **kwargs)
+
+            _brain_module.simulate_equity = _wrapped_trio
+            try:
+                decision = decide(
+                    state,
+                    num_simulations=self.decision_simulations,
+                    seed=seed,
+                    policy=policy,
+                )
+            finally:
+                _brain_module.simulate_equity = original
+            if shadow is not None:
+                stats = self.team_change_stats
+                stats["decisions"] += 1
+                if shadow.action != decision.action:
+                    stats["action_changed"] += 1
+                    code = 1
+                elif abs(float(shadow.amount) - float(decision.amount)) > 1e-9:
+                    stats["amount_changed"] += 1
+                    code = 2
+                else:
+                    code = 0
+                self.team_change_events.append(
+                    [ctx.hand_no, street_index, seat, code]
+                )
+            return decision
         return decide(
             state,
             num_simulations=self.decision_simulations,
@@ -357,20 +513,40 @@ class Table:
 
     # -- flujo de la mano ----------------------------------------------------
 
-    def play_hand(self, button: int, hand_no: int = 0) -> HandOutcome:
+    def play_hand(
+        self,
+        button: int,
+        hand_no: int = 0,
+        start_stacks_cents: list[int] | None = None,
+    ) -> HandOutcome:
+        self._decision_ordinals.nueva_mano()
         v = self.variant
         deck = list(FULL_DECK)
-        self.rng.shuffle(deck)
+        Random(mezclar_semilla(
+            self.seed, hand_no, dominio="omaha-cash-mazo")).shuffle(deck)
         holes: list[tuple[Card, ...]] = []
         pos = 0
         for _ in range(NUM_SEATS):
             holes.append(tuple(deck[pos : pos + v.hole_cards]))
             pos += v.hole_cards
 
+        if start_stacks_cents is None:
+            start_stacks = [self.start_stack_cents] * NUM_SEATS
+        else:
+            start_stacks = [int(x) for x in start_stacks_cents]
+            if len(start_stacks) != NUM_SEATS or any(
+                x < 0 for x in start_stacks
+            ):
+                raise ValueError(
+                    "start_stacks_cents debe traer un stack >= 0 "
+                    f"por asiento ({NUM_SEATS})"
+                )
+
         ctx = _HandContext(
             button=button,
             holes=holes,
-            stacks=[self.start_stack_cents] * NUM_SEATS,
+            stacks=list(start_stacks),
+            start_stacks=list(start_stacks),
             folded=[False] * NUM_SEATS,
             hand_contrib=[0] * NUM_SEATS,
             street_contrib=[0] * NUM_SEATS,
@@ -433,9 +609,9 @@ class Table:
         )
         if self.check_invariants:
             final_total = sum(
-                self.start_stack_cents + deltas[s] for s in range(NUM_SEATS)
+                ctx.start_stacks[s] + deltas[s] for s in range(NUM_SEATS)
             )
-            assert final_total == NUM_SEATS * self.start_stack_cents
+            assert final_total == sum(ctx.start_stacks)
         return HandOutcome(
             deltas_cents=deltas,
             payouts_cents=tuple(payouts),
@@ -527,7 +703,11 @@ class Table:
             if team_pair is not None and seat in team_pair:
                 partner_seats = {s for s in team_pair if s != seat}
             team_seats = getattr(self, "team_seats", None)
-            if team_seats is not None and seat in team_seats:
+            if (
+                team_seats is not None
+                and seat in team_seats
+                and getattr(self, "team_vision", True)
+            ):
                 partner_seats = {s for s in team_seats if s != seat}
             if ctx.last_aggressor not in partner_seats:
                 bettor_actions = ctx.aggressive_hand[ctx.last_aggressor]
@@ -555,7 +735,12 @@ class Table:
                 else 0
             ),
             still_to_act=still_to_act,
-            total_invested_pct=ctx.hand_contrib[seat] / self.start_stack_cents,
+            total_invested_pct=ctx.hand_contrib[seat]
+            / (
+                ctx.start_stacks[seat]
+                if ctx.start_stacks and ctx.start_stacks[seat] > 0
+                else self.start_stack_cents
+            ),
             bettor_aggressive_actions=bettor_actions,
         )
         limits = pot_limit_limits(state)

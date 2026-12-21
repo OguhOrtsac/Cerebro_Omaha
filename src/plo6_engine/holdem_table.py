@@ -53,6 +53,7 @@ from typing import Callable, Sequence
 from .brain import Action, Decision
 from .cards import FULL_DECK, Card, InvalidCardError
 from .holdem import _holdem_score
+from .semillas import OrdinalesDecision, mezclar_semilla, semilla_decision
 from .holdem_brain import (
     BET_LIMIT_NO_LIMIT,
     HoldemDecisionState,
@@ -162,6 +163,11 @@ class _HandContext:
     deck: list[Card]
     deck_pos: int
     hand_no: int
+    # Liga de cash (2026-12-14): stacks iniciales de ESTA mano por
+    # asiento (sesiones con stacks persistentes). Vacío = disciplina
+    # clásica; la conservación se verifica contra la suma cuando
+    # viene llena. Identidad a stacks iguales probada por tests.
+    start_stacks: list[int] | None = None
 
 
 class HoldemTable:
@@ -181,8 +187,7 @@ class HoldemTable:
         self.decision_simulations = decision_simulations
         self.start_stack_cents = int(round(start_stack_bb * BB_CENTS))
         self.check_invariants = check_invariants
-        self.rng = Random(seed)
-        self._decision_seq = 0
+        self._decision_ordinals = OrdinalesDecision()
 
         profiles = profiles or {}
         default_cycle = {
@@ -210,36 +215,58 @@ class HoldemTable:
         if not self.check_invariants:
             return
         total = sum(ctx.stacks) + sum(ctx.hand_contrib)
-        expected = NUM_SEATS * self.start_stack_cents
+        expected = (
+            sum(ctx.start_stacks)
+            if ctx.start_stacks
+            else NUM_SEATS * self.start_stack_cents
+        )
         assert total == expected, (
             f"Conservación violada: stacks+bote={total} != {expected}"
         )
 
     def _decision_seed(self, hand_no: int, street_index: int, seat: int) -> int:
-        self._decision_seq += 1
-        return (
-            self.seed * 1_000_003
-            + hand_no * 10_007
-            + street_index * 1_009
-            + seat * 37
-            + self._decision_seq
-        ) % (2**31 - 1)
+        # A-186: pura por spot; ordinal solo de este asiento/calle/mano.
+        ordinal = self._decision_ordinals.siguiente(hand_no, street_index, seat)
+        return semilla_decision(
+            self.seed, hand_no, street_index, seat, ordinal,
+            dominio="holdem-cash-cerebro",
+        )
 
     # -- flujo de la mano ----------------------------------------------------
 
-    def play_hand(self, button: int, hand_no: int = 0) -> HoldemHandOutcome:
+    def play_hand(
+        self,
+        button: int,
+        hand_no: int = 0,
+        start_stacks_cents: list[int] | None = None,
+    ) -> HoldemHandOutcome:
+        self._decision_ordinals.nueva_mano()
         deck = list(FULL_DECK)
-        self.rng.shuffle(deck)
+        Random(mezclar_semilla(
+            self.seed, hand_no, dominio="holdem-cash-mazo")).shuffle(deck)
         holes: list[tuple[Card, ...]] = []
         pos = 0
         for _ in range(NUM_SEATS):
             holes.append(tuple(deck[pos : pos + 2]))
             pos += 2
 
+        if start_stacks_cents is None:
+            start_stacks = [self.start_stack_cents] * NUM_SEATS
+        else:
+            start_stacks = [int(x) for x in start_stacks_cents]
+            if len(start_stacks) != NUM_SEATS or any(
+                x < 0 for x in start_stacks
+            ):
+                raise ValueError(
+                    "start_stacks_cents debe traer un stack >= 0 "
+                    f"por asiento ({NUM_SEATS})"
+                )
+
         ctx = _HandContext(
             button=button,
             holes=holes,
-            stacks=[self.start_stack_cents] * NUM_SEATS,
+            stacks=list(start_stacks),
+            start_stacks=list(start_stacks),
             folded=[False] * NUM_SEATS,
             hand_contrib=[0] * NUM_SEATS,
             street_contrib=[0] * NUM_SEATS,
@@ -291,9 +318,9 @@ class HoldemTable:
         deltas = tuple(payouts[s] - ctx.hand_contrib[s] for s in range(NUM_SEATS))
         if self.check_invariants:
             final_total = sum(
-                self.start_stack_cents + deltas[s] for s in range(NUM_SEATS)
+                ctx.start_stacks[s] + deltas[s] for s in range(NUM_SEATS)
             )
-            assert final_total == NUM_SEATS * self.start_stack_cents
+            assert final_total == sum(ctx.start_stacks)
         return HoldemHandOutcome(
             deltas_cents=deltas,
             payouts_cents=tuple(payouts),

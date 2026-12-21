@@ -96,6 +96,7 @@ from typing import Sequence
 from .cards import Card
 from .mataases import best_hand_mataases, simulate_mataases
 from .mataases_table import Decision, SeatView, SplitVoteView
+from .semillas import mezclar_semilla, semilla_desde_vista
 
 #: Simulaciones Monte Carlo por estimación en el banco oficial de la
 #: familia (el banco del cerebro real usó 20; aquí 40 para que las
@@ -118,9 +119,9 @@ class _EquityEstimator:
     rivales activos) y se reutiliza con cualquier bote/apuesta.
     """
 
-    def __init__(self, simulations: int, rng: random.Random) -> None:
+    def __init__(self, simulations: int, seed_base: int) -> None:
         self.simulations = simulations
-        self._rng = rng
+        self._seed_base = seed_base
         self._cache: dict[tuple, dict] = {}
 
     def estimate(self, view: SeatView) -> dict:
@@ -143,7 +144,10 @@ class _EquityEstimator:
                 comm,
                 num_opponents=num_opps,
                 simulations=self.simulations,
-                seed=self._rng.randrange(2**31),
+                # A-186: de la clave, no de la historia/caché.
+                seed=mezclar_semilla(
+                    self._seed_base, key, self.simulations,
+                    dominio="mataases-rival-estimacion"),
                 known_dead=list(dead),
             )
             self._cache[key] = est
@@ -204,8 +208,10 @@ class _RivalBase:
         simulations: int = DEFAULT_RIVAL_SIMULATIONS,
         seed: int | None = 0,
     ) -> None:
-        self._rng = random.Random(seed)
-        self._estimator = _EquityEstimator(simulations, self._rng)
+        self._seed_base = (
+            seed if seed is not None else random.Random().randrange(2**31)
+        )
+        self._estimator = _EquityEstimator(simulations, self._seed_base)
         self._raised_streets: set[tuple] = set()
 
     # -- utilidades internas -------------------------------------------
@@ -219,7 +225,10 @@ class _RivalBase:
 
     # -- freno de escalada ----------------------------------------------
     def _street_key(self, view: SeatView) -> tuple:
-        return (view.own_cards, view.community, view.street)
+        # Mano/asiento incluidos: unas cartas repetidas en otra
+        # mano no heredan el freno de escalada (A-186).
+        return (view.hand_no, view.seat, view.own_cards,
+                view.community, view.street)
 
     def _note_raise(self, view: SeatView) -> None:
         if len(self._raised_streets) > 4096:  # cota blanda de memoria
@@ -409,7 +418,10 @@ class AgresivoMa(_RivalBase):
             and view.to_call == 0
             and _aces_up(view) >= p.bluff_min_aces_up
             and view.stack > view.pot
-            and self._rng.random() < p.bluff_frequency
+            and random.Random(semilla_desde_vista(
+                self._seed_base, view,
+                dominio="mataases-agresivo-farol")).random()
+            < p.bluff_frequency
         ):
             target = _raise_target(view, p.raise_fraction)
             if target is not None:
@@ -443,7 +455,10 @@ class AgresivoMa(_RivalBase):
         if (
             pq >= p.semibluff_qualify_gate
             and not self._raise_blocked(view, equity)
-            and self._rng.random() < p.semibluff_frequency
+            and random.Random(semilla_desde_vista(
+                self._seed_base, view,
+                dominio="mataases-agresivo-semifarol")).random()
+            < p.semibluff_frequency
         ):
             target = _raise_target(view, p.semibluff_fraction)
             if target is not None:

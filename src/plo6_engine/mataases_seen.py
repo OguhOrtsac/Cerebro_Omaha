@@ -73,6 +73,7 @@ from typing import Collection, Mapping, Sequence
 
 from .cards import Card, CardLike, as_cards
 from .mataases_team import TeamSeatPolicy, build_team_state
+from .semillas import semilla_desde_vista
 
 #: La carta se vio porque su dueño la recibió/mostró boca arriba.
 SEEN_SHOWN = "shown"
@@ -408,7 +409,8 @@ class BookTeamSeatPolicy(TeamSeatPolicy):
             partners=self._shared.partners(),
             active_seats=self._shared.active_seats() | {self._seat},
         )
-        decision = self._brain.decision_from_state(state)
+        decision = self._brain.decision_from_state(
+            state, seed=self._brain._seed_for_view(view))
         if self._config.read_enabled and self._rival_shows is not None:
             rival_shown = self._rival_shows.active_shown(
                 exclude=set(self._config.team_seats) | {self._seat}
@@ -419,14 +421,15 @@ class BookTeamSeatPolicy(TeamSeatPolicy):
                     for partner in self._shared.partners().values()
                     for card in partner.cards
                 )
-                self._read_counter += 1
                 decision, read_info = apply_read_candidate(
                     decision,
                     state,
                     config=self._config,
                     rival_shown=rival_shown,
                     team_cards=team_cards,
-                    seed=555000 + self._read_counter,
+                    seed=semilla_desde_vista(
+                        self._brain._seed_base, view,
+                        dominio="mataases-lectura-equipo"),
                 )
                 self.last_read_info = read_info
                 if read_info.get("computed"):
