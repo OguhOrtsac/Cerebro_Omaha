@@ -155,11 +155,17 @@ import json
 import random
 import time
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Sequence
 
 from .cards import FULL_DECK, Card
 from .mataases import best_hand_mataases, simulate_mataases
+from .semillas import (
+    OrdinalesDecision,
+    mezclar_semilla,
+    semilla_decision,
+    semilla_desde_vista,
+)
 
 # ---------------------------------------------------------------------------
 # Enganche con el cerebro real de Mata Ases (otra cuadrilla)
@@ -250,6 +256,10 @@ class SeatView:
     stack: int
     min_raise_to: int  # mínimo total de calle para subir (o el all-in)
     ante: int
+    # Identidad de medición A-186 (no información estratégica):
+    # permite semillas puras sin historia del bloque.
+    hand_no: int = 0
+    decision_ordinal: int = 0
 
 
 @dataclass(frozen=True)
@@ -281,6 +291,7 @@ class SplitVoteView:
     stack: int  # su stack tras la mano, sin contar el bote
     num_players: int
     ante: int
+    hand_no: int = 0  # identidad de medición A-186
 
 
 def _split_evenly(pot: int, seats: Sequence[int]) -> dict[int, int]:
@@ -560,9 +571,9 @@ class _BrainFallbackPolicy:
 
     name = "interna_respaldo"
 
-    def __init__(self, config: TableConfig, rng: random.Random) -> None:
+    def __init__(self, config: TableConfig, seed_base: int) -> None:
         self._config = config
-        self._rng = rng
+        self._seed_base = seed_base
         self._cache: dict[tuple, dict] = {}
 
     def _estimate(self, view: SeatView) -> dict:
@@ -586,7 +597,12 @@ class _BrainFallbackPolicy:
                 comm,
                 num_opponents=num_opps,
                 simulations=self._config.brain_simulations,
-                seed=self._rng.randrange(2**31),
+                # La semilla sale de la clave de caché: ni la
+                # historia ni si el estado ya estaba cacheado
+                # pueden cambiar la estimación (A-186).
+                seed=mezclar_semilla(
+                    self._seed_base, key, self._config.brain_simulations,
+                    dominio="mataases-respaldo-estimacion"),
                 known_dead=dead,
             )
             self._cache[key] = est
@@ -682,11 +698,12 @@ class _SimplePolicy:
 
     name = "simple"
 
-    def __init__(self, rng: random.Random) -> None:
-        self._rng = rng
+    def __init__(self, seed_base: int) -> None:
+        self._seed_base = seed_base
 
     def __call__(self, view: SeatView) -> Decision:
-        rng = self._rng
+        rng = random.Random(semilla_desde_vista(
+            self._seed_base, view, dominio="mataases-simple"))
         strength = _simple_strength(view)
         max_to = view.committed_street + view.stack
 
@@ -713,7 +730,10 @@ class _SimplePolicy:
         return Decision("call")
 
     def choose_face_down(self, view: SeatView, new_card: Card) -> bool:
-        return self._rng.random() < 0.30
+        rng = random.Random(semilla_decision(
+            self._seed_base, view.hand_no, view.street, view.seat,
+            len(view.own_cards), dominio="mataases-simple-visibilidad"))
+        return rng.random() < 0.30
 
 
 # ---------------------------------------------------------------------------
@@ -764,7 +784,14 @@ class MataasesTable:
                 f"seat_policies debe tener {cfg.num_players} entradas "
                 f"(una por asiento): llegaron {len(seat_policies)}"
             )
-        self.rng = random.Random(cfg.seed)
+        # A-186: ya no hay un RNG de mesa compartido por mazo y
+        # decisiones. Sin semilla declarada se sortea una base por
+        # tanda; con semilla, cada mano/spot deriva la suya.
+        self._seed_base = (
+            cfg.seed if cfg.seed is not None
+            else random.Random().randrange(2**31)
+        )
+        self._decision_ordinals = OrdinalesDecision()
         self.stacks: list[int] = [cfg.initial_stack] * cfg.num_players
         self.total_chips = cfg.initial_stack * cfg.num_players
         self.carryover = 0  # bote acumulado sin entregar
@@ -784,9 +811,9 @@ class MataasesTable:
                 self.brain_policy = external
                 self.brain_policy_name = getattr(external, "name", "externa")
             else:
-                self.brain_policy = _BrainFallbackPolicy(cfg, self.rng)
+                self.brain_policy = _BrainFallbackPolicy(cfg, self._seed_base)
                 self.brain_policy_name = _BrainFallbackPolicy.name
-        self._simple = _SimplePolicy(self.rng)
+        self._simple = _SimplePolicy(self._seed_base)
         self._policies: list = [
             self.brain_policy if seat == cfg.brain_seat else self._simple
             for seat in range(cfg.num_players)
@@ -887,6 +914,7 @@ class MataasesTable:
             stack=st.stack,
             min_raise_to=min_raise_to,
             ante=self.config.ante,
+            hand_no=self._hand_number,
         )
 
     # -- motor de apuestas simplificado ---------------------------------
@@ -932,8 +960,13 @@ class MataasesTable:
             min_raise_to = min(
                 committed[seat] + st.stack, current_bet + min_raise_size
             )
-            view = self._view(
-                seats, seat, street, community, current_bet, committed, min_raise_to
+            view = replace(
+                self._view(
+                    seats, seat, street, community, current_bet,
+                    committed, min_raise_to,
+                ),
+                decision_ordinal=self._decision_ordinals.siguiente(
+                    self._hand_number, street, seat),
             )
             decision = self._policies[seat](view)
             to_call = view.to_call
@@ -1082,6 +1115,7 @@ class MataasesTable:
                 stack=seats[seat].stack,
                 num_players=cfg.num_players,
                 ante=cfg.ante,
+                hand_no=self._hand_number,
             )
             hook = getattr(self._policies[seat], "wants_split", None)
             if callable(hook):
@@ -1090,7 +1124,9 @@ class MataasesTable:
                 votes[seat] = base_wants_split(
                     view,
                     simulations=cfg.brain_simulations,
-                    seed=self.rng.randrange(2**31),
+                    seed=semilla_decision(
+                        self._seed_base, self._hand_number, "voto", seat, 0,
+                        dominio="mataases-voto-base"),
                 )
         result["split_vote"] = votes
         if all(votes.values()):
@@ -1110,6 +1146,7 @@ class MataasesTable:
     def play_hand(self) -> dict:
         cfg = self.config
         self._hand_number += 1
+        self._decision_ordinals.nueva_mano()
         seats = [_SeatState(stack=self.stacks[i]) for i in range(cfg.num_players)]
         # Foto de entrada: la aportación de cada asiento en la mano
         # se mide como diferencia de stack (la mesa nunca añade
@@ -1147,7 +1184,9 @@ class MataasesTable:
         self.carryover = 0
 
         deck = list(FULL_DECK)
-        self.rng.shuffle(deck)
+        random.Random(mezclar_semilla(
+            self._seed_base, self._hand_number,
+            dominio="mataases-mazo")).shuffle(deck)
         pos = 0
 
         def take() -> Card:

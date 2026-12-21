@@ -75,6 +75,7 @@ from typing import Iterable, Sequence
 from .brain import Action, Decision, DecisionState, pot_limit_limits
 from .cards import FULL_DECK, Card, as_cards
 from .evaluator import _best_score
+from .semillas import semilla_perfil_mano
 
 __all__ = [
     "PPLState",
@@ -1762,11 +1763,20 @@ class PPLPlayer:
     def __init__(self, profile: PPLProfile, *, seed: int = 0, name: str = "") -> None:
         self.profile = profile
         self.name = name or Path(profile.source).stem or "perfil"
-        self.rng = Random(seed)
+        self._seed_base = seed
+        self._manos_sin_identidad = 0
+        self.rng = Random(semilla_perfil_mano(seed, 0, dominio="ppl-omaha"))
         self.uservars: dict[str, bool] = {}
         self.last_decision: PPLDecision | None = None
 
-    def new_hand(self) -> None:
+    def new_hand(self, hand_no=None, seat=-1) -> None:
+        # A-186: RNG nuevo por mano/asiento; las acciones de manos
+        # anteriores no desplazan el azar de esta.
+        if hand_no is None:
+            hand_no = self._manos_sin_identidad
+            self._manos_sin_identidad += 1
+        self.rng = Random(semilla_perfil_mano(
+            self._seed_base, hand_no, seat, dominio="ppl-omaha"))
         self.uservars = {}
         self.last_decision = None
 
@@ -1839,13 +1849,17 @@ class PPLTable:
             ctx, first_actor=first_actor, street_index=street_index
         )
 
-    def play_hand(self, button: int, hand_no: int = 0):
+    def play_hand(
+        self, button: int, hand_no: int = 0, start_stacks_cents=None
+    ):
         self._log = []
         self._first_actor = {}
         self._opponents_on_flop = None
-        for player in self.players.values():
-            player.new_hand()
-        return self.table.play_hand(button, hand_no)
+        for seat, player in self.players.items():
+            player.new_hand(hand_no, seat)
+        return self.table.play_hand(
+            button, hand_no, start_stacks_cents=start_stacks_cents
+        )
 
     def run_hands(self, hands: int, *, start_button: int = 0) -> list[int]:
         """Juega ``hands`` manos y devuelve el neto por asiento (centavos)."""

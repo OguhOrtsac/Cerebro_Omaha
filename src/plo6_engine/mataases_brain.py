@@ -119,6 +119,7 @@ from .cards import (
     ensure_no_duplicates,
 )
 from .mataases import MataasesHand, best_hand_mataases, simulate_mataases
+from .semillas import mezclar_semilla, semilla_decision, semilla_desde_vista
 
 #: Calles con 2 o 3 cartas propias = calles tempranas (de entrada).
 EARLY_MAX_OWN_CARDS = 3
@@ -1474,7 +1475,9 @@ class MataasesBrainPolicy:
         self._version = version
         self._policy_v2, self._profile_label = _resolve_v2_policy(profile, None)
         self._simulations = simulations
-        self._rng = random.Random(seed)
+        self._seed_base = (
+            seed if seed is not None else random.Random().randrange(2**31)
+        )
         # Farol medido (mataases_bluff): solo versión 2 y solo si se
         # pide explícito; con bluff=False (defecto) el comportamiento
         # es el histórico, decisión a decisión.
@@ -1510,9 +1513,21 @@ class MataasesBrainPolicy:
             last_raise_size=None,
         )
 
-    def decision_from_state(self, state: MataasesDecisionState) -> Decision:
-        """Decide con la versión configurada (semilla del RNG propio)."""
-        seed = self._rng.randrange(2**31)
+    def _seed_for_view(self, view) -> int:
+        return semilla_desde_vista(
+            self._seed_base, view, dominio="mataases-cerebro")
+
+    def decision_from_state(
+        self, state: MataasesDecisionState, *, seed: int | None = None
+    ) -> Decision:
+        """Decide con semilla pura del spot (A-186).
+
+        Sin vista de mesa, la semilla sale del estado completo: sigue
+        sin depender de llamadas anteriores.
+        """
+        if seed is None:
+            seed = mezclar_semilla(
+                self._seed_base, state, dominio="mataases-cerebro-estado")
         if self._version == 1:
             sims = self._simulations if self._simulations is not None else 20
             return decide_mataases(
@@ -1547,7 +1562,8 @@ class MataasesBrainPolicy:
 
         if view.num_active_opponents == 0:
             return TableDecision("check" if view.to_call == 0 else "call")
-        decision = self.decision_from_state(self.state_from_view(view))
+        decision = self.decision_from_state(
+            self.state_from_view(view), seed=self._seed_for_view(view))
         if decision.action == Action.FOLD:
             return TableDecision("fold")
         if decision.action == Action.CHECK:
@@ -1571,7 +1587,11 @@ class MataasesBrainPolicy:
 
     def wants_split(self, view) -> bool:
         """Voto de reparto (hook de la mesa): criterio v2 del perfil."""
-        return wants_split(view, policy=self._policy_v2)
+        return wants_split(
+            view, policy=self._policy_v2,
+            seed=semilla_decision(
+                self._seed_base, getattr(view, "hand_no", 0),
+                "voto", view.seat, 0, dominio="mataases-voto-cerebro"))
 
 
 def make_mataases_brain_policy(
