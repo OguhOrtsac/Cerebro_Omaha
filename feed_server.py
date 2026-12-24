@@ -2212,6 +2212,24 @@ def _reintento_tras_veto_firma(table_id, screen, advice,
         else None
     if seat is None:
         seat = firma_vetada[2]
+    # Corrección 2026-12-24 (puerta de suite de la caja,
+    # despliegue del paquete nº 2): el recálculo NO puede
+    # ser la vía que CREA la sesión de la mesa.
+    # ``_FEED.advice()`` crea la sesión si no existe (el hub
+    # la pide a ``_get_session``), y para una mesa declarada
+    # en el almacén pero sin sesión de tráfico eso fabrica
+    # la mano fantasma nº 1: desde ahí la foto «viva» de la
+    # mesa es la fantasma y todo consejo posterior se
+    # bloquea como rancio (los 3 fallos de
+    # TestFirmaVigenteAlEnviar en la suite de la caja; en el
+    # clon, con el almacén vacío, el defecto era invisible).
+    # Sin sesión del tráfico no hay estado vigente sobre el
+    # que recalcular: el veto se asienta, como antes del
+    # paquete. Mirar sin crear es ``_sesion_del_trafico`` —
+    # la misma corrección que ``_photo`` recibió el
+    # 2026-12-06.
+    if _sesion_del_trafico(int(table_id)) is None:
+        return False
     try:
         if seat is not None:
             fresco = _FEED.advice(int(table_id),

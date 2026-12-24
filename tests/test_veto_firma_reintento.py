@@ -28,10 +28,13 @@ motivo y no se insiste — sin estado válido no sale basura.
 """
 
 import io
+import os
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -39,6 +42,7 @@ sys.path.insert(0, str(ROOT / "app_local"))
 sys.path.insert(0, str(ROOT / "src"))
 
 import feed_server  # noqa: E402
+from plo6_engine.tables import TableStore  # noqa: E402
 
 GAMEID_1192 = "261223000000-15084276-0001192-1"
 GAMEID_1198 = "261223000000-15846506-0001198-1"
@@ -176,6 +180,27 @@ class _BaseVeto(unittest.TestCase):
             if isinstance(d, dict):
                 self._guardados[nombre] = dict(d)
                 d.clear()
+        # La sesión de tráfico de la mesa, sembrada
+        # (corrección 2026-12-24): las manos 1192/1198 son
+        # mesas VIVAS — el veto nace de un cálculo sobre un
+        # estado con tráfico, y la sesión existe por
+        # construcción. Desde la corrección del 2026-12-24 el
+        # reintento exige esa sesión (sin ella fabricaría la
+        # mano fantasma nº 1 al recalcular), así que el arnés
+        # siembra la sesión real que el escenario siempre
+        # tuvo, por la vía real (_get_session).
+        self._sesion_previa = feed_server._SESSIONS.get(
+            self.MESA)
+        tabla = {"id": self.MESA, "variant": "PLO5",
+                 "big_blind": 1.0,
+                 "seats": [
+                     {"seat": 1, "kind": "rival",
+                      "name": "Rival1", "stack_bb": 100.0},
+                     {"seat": 2, "kind": "yo",
+                      "name": "Heroe", "stack_bb": 100.0},
+                     {"seat": 3, "kind": "rival",
+                      "name": "Rival3", "stack_bb": 100.0}]}
+        feed_server._get_session(tabla)
         self._old = (feed_server._CC, feed_server._PANEL,
                      feed_server._FEED, feed_server._photo)
         self.bridge = FakeBridge()
@@ -190,6 +215,10 @@ class _BaseVeto(unittest.TestCase):
     def tearDown(self):
         (feed_server._CC, feed_server._PANEL,
          feed_server._FEED, feed_server._photo) = self._old
+        feed_server._reset_session(self.MESA)
+        if self._sesion_previa is not None:
+            feed_server._SESSIONS[self.MESA] = \
+                self._sesion_previa
         for nombre, valor in self._guardados.items():
             d = getattr(feed_server, nombre, None)
             if isinstance(d, dict):
@@ -313,6 +342,172 @@ class Test1198MontoCambia(_BaseVeto):
         _dev, decision = self.bridge.sent[1]
         self.assertEqual(decision["action"], "CALL")
         self.assertEqual(decision["amount"], 343.0)
+
+
+# =====================================================================
+# Regresión 2026-12-24: el reintento NO crea la sesión
+# (la mano fantasma de la puerta de suite de la caja)
+# =====================================================================
+#
+# La suite del clon no vio el defecto porque su almacén de
+# mesas está vacío: ahí ``_FEED.advice(mesa)`` muere antes
+# («la mesa no existe») y no crea nada. En la caja la mesa
+# SÍ está declarada en el almacén, y el recálculo del
+# reintento creaba su sesión — la mano fantasma nº 1 — y
+# desde ahí todo consejo vigente de esa mesa se bloqueaba
+# como rancio (los 3 fallos de
+# test_huecos_ronda2.TestFirmaVigenteAlEnviar en la puerta
+# de suite del despliegue, 999 tests, 2026-12-24).
+#
+# Esta prueba reproduce el escenario de la caja TAL CUAL:
+# almacén sembrado con la mesa declarada, el hub REAL de
+# feed_server (nada de _FeedGuion: el que crea la sesión es
+# el advice() de verdad) y NINGUNA sesión de tráfico. Sin
+# la guarda del 2026-12-24 en _reintento_tras_veto_firma,
+# esta prueba FALLA dos veces: el reintento deja la sesión
+# creada y el consejo fresco no sale.
+
+def _sembrar_almacen(path):
+    """Mesas 1/2/3 declaradas como en la caja (asiento 1
+    «yo», 2/3/5 rivales, 4 y 6 vacíos) — la mesa 2 del
+    escenario existe en el almacén sin haberse jugado."""
+    store = TableStore(str(path))
+    try:
+        for n in (1, 2, 3):
+            store.create_table(f"Mesa {n}", "PLO5",
+                               big_blind=1.0)
+            store.seat_player(n, 1, "yo", "Hero")
+            store.seat_player(n, 2, "rival", "Rival2")
+            store.seat_player(n, 3, "rival", "Rival3")
+            store.seat_player(n, 5, "rival", "Rival5")
+    finally:
+        store.close()
+
+
+def _foto_caja(to_call, *, acciones, pot, hand_number=9):
+    """La foto de la mano 9 del escenario (espejo de la de
+    test_huecos_ronda2): héroe en el asiento 4."""
+    seats = []
+    for s in (1, 2, 3, 4):
+        seats.append({
+            "seat": s, "folded": False,
+            "to_call": to_call if s == 4 else 0.0,
+            "street_bet": 0.0, "stack": 100.0,
+        })
+    return {"hand": {
+        "hand_number": hand_number, "hand_active": True,
+        "street": "preflop", "pot_total": pot,
+        "current_bet": to_call, "boards": [],
+        "action_log": [{"seat": 2}] * acciones,
+        "seats": seats,
+    }}
+
+
+class TestReintentoSinSesionNoFabricaFantasma(
+        unittest.TestCase):
+    """Mesa declarada en el almacén SIN sesión de tráfico:
+    un veto de firma no puede dejar plantada la fantasma, y
+    el consejo fresco y vigente que viene detrás SÍ sale."""
+
+    NOMBRES = ("_CONSEJOS_ENVIADOS",
+               "_ULTIMO_CONSEJO_PANTALLA", "_FOTO_ENVIO",
+               "_RESYNC_PENDIENTE", "_ULTIMO_CONSEJO",
+               "_TURNOS_ENVIADOS", "_REEMISIONES_TURNO",
+               "_REINTENTOS_FIRMA")
+    MESA = 2
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self._tmp.name) / "tables.sqlite"
+        _sembrar_almacen(self.db_path)
+        self._env = mock.patch.dict(
+            os.environ,
+            {"PLO6_TABLES_DB": str(self.db_path)})
+        self._env.start()
+        self._guardados = {}
+        for nombre in self.NOMBRES:
+            d = getattr(feed_server, nombre, None)
+            if isinstance(d, dict):
+                self._guardados[nombre] = dict(d)
+                d.clear()
+        self._en_curso_guardado = set(
+            feed_server._ENVIOS_EN_CURSO)
+        feed_server._ENVIOS_EN_CURSO.clear()
+        self._sesion_previa = feed_server._SESSIONS.get(
+            self.MESA)
+        feed_server._reset_session(self.MESA)
+        self._old = (feed_server._CC, feed_server._PANEL)
+        self.bridge = FakeBridge()
+        feed_server._CC = self.bridge
+        feed_server._PANEL = FakePanel(
+            {(2, "A"): "jugador1"})
+        # _FEED y _photo quedan LOS REALES a propósito: el
+        # advice() de verdad es el que creaba la sesión.
+
+    def tearDown(self):
+        (feed_server._CC, feed_server._PANEL) = self._old
+        feed_server._reset_session(self.MESA)
+        if self._sesion_previa is not None:
+            feed_server._SESSIONS[self.MESA] = \
+                self._sesion_previa
+        feed_server._ENVIOS_EN_CURSO.clear()
+        feed_server._ENVIOS_EN_CURSO.update(
+            self._en_curso_guardado)
+        for nombre, valor in self._guardados.items():
+            d = getattr(feed_server, nombre, None)
+            if isinstance(d, dict):
+                d.clear()
+                d.update(valor)
+        self._env.stop()
+        self._tmp.cleanup()
+
+    def test_veto_sin_sesion_no_crea_fantasma(self):
+        # Precondición del escenario: la mesa 2 existe en el
+        # almacén sembrado y NO tiene sesión del tráfico.
+        self.assertIsNone(
+            feed_server._sesion_del_trafico(self.MESA))
+        # El consejo viejo (igualar costaba 14) se veta: al
+        # enviar, igualar ya cuesta 49 — el veto de firma de
+        # siempre, que dispara el reintento.
+        advice_viejo = {"available": True, "seat": 4,
+                        "street": "preflop",
+                        "decision": {"action": "CALL",
+                                     "amount": 14.0}}
+        foto_previa = _foto_caja(14.0, acciones=3, pot=28.0)
+        firma_vieja = feed_server._firma_consejo(
+            advice_viejo, foto_previa)
+        foto_vigente = _foto_caja(49.0, acciones=4, pot=63.0)
+        feed_server._anotar_foto_envio(self.MESA,
+                                       foto_vigente)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            feed_server._cc_send_advice(
+                self.MESA, "A", advice_viejo,
+                firma=firma_vieja)
+        self.assertEqual(self.bridge.sent, [])
+        self.assertIn("el estado cambió", buf.getvalue())
+        # LA REGRESIÓN: el reintento tras el veto NO creó la
+        # sesión de la mesa. Sin la guarda, _FEED.advice()
+        # la fabricaba aquí (mano fantasma nº 1).
+        self.assertIsNone(
+            feed_server._sesion_del_trafico(self.MESA))
+        self.assertNotIn(self.MESA, feed_server._SESSIONS)
+        # Y el consejo fresco, calculado sobre el estado
+        # vigente, SALE con su monto exacto — sin la guarda,
+        # la fantasma lo bloqueaba como «consejo rancio»
+        # (su mano 1 contra la mano 9 del consejo).
+        advice_fresco = {"available": True, "seat": 4,
+                         "street": "preflop",
+                         "decision": {"action": "CALL",
+                                      "amount": 49.0}}
+        firma_fresca = feed_server._firma_consejo(
+            advice_fresco, foto_vigente)
+        feed_server._cc_send_advice(
+            self.MESA, "A", advice_fresco, firma=firma_fresca)
+        self.assertEqual(len(self.bridge.sent), 1,
+                         self.bridge.sent)
+        self.assertEqual(
+            float(self.bridge.sent[0][1].get("amount")), 49.0)
 
 
 if __name__ == "__main__":
