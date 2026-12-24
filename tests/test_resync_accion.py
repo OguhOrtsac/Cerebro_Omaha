@@ -271,11 +271,23 @@ class TestResyncAccion(unittest.TestCase):
         estado desfasado) y un call se rechazó con MONTO_NO_COINCIDE
         (el cerebro esperaba 110.00). Aquí se reproduce el mecanismo
         con números legales pot-limit: la apuesta es 16 (el máximo
-        sobre el bote de 16) y el call añade 10 (no 16) — la apuesta
-        vigente del cerebro está desfasada. Antes: el call se
-        rechazaba y la mano se quedaba atrás. Después: la apuesta
-        vigente se resincroniza (calle + 10) y el call se aplica; la
-        mano sigue y el héroe recibe consejo.
+        sobre el bote de 16) y el call añade 10 (no 16).
+
+        ACTUALIZACIÓN 2026-12-24 (mano 1428): la lectura de este
+        escenario cambió. El call MENOR que el por-igualar ya NO se
+        interpreta como «la apuesta vigente está desfasada» bajando
+        el nivel a calle + 10: por el contrato (enchufe §5.6), un
+        call menor es un all-in corto — el asiento puso todo su
+        resto — y lo desfasado es su STACK, no el nivel. Bajar el
+        nivel aquí fue exactamente el defecto que en la 1428 mató
+        una resubida legal de 404 (ver
+        tests/test_validador_allin_corto_1428.py). El caso vivo de
+        mesa 7 según el comentario del propio resync fue una subida
+        PERDIDA (el call debía ser 110: dirección MAYOR, que sube
+        el nivel y se conserva; cubierta por el test (e) del
+        archivo nuevo). Ahora: el call se aplica como all-in corto
+        (el stack del asiento 3 se corrige a 10 y cobra 10), el
+        nivel queda en 16, la mano sigue y el héroe recibe consejo.
         """
         self._snapshot({})
         self._aplicar(self._ev(type="hand_start", hand_id="h-m7",
@@ -320,8 +332,14 @@ class TestResyncAccion(unittest.TestCase):
                         % (payload,))
         snap = self._feed._get_session(
             self._feed._get_table(self.table_id)).snapshot()
-        # La apuesta vigente se resincronizó a calle(0) + 10.
-        self.assertEqual(snap["current_bet"], 10.0, snap)
+        # Corrección 2026-12-24 (mano 1428): el nivel NO baja a
+        # calle(0) + 10; queda en 16. El asiento 3 quedó all-in:
+        # su stack se corrigió a su resto real (10) y el call lo
+        # cobró entero.
+        self.assertEqual(snap["current_bet"], 16.0, snap)
+        asiento3 = next(s for s in snap["seats"] if s["seat"] == 3)
+        self.assertEqual(asiento3["street_bet"], 10.0, asiento3)
+        self.assertEqual(asiento3["stack"], 0.0, asiento3)
         # El asiento 6 foldea y el héroe recibe consejo (la mano
         # sigue, no se quedó atrás).
         self._aplicar(self._ev(type="action", seat=6, action="fold"))

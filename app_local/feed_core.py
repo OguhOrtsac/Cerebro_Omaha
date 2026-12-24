@@ -4892,9 +4892,21 @@ class FeedHub:
                         and float(event.get("amount")) > 0:
                     turno_antes = session.turn_seat
                     resync = True
-                    session.current_bet = _money(
+                    # Misma invariante que la corrección de la
+                    # mano 1428 (2026-12-24): el nivel de la calle
+                    # nunca baja dentro de la calle. Aquí la
+                    # dirección es MAYOR por precondición de la
+                    # rama (se entra solo si el por-igualar del
+                    # asiento es <= 0, o sea nivel <= su apuesta de
+                    # calle, y el amount es positivo: calle +
+                    # amount siempre supera el nivel); la guarda
+                    # lo deja explícito y a prueba de cambios en
+                    # la precondición.
+                    _nivel_call = _money(
                         snap_seat["street_bet"]
                         + float(event.get("amount")))
+                    if _nivel_call > session.current_bet:
+                        session.current_bet = _nivel_call
                     session.set_turn(seat)
                     feed.note("turno_resincronizado",
                               {"seat": seat, "action": action,
@@ -5005,22 +5017,53 @@ class FeedHub:
                             "MONTO_INVALIDO",
                             f"«amount» de call debe ser número; llegó {amount!r}.")
                     if _money(amount) != _money(limits["call_amount"]):
-                        # Resincronización de la apuesta (vivo
-                        # 2026-12-03, mesa 7: el call debía ser
-                        # 110.00 y el cerebro esperaba otro monto —
-                        # la apuesta vigente está desfasada porque se
-                        # perdió una subida). El evento trae lo que
-                        # el asiento AÑADE para igualar; la apuesta
-                        # vigente real es su apuesta de calle más
-                        # eso. Se fija y se sigue.
+                        # Resincronización del call, POR DIRECCIÓN
+                        # (corrección 2026-12-24, mano 1428). El
+                        # contrato (enchufe §5.6): en «call», amount
+                        # es lo que el asiento añade para igualar O
+                        # todo su resto si es all-in. Según la
+                        # dirección de la diferencia, la variable
+                        # desfasada es DISTINTA:
+                        #
+                        # - amount MAYOR que el por-igualar (vivo
+                        #   2026-12-03, mesa 7: se perdió una subida):
+                        #   el call prueba un nivel mayor que el del
+                        #   cerebro; la apuesta vigente real es su
+                        #   apuesta de calle más eso. Se sube el
+                        #   nivel y se repone el stack si hace falta.
+                        #   Esta dirección SOLO puede subir el nivel
+                        #   (calle + amount > calle + por-igualar =
+                        #   nivel vigente).
+                        #
+                        # - amount MENOR que el por-igualar (vivo
+                        #   2026-12-24, mesa 32, mano 1428): es un
+                        #   all-in corto / call parcial — el asiento
+                        #   puso todo su resto, que era menos de lo
+                        #   que el cerebro le atribuía (su stack
+                        #   estaba desfasado AL ALZA). El nivel de
+                        #   la calle NO se toca — bajarlo aquí
+                        #   destruyó el spot de la 1428: el héroe
+                        #   apostó 97, el HJ igualó corto 16, el
+                        #   resync viejo pisó el nivel a 16 y la
+                        #   resubida legal del CO a 404 (el máximo
+                        #   pot-limit exacto) se rechazó
+                        #   SUBIDA_ILEGAL con «máximo 242». Lo que
+                        #   se corrige es el STACK del asiento: pasa
+                        #   a ser exactamente el monto puesto (queda
+                        #   all-in) y el call cobra eso. El nivel de
+                        #   una calle NUNCA baja dentro de la calle.
                         resync = True
-                        session.current_bet = _money(
-                            snap_seat["street_bet"] + float(amount))
-                        # El stack también puede estar desfasado (el
-                        # asiento iguala más de lo que el cerebro le
-                        # da): se repone lo justo para este call.
-                        session.resync_stack(
-                            seat, float(amount))
+                        if _money(amount) > _money(limits["to_call"]):
+                            session.current_bet = _money(
+                                snap_seat["street_bet"]
+                                + float(amount))
+                            # El stack también puede estar desfasado
+                            # (el asiento iguala más de lo que el
+                            # cerebro le da): se repone lo justo.
+                            session.resync_stack(
+                                seat, float(amount))
+                        elif _money(amount) > 0:
+                            session.set_stack(seat, float(amount))
                         limits = session.legal_limits(seat)
                         if _money(amount) != _money(
                                 limits["call_amount"]):
