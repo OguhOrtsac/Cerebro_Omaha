@@ -348,9 +348,24 @@ class TestRaiseRivalAllIn(unittest.TestCase):
         self._aplicar(self._ev(type="action", seat=1, action="call",
                                amount=10.0))
         # Flop 7s 4c Qc: SB bet 56, héroe raise a 182, MP fold,
-        # BTN (asiento 5) CALL 168 (llega a 182), SB call 134
-        # (all-in), héroe call 8, BTN call 8 más (llega a 190,
-        # le quedan 274 fichas).
+        # BTN (asiento 5) CALL 182 (iguala la subida), SB call 134
+        # (all-in: su total llega a 190, por encima del nivel, y la
+        # resincronización por dirección MAYOR reconstruye el nivel
+        # en 190), héroe call 8, BTN call 8 (llega a 190, le quedan
+        # 260 fichas).
+        #
+        # CORRECCIÓN 2026-12-24 (mano 1428): este test traía el
+        # call del asiento 5 con amount=168 — la resta 182 − 14 de
+        # su preflop, es decir, aritmética de total de MANO. Por el
+        # contrato (enchufe §5.6) el amount de un call es lo que el
+        # asiento AÑADE en la calle: igualar la subida de 182 son
+        # 182. El 168 solo «funcionaba» porque la resincronización
+        # vieja bajaba el nivel a 168 (y luego a 176), el defecto
+        # de la mano 1428; con la corrección, un call de 168 contra
+        # 182 por igualar se lee como all-in corto y el asiento
+        # quedaba en 0, contra la premisa del test (sigue vivo con
+        # fichas). Se corrige el dato al contrato (182) y el stack
+        # esperado: 464 − 14 − 182 − 8 = 260.
         self._aplicar(self._ev(type="board", street="flop",
                                cards=["7s", "4c", "Qc"]))
         self._aplicar(self._ev(type="action", seat=6, action="bet",
@@ -359,7 +374,7 @@ class TestRaiseRivalAllIn(unittest.TestCase):
                                amount=182.0))
         self._aplicar(self._ev(type="action", seat=3, action="fold"))
         self._aplicar(self._ev(type="action", seat=5, action="call",
-                               amount=168.0))
+                               amount=182.0))
         self._aplicar(self._ev(type="action", seat=6, action="call",
                                amount=134.0))
         self._aplicar(self._ev(type="action", seat=1, action="call",
@@ -370,7 +385,7 @@ class TestRaiseRivalAllIn(unittest.TestCase):
         pitbull = next(s for s in snap["seats"] if s["seat"] == 6)
         asiento5 = next(s for s in snap["seats"] if s["seat"] == 5)
         self.assertEqual(pitbull["stack"], 0.0, snap)
-        self.assertEqual(asiento5["stack"], 274.0, snap)
+        self.assertEqual(asiento5["stack"], 260.0, snap)
         # Turn 2c: el héroe actúa primero; el asiento 5, vivo y con
         # fichas, actúa después de él. El raise SÍ se permite.
         p = self._aplicar(self._ev(type="board", street="turn",
