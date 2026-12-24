@@ -2843,7 +2843,37 @@ class TestIngestaServidor(unittest.TestCase):
                 {"seatid": 0, "call_need_chips": 0,
                  "min_chipin": 0, "max_chipin": 500}),
         ]
-        for registro in secuencia:
+        # Marcha del héroe fijada a mano (2026-12-23): esta
+        # batería nació con el default solo = BASE_C1 y el
+        # pedido determinista de 28.0 es el del cerebro C1. El
+        # default cambió por orden del Ingeniero el 2026-12-23
+        # (solo = SUELTO, cuyo pedido en este spot es 43.68) y
+        # eso no debe mover lo que aquí se mide: el RECORTE al
+        # tope efectivo, no la elección del cerebro. Se
+        # alimenta el preflop, se amarra la asignación del
+        # panel a BASE_C1 (la sincronización de marchas la
+        # empuja al selector en los eventos siguientes) y se
+        # alimenta el resto de la secuencia.
+        corte = next(i for i, r in enumerate(secuencia)
+                     if r["Pid"] == "s-flop")
+        for registro in secuencia[:corte]:
+            feed_server._cc_ingest_packet(
+                "jugador1", paquete_cspacket(registro))
+        mesa_id = int(feed_server._CC_TRANSLATORS[
+            "jugador1"].table)
+        fila = next(a for a in self._panel.assignments(mesa_id)
+                    if a["letra"] == "A")
+        self._panel.assign(mesa_id, fila["user_id"], "A",
+                           "BASE_C1", variant="PLO5",
+                           dispositivo=fila["dispositivo"])
+        # En este arnés el consejo CC se resuelve por el
+        # GearStore propio del FeedHub instalado como _FEED
+        # (en producción es el mismo almacén que alimenta la
+        # sincronización del panel): se amarra también ahí
+        # el asiento del héroe (1).
+        self._feed._gear_store.set_selection(mesa_id, 1,
+                                             "BASE_C1")
+        for registro in secuencia[corte:]:
             feed_server._cc_ingest_packet(
                 "jugador1", paquete_cspacket(registro))
         translator = feed_server._CC_TRANSLATORS["jugador1"]

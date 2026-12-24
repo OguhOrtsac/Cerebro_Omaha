@@ -11,7 +11,7 @@ real, sin red):
 - Punto 6: las letras van de la A a la Z — cuatro pantallas
   del equipo en la misma mesa reciben A, B, C y D.
 - Punto 9: el modelo automático es el default POR
-  COMPOSICIÓN medido: solo BASE_C1, pareja SUELTO, trío BASE.
+  COMPOSICIÓN: solo SUELTO, pareja SUELTO, trío SUELTO.
 - Punto 8: el cambio de modelo desde la vista en vivo queda
   pendiente y entra EN LA SIGUIENTE MANO (la mano en curso
   sigue con el modelo viejo); el rival recibe nombre
@@ -434,18 +434,18 @@ class PanelCambiosTest(unittest.TestCase):
         mesa_id = self._crear_mesa("Mesa compo")
         a = self._panel.auto_assign(
             self.user_ids["jugador1"], mesa_id, variant="PLO5")
-        self.assertEqual(a["modelo"], "BASE_C1")  # solo
+        self.assertEqual(a["modelo"], "SUELTO")  # solo
         b = self._panel.auto_assign(
             self.user_ids["jugador2"], mesa_id, variant="PLO5")
         self.assertEqual(b["modelo"], "SUELTO")  # pareja
-        # Al sentarse el segundo, el primero NO cambia a mitad
-        # de mano: queda PENDIENTE la marcha de pareja y entra
-        # en la siguiente mano (el re-estampado va por
-        # modelo_pendiente, no por UPDATE directo).
+        # Al sentarse el segundo NO hay nada que re-estampar:
+        # desde el 2026-12-23 el default de solo y el de pareja
+        # son el mismo (SUELTO, su orden), así que el primero
+        # ya traía el modelo de pareja y no nace pendiente.
         a2 = self._panel.assignment_for_user_on(
             self.user_ids["jugador1"], mesa_id)
-        self.assertEqual(a2["modelo"], "BASE_C1")
-        self.assertEqual(a2["modelo_pendiente"], "SUELTO")
+        self.assertEqual(a2["modelo"], "SUELTO")
+        self.assertIsNone(a2["modelo_pendiente"])
         self._panel.apply_pending_models(mesa_id, "mano-otra")
         a2 = self._panel.assignment_for_user_on(
             self.user_ids["jugador1"], mesa_id)
@@ -453,28 +453,32 @@ class PanelCambiosTest(unittest.TestCase):
         self.assertIsNone(a2["modelo_pendiente"])
         c = self._panel.auto_assign(
             self.user_ids["jugador3"], mesa_id, variant="PLO5")
-        self.assertEqual(c["modelo"], "BASE")  # trío
-        # Los dos primeros quedan pendientes de BASE; el
-        # tercero ya nació con BASE y no trae pendiente.
+        self.assertEqual(c["modelo"], "SUELTO")  # trío
+        # Nadie queda pendiente: los tres tamaños comparten
+        # default (SUELTO) y cada quien nació ya con él.
         por_letra = {a["letra"]: a
                      for a in self._panel.assignments(mesa_id)}
-        self.assertEqual(por_letra["A"]["modelo_pendiente"],
-                         "BASE")
-        self.assertEqual(por_letra["B"]["modelo_pendiente"],
-                         "BASE")
+        self.assertIsNone(por_letra["A"]["modelo_pendiente"])
+        self.assertIsNone(por_letra["B"]["modelo_pendiente"])
         self.assertIsNone(por_letra["C"]["modelo_pendiente"])
         self._panel.apply_pending_models(mesa_id, "mano-otra")
         for a in self._panel.assignments(mesa_id):
-            self.assertEqual(a["modelo"], "BASE")
+            self.assertEqual(a["modelo"], "SUELTO")
             self.assertIsNone(a["modelo_pendiente"])
         # Hold'em no tiene composición medida: su neutro.
+        # Neutro Hold'em = AGRESIVO (2026-12-23): decisión
+        # expresa del Ingeniero de las 16:07 — para mesas
+        # Hold'em sin asignación manda AGRESIVO; el default
+        # del panel se alineó a la traducción por marcha
+        # (SUELTO -> AGRESIVO). Antes el neutro era
+        # EQUILIBRADO.
         mesa_h = self._crear_mesa("Mesa holdem", variant="HOLDEM")
         h1 = self._panel.auto_assign(
             self.user_ids["jugador1"], mesa_h, variant="HOLDEM")
         h2 = self._panel.auto_assign(
             self.user_ids["jugador2"], mesa_h, variant="HOLDEM")
-        self.assertEqual(h1["modelo"], "EQUILIBRADO")
-        self.assertEqual(h2["modelo"], "EQUILIBRADO")
+        self.assertEqual(h1["modelo"], "AGRESIVO")
+        self.assertEqual(h2["modelo"], "AGRESIVO")
         # Lo manual NO lo mueve la composición.
         self._panel.assign(mesa_id, self.user_ids["jugador1"],
                            "A", "MUY_SUELTO", variant="PLO5")
@@ -490,25 +494,26 @@ class PanelCambiosTest(unittest.TestCase):
         a = self._panel.auto_assign(
             self.user_ids["jugador1"], mesa_id, variant="PLO5",
             mano_actual="mano-1")
-        self.assertEqual(a["modelo"], "BASE_C1")  # solo
+        self.assertEqual(a["modelo"], "SUELTO")  # solo
         b = self._panel.auto_assign(
             self.user_ids["jugador2"], mesa_id, variant="PLO5",
             mano_actual="mano-1")
         self.assertEqual(b["modelo"], "SUELTO")  # pareja
-        # El re-estampado quedó pendiente con la mano 1 como
-        # referencia: en la MISMA mano no entra.
+        # Con los tres defaults en SUELTO (2026-12-23) la
+        # composición ya no genera pendiente: el primero nació
+        # con el modelo que también es el de pareja, en la
+        # mano 1 y en la 2 su asignación queda intacta.
         a2 = self._panel.assignment_for_user_on(
             self.user_ids["jugador1"], mesa_id)
-        self.assertEqual(a2["modelo"], "BASE_C1")
-        self.assertEqual(a2["modelo_pendiente"], "SUELTO")
-        self.assertEqual(a2["modelo_pendiente_mano"], "mano-1")
-        self._panel.apply_pending_models(mesa_id, "mano-1")
-        a2 = self._panel.assignment_for_user_on(
-            self.user_ids["jugador1"], mesa_id)
-        self.assertEqual(a2["modelo"], "BASE_C1")
-        self.assertEqual(a2["modelo_pendiente"], "SUELTO")
-        # En la mano 2 sí entra.
-        self._panel.apply_pending_models(mesa_id, "mano-2")
+        self.assertEqual(a2["modelo"], "SUELTO")
+        self.assertIsNone(a2["modelo_pendiente"])
+        self.assertIsNone(a2["modelo_pendiente_mano"])
+        self.assertEqual(
+            self._panel.apply_pending_models(mesa_id, "mano-1"),
+            [])
+        self.assertEqual(
+            self._panel.apply_pending_models(mesa_id, "mano-2"),
+            [])
         a2 = self._panel.assignment_for_user_on(
             self.user_ids["jugador1"], mesa_id)
         self.assertEqual(a2["modelo"], "SUELTO")
@@ -530,29 +535,26 @@ class PanelCambiosTest(unittest.TestCase):
 
     def test_modelo_en_vivo_entra_en_la_siguiente_mano(self):
         mesa_id = self._alimentar_pareja()
-        # La pareja se formó A MITAD de la mano 1, así que el
-        # default medido (SUELTO) quedó PENDIENTE: el modelo
-        # vigente sigue siendo el de solo (BASE_C1) y entra
-        # en la siguiente mano (el re-estampado por
-        # composición va por modelo_pendiente).
+        # La pareja se formó A MITAD de la mano 1: el modelo
+        # vigente ya es SUELTO (desde el 2026-12-23 el default
+        # de solo y el de pareja son el mismo) y NO hay
+        # pendiente de composición que aplicar.
         status, vivo = self._get_admin(
             f"/panel/api/admin/mesa-en-vivo?table={mesa_id}")
         self.assertEqual(status, 200, vivo)
         por_asiento = {j["seat"]: j for j in vivo["jugadores"]}
-        self.assertEqual(por_asiento[1]["modelo"], "BASE_C1")
+        self.assertEqual(por_asiento[1]["modelo"], "SUELTO")
         self.assertEqual(por_asiento[1]["letra"], "A")
-        self.assertEqual(por_asiento[1]["modelo_pendiente"],
-                         "SUELTO")
+        self.assertIsNone(por_asiento[1]["modelo_pendiente"])
         # El admin pide el cambio A MITAD de la mano 1: su
-        # palabra pisa el pendiente de composición (SUELTO)
-        # y queda MUY_SUELTO pendiente para la mano 2.
+        # palabra deja MUY_SUELTO pendiente para la mano 2.
         status, payload = self._call(
             "_panel_post", "/panel/api/admin/modelo-en-vivo",
             {"table": mesa_id, "letra": "A",
              "modelo": "MUY_SUELTO"}, admin=True)
         self.assertEqual(status, 200, payload)
         self.assertEqual(payload["asignacion"]["modelo"],
-                         "BASE_C1")
+                         "SUELTO")
         self.assertEqual(
             payload["asignacion"]["modelo_pendiente"],
             "MUY_SUELTO")
@@ -568,7 +570,7 @@ class PanelCambiosTest(unittest.TestCase):
         self.assertEqual(status, 200, payload)
         self.assertTrue(payload.get("applied"), payload)
         a = self._panel.assignment_for_letter(mesa_id, "A")
-        self.assertEqual(a["modelo"], "BASE_C1")
+        self.assertEqual(a["modelo"], "SUELTO")
         self.assertEqual(a["modelo_pendiente"], "MUY_SUELTO")
         # La mano 1 se cierra (hand_end de la pantalla A):
         # el ayudante, invocado con ese evento, tampoco
@@ -581,7 +583,7 @@ class PanelCambiosTest(unittest.TestCase):
         status, payload = self._post(ev_fin, "jugador1")
         self.assertEqual(status, 200, payload)
         a = self._panel.assignment_for_letter(mesa_id, "A")
-        self.assertEqual(a["modelo"], "BASE_C1")
+        self.assertEqual(a["modelo"], "SUELTO")
         self.assertEqual(a["modelo_pendiente"], "MUY_SUELTO")
         # La mano 2 abre con su hand_start: el ayudante (la
         # línea que el feed invocará al llegar el evento)
@@ -758,11 +760,11 @@ class PanelCambiosTest(unittest.TestCase):
         por_config = {c["config"]: c
                       for c in cuerpo["composiciones"]}
         self.assertEqual(por_config["solo"]["default_modelo"],
-                         "BASE_C1")
+                         "SUELTO")
         self.assertEqual(por_config["pareja"]["default_modelo"],
                          "SUELTO")
         self.assertEqual(por_config["trio"]["default_modelo"],
-                         "BASE")
+                         "SUELTO")
         suelto = [m for m in por_config["pareja"]["medidas"]
                   if m["modelo"] == "SUELTO"][0]
         self.assertEqual(suelto["delta_bb100"], 46.4)

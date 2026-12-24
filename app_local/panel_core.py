@@ -198,9 +198,15 @@ def model_for_gear(variant, gear_id) -> str | None:
 #: de orden de conexión): el neutro de cada variante. El
 #: administrador puede cambiarlo en cualquier momento, y al
 #: hacerlo la asignación pasa a ser manual (manda él).
-DEFAULT_MODEL_BY_VARIANT = {"PLO5": "BASE", "PLO6": "BASE",
-                            "PLO5_DB": "BASE", "PLO6_DB": "BASE",
-                            "HOLDEM": "EQUILIBRADO",
+#: HOLDEM = AGRESIVO desde el 2026-12-23 (decisión expresa
+#: del Ingeniero): en una mesa Hold'em SIN asignación manda
+#: AGRESIVO, y esta vía del panel queda alineada con la
+#: traducción por marcha (HOLDEM_GEAR_TO_MODEL[SUELTO] =
+#: AGRESIVO); antes el panel decía EQUILIBRADO y las dos
+#: rutas quedaban en desacuerdo.
+DEFAULT_MODEL_BY_VARIANT = {"PLO5": "SUELTO", "PLO6": "SUELTO",
+                            "PLO5_DB": "SUELTO", "PLO6_DB": "SUELTO",
+                            "HOLDEM": "AGRESIVO",
                             "MATA_ASES": "V3"}
 
 
@@ -215,14 +221,22 @@ def default_model_for_variant(variant) -> str | None:
 #: automático ya no es el neutro fijo: es el MEDIDO para esa
 #: composición en las mesas bomba de doble board (los
 #: defaults firmados de ``gear_core``, ``gear_defaults.json``
-#: v2, provisional=false): solo = BASE_C1 (decisión suya del
-#: 2026-11-10), pareja = SUELTO (+46.40 ± 13.70 bb/100,
-#: z +3.39, firmado) y trío = BASE (ninguna marcha ni mezcla
-#: lo superó). Solo Omaha tiene medición por composición;
+#: v2, provisional=false): solo = SUELTO, pareja = SUELTO
+#: (+46.40 ± 13.70 bb/100, z +3.39, firmado) y trío = SUELTO.
+#: Historia: hasta el 2026-12-22 el solo era BASE_C1 (su
+#: decisión del 2026-11-10) y el trío era BASE (ninguna marcha
+#: ni mezcla lo superó en bomba); el 2026-12-23 ordenó primero
+#: que los defaults queden con el paquete adoptado (freno
+#: Omaha y α/β de Cerebro 2) y precisó el mismo día que los
+#: perfiles mejorados asignados deben ser SUELTO o MUY_SUELTO,
+#: NO BASE — se usa SUELTO en los tres tamaños porque
+#: MUY_SUELTO no trae el freno del paquete adoptado. BASE_C1
+#: salió de los defaults, aunque sigue seleccionable a mano.
+#: Solo Omaha tiene medición por composición;
 #: Hold'em y Mata Ases devuelven None (su neutro de siempre)
 #: y en el panel se enseñan como «sin medir», jamás con un
 #: número inventado.
-COMPOSITION_MODEL_BY_SIZE = {1: "BASE_C1", 2: "SUELTO"}
+COMPOSITION_MODEL_BY_SIZE = {1: "SUELTO", 2: "SUELTO"}
 
 
 def composition_default_model(variant, team_size) -> str | None:
@@ -241,7 +255,7 @@ def composition_default_model(variant, team_size) -> str | None:
         return COMPOSITION_MODEL_BY_SIZE[1]
     if n == 2:
         return COMPOSITION_MODEL_BY_SIZE[2]
-    return "BASE"
+    return "SUELTO"
 
 
 # ------------------------------------------------------------------

@@ -254,6 +254,13 @@ class TestCacheConsejo4a(Base):
 
     def test_cambio_de_marcha_si_recalcula(self):
         hub, tid = self.mesa_y_hub()
+        # Punto de partida fijado a mano (2026-12-23): el
+        # cambio de marcha que se mide es BASE_C1 -> SUELTO.
+        # El default solo cambió a SUELTO por orden del
+        # Ingeniero el 2026-12-23; sin amarrar el arranque en
+        # BASE_C1, el «cambio» sería a la misma marcha que ya
+        # trae el asiento y no habría nada que recalcular.
+        self.gears.set_selection(tid, 2, "BASE_C1")
         self.hasta_turno_del_heroe(hub, tid)
         contador = ContadorSims().instalar()
         try:

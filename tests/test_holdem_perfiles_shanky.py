@@ -525,6 +525,15 @@ class TestEnchufeShanky(unittest.TestCase):
         ex = adv["decision"]["explanation"]
         self.assertEqual(ex["tournament"]["puerta_icm"], "omitida")
 
+    # RESUELTO (2026-12-23, decisión expresa del Ingeniero):
+    # en una mesa Hold'em SIN asignación manda AGRESIVO.
+    # Este test quedó marcado como fallo deliberado en la
+    # limpieza de defaults porque las dos rutas estaban en
+    # desacuerdo: la traducción por marcha ya daba AGRESIVO
+    # (HOLDEM_GEAR_TO_MODEL[SUELTO]) y el default del panel
+    # decía EQUILIBRADO (DEFAULT_MODEL_BY_VARIANT). Con su
+    # decisión, el panel quedó alineado a AGRESIVO y ambas
+    # rutas coinciden; la aserción espera AGRESIVO.
     def test_sin_modelo_shanky_manda_la_ruta_de_siempre(self):
         host = self.host
         tid = host.make_table()
@@ -533,7 +542,7 @@ class TestEnchufeShanky(unittest.TestCase):
         pl = abre_mano(d)
         adv = pl["advice"]
         self.assertTrue(adv["available"], adv)
-        self.assertEqual(adv["holdem_profile"], "EQUILIBRADO")
+        self.assertEqual(adv["holdem_profile"], "AGRESIVO")
         ex = adv["decision"]["explanation"]
         self.assertEqual(ex["variant"], "Texas Hold'em")
         self.assertNotEqual(ex.get("engine"), "shanky_ppl")

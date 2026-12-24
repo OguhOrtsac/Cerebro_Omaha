@@ -315,10 +315,20 @@ class FrenoTorneoFeedCase(unittest.TestCase):
         finally:
             store.close()
         tid = int(mesa["id"])
+        gears = GearStore(config_path=None)
+        # Marcha del héroe fijada a mano (2026-12-23): la
+        # batería arma el freno sobre el perfil EQUILIBRADO
+        # (armar_freno) y a ese perfil solo se llega por la
+        # ruta C1 (marcha BASE_C1). La batería nació con el
+        # default solo = BASE_C1; el default cambió por orden
+        # del Ingeniero el 2026-12-23 (solo = SUELTO, que en
+        # Hold'em se traduce a AGRESIVO) y sin amarrar el
+        # asiento 2 el consejo saldría del perfil equivocado.
+        gears.set_selection(tid, 2, "BASE_C1")
         hub = FeedHub(
             advice_sims=50, config_path=None, log_path=None,
             hand_recorder=None,
-            gear_store=GearStore(config_path=None),
+            gear_store=gears,
             **_callbacks(self.tables_path, self._sessions))
         hub.set_mode(tid, "externa")
         return tid, hub

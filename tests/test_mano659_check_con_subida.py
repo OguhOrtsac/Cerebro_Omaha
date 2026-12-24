@@ -161,6 +161,13 @@ class TestMano659CheckConSubida(unittest.TestCase):
             finally:
                 s.close()
 
+        # Marcha del héroe fijada a mano: esta batería nació con
+        # el default solo = BASE_C1 (regla 2026-12-03) y guarda la
+        # mecánica del feed y el consejo C1 de esta mano histórica;
+        # el default cambió por orden del Ingeniero el 2026-12-23
+        # (solo = SUELTO) y eso no debe mover lo que aquí se mide.
+        store_marchas = GearStore(config_path=None)
+        store_marchas.set_selection(self.table_id, 6, "BASE_C1")
         try:
             self._feed = FeedHub(
                 get_table=get_table, get_session=get_session,
@@ -170,7 +177,7 @@ class TestMano659CheckConSubida(unittest.TestCase):
                 set_variant=set_variant, seat_one=seat_one,
                 advice_sims=300, config_path=None, log_path=None,
                 hand_recorder=None,
-                gear_store=GearStore(config_path=None))
+                gear_store=store_marchas)
         except TypeError:
             self._feed = FeedHub(
                 get_table=get_table, get_session=get_session,
@@ -180,7 +187,7 @@ class TestMano659CheckConSubida(unittest.TestCase):
                 set_variant=set_variant,
                 advice_sims=300, config_path=None, log_path=None,
                 hand_recorder=None,
-                gear_store=GearStore(config_path=None))
+                gear_store=store_marchas)
         self._feed.set_mode(self.table_id, "externa")
 
     def tearDown(self):
