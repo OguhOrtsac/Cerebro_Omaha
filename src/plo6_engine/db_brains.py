@@ -175,6 +175,19 @@ _CEREBRO_2_FIELDS: dict = {
     # −48.1 → +3.7 bb/100. En SUELTO ya estaba encendido desde
     # la Fase 1 (banco 3, z +1.99). CEREBRO_1 NO se toca.
     'reraised_brake': True,
+    # CORTE DE PRECIO DEL FRENO POSTFLOP (brazo PRECIO del
+    # banco 7,150,000, ADOPTADO el 2026-12-24 por orden
+    # expresa del Ingeniero): el tope de pot odds para que
+    # el freno deje pagar pasa de 0.25 a 1/3 exacto en las
+    # marchas C2 con freno. El individual firmó en ambas
+    # marchas — BASE Δ +6.43 bb/100, z +4.49; SUELTO
+    # Δ +3.63, z +2.79; pooled Δ +5.03, z +5.20 (documento:
+    # docs/banco_rama_postflop_resultado.md del clon
+    # cerebro-freno-rama-equity). La fase de equipo seguía
+    # en curso al adoptarse (31/64) y su veredicto se
+    # asentará al cierre. El default de la clase Policy
+    # queda en 0.25 y CEREBRO_1 NO se toca.
+    'reraised_brake_max_call_pot_frac': 1.0 / 3.0,
     # EQUITY CONTRA RANGO EN BOARD SENCILLO, ADOPTADA el
     # 2026-12-19 por palabra del Ingeniero (banco
     # B5-EQUITY-RANGO-SB, docs/banco_equity_rango_resultado.md):

@@ -43,6 +43,13 @@ from .brain import Policy
 # docs/adopciones_2026-12-13.md, Fase 5).
 _BASE_FIELDS: dict = {
     'reraised_brake': True,
+    # ADOPTADA 2026-12-24 por orden expresa del Ingeniero:
+    # corte de precio del freno postflop a 1/3 exacto
+    # (brazo PRECIO del banco 7,150,000, firmó en el
+    # individual; ver db_brains.py). Las marchas SUELTO y
+    # MUY_SUELTO la heredan de esta foto (MUY_SUELTO la
+    # trae inerte: su freno va apagado).
+    'reraised_brake_max_call_pot_frac': 1.0 / 3.0,
     # ADOPTADA 2026-12-19 por palabra del Ingeniero: equity
     # contra rango en board sencillo (banco B5, firma fuerte
     # en equipo e individual; ver db_brains.py). Las marchas
