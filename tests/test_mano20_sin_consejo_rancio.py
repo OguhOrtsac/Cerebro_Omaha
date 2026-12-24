@@ -152,6 +152,10 @@ class TestMano20SinConsejoRancio(unittest.TestCase):
             finally:
                 s.close()
 
+        # El almacén de marchas queda referenciado para que
+        # las baterías que lo necesiten amarren la marcha del
+        # héroe (ver los tests de la mano 20, 2026-12-23).
+        self._gears = GearStore(config_path=None)
         self._feed = FeedHub(
             get_table=get_table, get_session=get_session,
             reset_session=reset_session, get_photo=get_photo,
@@ -159,7 +163,7 @@ class TestMano20SinConsejoRancio(unittest.TestCase):
             set_big_blind=set_big_blind, grow_table=grow_table,
             set_variant=set_variant,
             advice_sims=50, config_path=None, log_path=None,
-            hand_recorder=None, gear_store=GearStore(config_path=None))
+            hand_recorder=None, gear_store=self._gears)
         self._feed.set_mode(self.table_id, "externa")
 
     def tearDown(self):
@@ -206,6 +210,14 @@ class TestMano20SinConsejoRancio(unittest.TestCase):
         un segundo antes del cierre). DESPUÉS: turno None, sin
         consejo, y tras el cierre el consejo queda no disponible.
         """
+        # Marcha del héroe fijada a mano: este replay nació
+        # con el default solo = BASE_C1 (respaldo del almacén)
+        # y la apuesta de 96.0 es el sizing de esa ruta; el
+        # default cambió por orden del Ingeniero el 2026-12-23
+        # (solo = SUELTO, que aquí apuesta 99.84) y eso no
+        # debe mover lo que el replay guarda: que tras el
+        # último fold no salga consejo rancio.
+        self._gears.set_selection(self.table_id, 1, "BASE_C1")
         self._apertura_mano20()
         # Flop 6d 2d 8d / Qs 3h Kd: checks de 4, 5, héroe, 2.
         self._aplicar(self._ev(type="board", street="flop",
@@ -286,6 +298,13 @@ class TestMano20SinConsejoRancio(unittest.TestCase):
         consejo RAISE 96.0 coincidió con la apuesta real de 96:
         ahí NO hay desviación.
         """
+        # Marcha del héroe fijada a mano (2026-12-23): mismo
+        # amarre que en el replay del river — la apuesta de
+        # 96.0 es el sizing de la ruta BASE_C1 con la que
+        # nació el replay; con el default nuevo (SUELTO) el
+        # consejo sería 99.84 y el replay marcaría una
+        # desviación falsa.
+        self._gears.set_selection(self.table_id, 1, "BASE_C1")
         self._apertura_mano20()
         self._aplicar(self._ev(type="board", street="flop",
                                boards=[["6d", "2d", "8d"],

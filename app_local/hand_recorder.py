@@ -888,6 +888,24 @@ class HandRecorder:
                 self._touch_boards_cards(hand)
         detail = payload.get("detail") or {}
         awards_raw = detail.get("hand_end") or {}
+        # Guarda de tipo (2026-12-23): el ``hand_end`` del detalle a
+        # veces llega como string (JSON sin decodificar) y el
+        # ``.items()`` de abajo reventaba con AttributeError, cayendo
+        # el cierre ANTES de escribir cartas y neto del héroe: la
+        # mano quedaba «abandonada» (cáscara). Espejo de la guarda de
+        # ``shown_cards`` de arriba: string JSON válido se decodifica
+        # y se usa solo si resulta dict; cualquier otra cosa se trata
+        # como {} y la mano se cierra con premios vacíos antes que
+        # caerse.
+        if isinstance(awards_raw, str):
+            try:
+                decodificado = json.loads(awards_raw)
+            except ValueError:
+                decodificado = None
+            awards_raw = decodificado if isinstance(
+                decodificado, dict) else {}
+        elif not isinstance(awards_raw, dict):
+            awards_raw = {}
         awards = {int(s): _money(a) for s, a in awards_raw.items()}
         total = _money(detail.get("total") or sum(awards.values()))
         winners = [int(w) for w in event.get("winners") or []]

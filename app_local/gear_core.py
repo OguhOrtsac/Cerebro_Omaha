@@ -24,7 +24,8 @@ Piezas:
   primera carga trae el cribado preflop como PROVISIONAL
   DECLARADO; la tabla bomba lo sustituirá dejando su archivo.
   Si ningún archivo es legible, manda un respaldo interno
-  seguro (todo Base (C1) = el comportamiento de siempre).
+  seguro (todo SUELTO desde el 2026-12-23; antes era todo
+  Base (C1), el comportamiento histórico).
 - SELECCIONES por mesa y asiento, persistidas en
   ``data/gear_config.json`` con el mismo patrón del interruptor
   del enchufe (``data/feed_config.json``): JSON local, la
@@ -38,8 +39,13 @@ selector). Con todo el equipo en Base (C1), el consejo es bit a
 bit el de hoy. Las demás marchas pasan su foto como ``policy``
 explícita, y la explicación lo reporta («PERSONALIZADO»).
 
-SOLO = BASE FIJO: en solitario (sin compañeros) el asiento
-«yo» no se puede mover de Base (C1) — decisión del Ingeniero.
+SOLO: en solitario el asiento «yo» quedó fijo en Base (C1)
+por decisión del Ingeniero (2026-11-10); el 2026-12-23 él
+mismo lo levantó: cambió los asientos en vivo a marchas C2 y
+ordenó que los defaults queden con el paquete adoptado en
+SUELTO o MUY_SUELTO mejorados (se usa SUELTO: trae el freno
+y α/β), así que en solitario el default ya es SUELTO y el
+asiento se puede mover como cualquier otro.
 La marcha es DEL ASIENTO, no de la persona: si dos asientos se
 intercambian, cada silla conserva su marcha.
 """
@@ -96,14 +102,18 @@ TEAM_KINDS = ("yo", "compañero")
 _BUNDLED_DEFAULTS = Path(__file__).resolve().parent / "gear_defaults.json"
 
 #: Respaldo interno si ningún archivo de defaults es legible:
-#: todo Base (C1) — el comportamiento histórico del programa —
-#: y ningún respaldo declarado (la UI dirá «sin medición»).
+#: todo SUELTO — desde el 2026-12-23 los defaults quedan con
+#: el paquete adoptado en las marchas sueltas mejoradas, por
+#: su orden (SUELTO trae el freno y α/β; MUY_SUELTO no trae el
+#: freno); antes era todo Base (C1), el comportamiento
+#: histórico — y ningún respaldo declarado (la UI dirá
+#: «sin medición»).
 _FALLBACK_DEFAULTS: dict = {
     "version": 0,
     "provisional": True,
     "source": "Respaldo interno: no se pudo leer ningún archivo "
-              "de defaults; todo queda en Base (C1).",
-    "defaults": {c: GEAR_BASE_C1 for c in CONFIGS},
+              "de defaults; todo queda en SUELTO.",
+    "defaults": {c: GEAR_SUELTO for c in CONFIGS},
     "default_notes": {},
     "backing": {},
 }

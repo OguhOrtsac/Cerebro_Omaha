@@ -69,16 +69,16 @@ class TestCatalogoDB(unittest.TestCase):
 
     def test_defaults_db(self):
         self.assertEqual(default_model_for_variant("PLO6_DB"),
-                         "BASE")
+                         "SUELTO")
         # El default por composición se midió JUSTO en mesas
-        # bomba de doble board: solo BASE_C1, pareja SUELTO,
+        # bomba de doble board: solo BASE, pareja SUELTO,
         # trío BASE.
         self.assertEqual(composition_default_model("PLO6_DB", 1),
-                         "BASE_C1")
+                         "SUELTO")
         self.assertEqual(composition_default_model("PLO6_DB", 2),
                          "SUELTO")
         self.assertEqual(composition_default_model("PLO6_DB", 3),
-                         "BASE")
+                         "SUELTO")
 
 
 class TestPanelStoreDB(unittest.TestCase):
@@ -136,7 +136,7 @@ class TestPanelStoreDB(unittest.TestCase):
                                      variant="PLO6_DB",
                                      dispositivo="jugador1-dev1")
         self.assertIsNotNone(row)
-        self.assertEqual(row["modelo"], "BASE_C1")
+        self.assertEqual(row["modelo"], "SUELTO")
 
 
 # ---------------------------------------------------------------------

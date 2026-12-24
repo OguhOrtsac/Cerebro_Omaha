@@ -279,8 +279,11 @@ class TestLetrasPorDispositivo(unittest.TestCase):
         self.assertEqual(a["dispositivo"], "jugador1")
         # Regla 2026-12-03 (punto 9 de la lista): el modelo
         # automático ya no es el neutro fijo — manda el default
-        # por composición medido; solo = BASE_C1.
-        self.assertEqual(a["modelo"], "BASE_C1")
+        # por composición medido. El default solo era BASE_C1
+        # por esa regla; el Ingeniero la levantó el 2026-12-23
+        # («usa SUELTO o MUY_SUELTO, pero mejorados»): solo =
+        # SUELTO.
+        self.assertEqual(a["modelo"], "SUELTO")
         # Sin dispositivo se comporta como antes: el mismo
         # usuario conserva su letra y no se duplica.
         otra_vez = self._panel.auto_assign(self.j1, 2,
