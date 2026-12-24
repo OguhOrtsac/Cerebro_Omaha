@@ -1410,9 +1410,16 @@ def _registrar_decision_enviada(table_id, screen, advice, decision,
         pass
 
 
-def _cc_send_advice(table_id, screen, advice, firma=None):
+def _cc_send_advice(table_id, screen, advice, firma=None,
+                    reintento=False):
     """Manda el consejo de ESTE evento a la APK de la pantalla
     que lo provocó, como SCAction por el canal CC.
+
+    ``reintento`` marca la ÚNICA re-emisión permitida tras un
+    veto de firma (defecto hermano nº 2, 2026-12-23): el
+    consejo que entra con reintento=True ya es el recalculado
+    sobre el estado vigente y, si la guarda de firma lo veta
+    otra vez, el veto se asienta y no se insiste.
 
     El puente es letra -> DISPOSITIVO -> SCAction: la
     asignación de la letra guarda la clave de dispositivo
@@ -1521,6 +1528,20 @@ def _cc_send_advice(table_id, screen, advice, firma=None):
         vigente = _firma_vigente_envio(table_id, advice,
                                        foto=foto_viva)
         if vigente is not None and vigente != firma:
+            # Defecto hermano nº 2 (2026-12-23, mano 1192 de
+            # mesa 30): el veto callaba y punto — si el estado
+            # seguía moviéndose, ningún evento posterior traía
+            # el consejo fresco y el turno moría mudo con un
+            # full house en la mano. Ahora el veto dispara UN
+            # recálculo inmediato sobre el estado vigente y UN
+            # intento de envío con la firma nueva (tope duro:
+            # un reintento por turno, _REINTENTOS_FIRMA); si el
+            # reintento no produce consejo válido o la guarda
+            # lo veta otra vez, el veto se asienta abajo y no
+            # se insiste.
+            if not reintento and _reintento_tras_veto_firma(
+                    table_id, screen, advice, firma):
+                return
             print(f"CC: consejo {decision.get('action')} "
                   f"{decision.get('amount')} mesa {table_id} "
                   f"letra {screen} NO enviado: el estado cambió "
@@ -1700,9 +1721,32 @@ def _cc_send_advice(table_id, screen, advice, firma=None):
         # si el consejo salió, manda el registro de enviados; si
         # no salió, la firma no debe quedar frenada.
         _liberar_envio_en_curso(clave_curso)
-        # El vigilante usa este sello: si el consejo se envió,
-        # la mesa no está atorada.
+        # Confirmación del envío (arreglo del candado,
+        # 2026-12-23, mano …636 de mesa 27): «salió por el
+        # socket» no basta para dar el turno por decidido —
+        # send_decision devuelve True cuando los bytes entran
+        # al buffer (sendall sin error), pero si la conexión
+        # murió al escribir o justo después, el consejo nunca
+        # cuaja en la pantalla y registrar el spot lo quemaba
+        # sin destrabe posible (48 s de supresión hasta morir
+        # el turno). El registro de enviados — sellos, firma y
+        # el spot del candado — se anota SOLO con el envío
+        # confirmado: escrito Y conexión viva al salir de la
+        # escritura. Sin confirmación el spot NO queda
+        # registrado y el consejo puede reintentar por el
+        # empuje o el siguiente evento; y si un spot confirmado
+        # se atasca sin cuajar, la red del vigilante
+        # (_destrabe_turno_atorado) lo libera una sola vez.
+        confirmado = bool(sent)
         if sent:
+            try:
+                confirmado = bool(
+                    _CC.is_connected(dispositivo))
+            except Exception:
+                confirmado = bool(sent)
+        # El vigilante usa este sello: si el consejo se envió
+        # (y quedó confirmado), la mesa no está atorada.
+        if confirmado:
             try:
                 _ULTIMO_CONSEJO[int(table_id)] = time.monotonic()
             except Exception:
@@ -1736,7 +1780,10 @@ def _cc_send_advice(table_id, screen, advice, firma=None):
                     pass
             # El turno queda decidido para esta pantalla
             # (2026-12-08): el spot se anota SOLO si el consejo
-            # salió — un envío fallido no quema el turno.
+            # salió — un envío fallido no quema el turno. Desde
+            # el arreglo del 2026-12-23, «salió» = envío
+            # CONFIRMADO (conexión viva tras la escritura): un
+            # envío sin confirmar tampoco quema el turno.
             if clave_turno is not None:
                 try:
                     _registrar_turno_enviado(
@@ -1753,15 +1800,23 @@ def _cc_send_advice(table_id, screen, advice, firma=None):
                 table_id, screen, advice, decision, firma, asign,
                 foto_viva)
         # «enviado» = los bytes entraron al buffer del socket
-        # (sendall sin error). «SIN CONEXIÓN CC» = el dispositivo
+        # (sendall sin error) Y la conexión siguió viva al
+        # salir de la escritura (confirmación del 2026-12-23).
+        # «SIN CONFIRMAR» = escrito al socket pero la conexión
+        # cayó: el consejo no se da por entregado y el turno
+        # NO quedó registrado. «SIN CONEXIÓN CC» = el dispositivo
         # no tiene conexión CC viva. «ERROR envío» = estaba
         # conectado y el socket se rompió al escribir (el error
         # con el motivo ya lo imprimió send_action; aquí se deja
         # constancia de mesa/letra/dispositivo y de que la
         # pantalla debe reconectarse). Que un fallo de escritura
         # no se lea como «enviado» (2026-12-04, mesa 18).
-        if sent:
+        if sent and confirmado:
             estado = "enviado"
+        elif sent:
+            estado = ("SIN CONFIRMAR (escrito al socket pero "
+                      "la conexión cayó; el turno no queda "
+                      "registrado)")
         elif _CC.is_connected(dispositivo):
             estado = ("ERROR envío (socket roto al escribir, "
                       "conexión cerrada)")
@@ -1913,8 +1968,20 @@ _RESYNC_PENDIENTE: dict = {}
 # se limpia solo cuando el vigilante procesa una
 # resincronización por acción rechazada (el consejo no cuajó
 # en la mesa y el turno sigue abierto de verdad) y se acota
-# solo a la mano vigente de cada pantalla.
+# solo a la mano vigente de cada pantalla. Desde el arreglo
+# del candado (2026-12-23) hay UNA vía más, acotada: el
+# vigilante puede quitar la llave de UN solo spot — el
+# atorado, con el héroe aún por actuar en él — para su única
+# re-emisión (_destrabe_turno_atorado); ni la mesa entera ni
+# los demás spots se tocan por esa vía.
 _TURNOS_ENVIADOS: dict = {}
+# (mesa, pantalla) -> (hub, {"hand": identidad de la mano,
+# "spots": {clave, ...}}): los spots de la mano vigente que
+# ya gastaron su ÚNICA re-emisión del vigilante (2026-12-23).
+# Espejo de _TURNOS_ENVIADOS, acotado a la mano vigente: el
+# tope es duro — una re-emisión por llave por mano, y si el
+# spot se atasca otra vez ya no hay segundo destrabe.
+_REEMISIONES_TURNO: dict = {}
 
 
 def _clave_turno(advice, photo, hand_ref=None):
@@ -2005,6 +2072,170 @@ def _limpiar_turnos_mesa(table_id):
         for k in [k for k in _TURNOS_ENVIADOS
                   if k[0] == int(table_id)]:
             _TURNOS_ENVIADOS.pop(k, None)
+
+
+def _destrabe_turno_atorado(table_id, screen, consejo,
+                            seat=None):
+    """La red del vigilante para el candado de turno
+    (2026-12-23, mano …636 de mesa 27): el consejo salió por
+    el socket y el spot quedó registrado, pero nunca cuajó en
+    la pantalla del jugador — cada recomputo del mismo spot
+    se suprime («un turno, una decisión») y, con la mano
+    activa, la re-sincronización del vigilante devuelve
+    falso a propósito: no había NINGÚN destrabe hasta que el
+    turno moría por tiempo (48 s en la …636).
+
+    El destrabe es acotado y se juzga contra la foto viva:
+      - el spot del consejo hoy disponible se reconstruye de
+        la foto, con la misma clave que el envío calcula;
+      - la foto confirma que el héroe SIGUE por actuar en
+        ese mismo spot (mano activa, su turno, no retirado);
+      - el spot está registrado en _TURNOS_ENVIADOS de ESTA
+        pantalla (si no está, el atorón no es del candado y
+        no se toca nada);
+      - el spot no ha gastado ya su única re-emisión de la
+        mano (tope duro: UNA por llave por mano, anotada en
+        _REEMISIONES_TURNO).
+    Cumplido todo, se quita SOLO esa llave del registro, se
+    anota la re-emisión como gastada y se devuelve la clave:
+    el llamador re-emite UNA vez por la puerta normal de
+    envío. Sin snapshot ni resync completo. Si algo no
+    cuadra, devuelve None y no toca nada."""
+    if screen is None or not isinstance(consejo, dict) \
+            or not consejo.get("available"):
+        return None
+    if seat is None:
+        seat = consejo.get("seat")
+    if seat is None:
+        return None
+    if consejo.get("seat") is None:
+        consejo = {**consejo, "seat": seat}
+    foto = _foto_viva_envio(table_id) \
+        or _foto_envio_vigente(table_id)
+    if not foto:
+        return None
+    hand = foto.get("hand")
+    if not isinstance(hand, dict) or not hand.get("hand_active"):
+        return None
+    turno = hand.get("turn_seat")
+    if turno is not None and turno != seat:
+        return None
+    fila = None
+    for s in hand.get("seats") or []:
+        if isinstance(s, dict) and s.get("seat") == seat:
+            fila = s
+            break
+    if fila is None or fila.get("folded"):
+        return None
+    hand_ref = None
+    try:
+        if _FEED is not None:
+            hand_ref = (_FEED.status(int(table_id))
+                        or {}).get("hand_id")
+    except Exception:
+        hand_ref = None
+    clave = _clave_turno(consejo, foto, hand_ref=hand_ref)
+    if clave is None:
+        return None
+    key = (int(table_id), str(screen))
+    with _ENVIO_LOCK:
+        ent = _valor_vigente(_TURNOS_ENVIADOS, key)
+        if not ent or ent.get("hand") != clave[0] \
+                or clave not in ent.get("spots", ()):
+            return None
+        reem = _valor_vigente(_REEMISIONES_TURNO, key)
+        if reem is not None and reem.get("hand") == clave[0] \
+                and clave in reem.get("spots", ()):
+            return None
+        ent["spots"].discard(clave)
+        if reem is None or reem.get("hand") != clave[0]:
+            reem = {"hand": clave[0], "spots": set()}
+        reem["spots"].add(clave)
+        _REEMISIONES_TURNO[key] = (_FEED, reem)
+    return clave
+
+
+# (mesa, pantalla) -> (hub, {"hand": identidad de la mano,
+# "turnos": {(mano, calle, asiento), ...}}): los turnos que
+# ya gastaron su ÚNICO reintento tras veto de firma (defecto
+# hermano nº 2, 2026-12-23). Espejo de _REEMISIONES_TURNO,
+# acotado a la mano vigente de cada pantalla: un reintento
+# por turno, y si el estado sigue cambiando el veto se
+# asienta — no se insiste.
+_REINTENTOS_FIRMA: dict = {}
+
+
+def _reintento_firma_disponible(table_id, screen, turno):
+    """True si este turno (mano, calle, asiento) aún no usó
+    su reintento tras veto de firma en esta mano — y lo anota
+    como gastado. La identidad del turno sale de la propia
+    firma vetada: es el turno del cálculo, no el del estado
+    nuevo."""
+    key = (int(table_id), str(screen))
+    with _ENVIO_LOCK:
+        ent = _valor_vigente(_REINTENTOS_FIRMA, key)
+        if ent is None or ent.get("hand") != turno[0]:
+            ent = {"hand": turno[0], "turnos": set()}
+        if turno in ent.get("turnos", ()):
+            return False
+        ent["turnos"].add(turno)
+        _REINTENTOS_FIRMA[key] = (_FEED, ent)
+        return True
+
+
+def _reintento_tras_veto_firma(table_id, screen, advice,
+                               firma_vetada):
+    """El reintento único tras el veto de firma (defecto
+    hermano nº 2, 2026-12-23, mano 1192 de mesa 30): la
+    guarda vetó el consejo porque el estado cambió entre el
+    cálculo y el envío, y el flujo viejo callaba — con el
+    estado inestable de ese dispositivo, ningún evento
+    posterior trajo el consejo fresco y el turno murió mudo.
+
+    Aquí se recalcula UNA vez sobre el estado vigente (el
+    consejo fresco del hub para este héroe) y se despacha
+    por la puerta normal con su firma nueva: la puerta
+    reaplica TODAS sus guardas (rancio, firma vigente otra
+    vez, anti-duplicado, candado de turno, legalidad), así
+    que sin estado válido fresco no sale basura — sale el
+    veto asentado. True si el reintento se despachó; False
+    si el turno ya gastó su reintento, si el hub no tiene
+    consejo fresco disponible o si el consejo fresco no
+    tiene firma (sin foto válida no se manda nada)."""
+    if not isinstance(firma_vetada, tuple) \
+            or len(firma_vetada) < 3:
+        return False
+    turno = (firma_vetada[0], firma_vetada[1], firma_vetada[2])
+    if not _reintento_firma_disponible(table_id, screen, turno):
+        return False
+    seat = advice.get("seat") if isinstance(advice, dict) \
+        else None
+    if seat is None:
+        seat = firma_vetada[2]
+    try:
+        if seat is not None:
+            fresco = _FEED.advice(int(table_id),
+                                  hero_seat=int(seat))
+        else:
+            fresco = _FEED.advice(int(table_id))
+    except Exception:
+        return False
+    if not fresco or not fresco.get("available"):
+        return False
+    foto = _photo(table_id)
+    firma_nueva = _firma_consejo(fresco, foto)
+    if firma_nueva is None:
+        return False
+    _anotar_foto_envio(table_id, foto)
+    decision = fresco.get("decision") or {}
+    print(f"CC: consejo {decision.get('action')} "
+          f"{decision.get('amount')} mesa {table_id} letra "
+          f"{screen}: veto de firma — reintento único con el "
+          f"consejo recalculado sobre el estado vigente",
+          flush=True)
+    _cc_send_advice(table_id, screen, fresco,
+                    firma=firma_nueva, reintento=True)
+    return True
 
 
 def _valor_vigente(registro, clave):
@@ -2581,6 +2812,12 @@ def _cc_apply_event(device_key, event):
 #    afectada: aunque el resync del traductor no pueda
 #    reemitir con la mano activa, la línea queda registrada
 #    con la pantalla, su dispositivo y desde cuándo;
+#  - si el atorón es el candado de turno (un spot registrado
+#    que nunca cuajó en esa pantalla, con el héroe aún por
+#    actuar en el mismo spot), aplica el DESTRABE acotado
+#    del 2026-12-23: quita solo esa llave del registro y
+#    re-emite una única vez por la puerta normal de envío,
+#    sin snapshot ni resync (ver _destrabe_turno_atorado);
 #  - procesa además las marcas de resync del hallazgo C
 #    (mesas cuya acción fue rechazada).
 # El sello histórico por mesa (_ULTIMO_CONSEJO) se mantiene y
@@ -3000,6 +3237,31 @@ def _vigilante(force=False):
             if firma in ya:
                 continue
         hace = (ahora - ultimo) if ultimo is not None else None
+        # Destrabe acotado del candado de turno (2026-12-23,
+        # mano …636 de mesa 27): si el atorón es un spot
+        # registrado que nunca cuajó en ESTA pantalla y el
+        # héroe sigue por actuar en ese mismo spot, se quita
+        # SOLO esa llave del registro y se re-emite UNA vez
+        # por la puerta normal de envío — sin snapshot ni
+        # resync, que con la mano activa devuelven falso a
+        # propósito y dejaban el turno morir por tiempo. El
+        # tope es duro: una re-emisión por llave por mano.
+        destrabe = None
+        if letra is not None:
+            try:
+                destrabe = _destrabe_turno_atorado(
+                    table_id, str(letra), consejo, seat=seat)
+            except Exception:
+                destrabe = None
+        reemitido = False
+        if destrabe is not None and firma is not None:
+            try:
+                _anotar_foto_envio(table_id, _photo(table_id))
+                _cc_send_advice(table_id, str(letra), consejo,
+                                firma=firma)
+                reemitido = True
+            except Exception:
+                reemitido = False
         resync = False
         try:
             resync = bool(tr._resync_snapshot())
@@ -3015,7 +3277,9 @@ def _vigilante(force=False):
               f"con consejo disponible ({decision.get('action')}) "
               f"pero sin enviar a esta pantalla desde hace "
               f"{('%.0f s' % hace) if hace is not None else 'nunca'}; "
-              f"nota: {consejo.get('note') or ''}; resync: "
+              f"nota: {consejo.get('note') or ''}; destrabe: "
+              f"{'sí, re-emisión única del spot' if reemitido else 'sí, spot liberado' if destrabe is not None else 'no'}; "
+              f"resync: "
               f"{'sí' if resync else 'no (mano activa)'}",
               flush=True)
         atoradas.append({
@@ -3023,6 +3287,8 @@ def _vigilante(force=False):
             "hace_s": hace,
             "note": consejo.get("note"),
             "resync": resync,
+            "destrabe": destrabe is not None,
+            "reemitido": reemitido,
             "screen": letra,
             "device": str(device_key),
             "seat": seat,
