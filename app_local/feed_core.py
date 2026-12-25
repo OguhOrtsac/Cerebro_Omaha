@@ -5101,6 +5101,57 @@ class FeedHub:
                     stack_total = _money(
                         snap_seat["street_bet"] + snap_seat["stack"])
                     limits = session.legal_limits(seat)
+                if not limits["can_raise"] \
+                        and limits["max_matchable_to"] is None \
+                        and total > _money(session.current_bet):
+                    # Resincronización del rival RECARGADO
+                    # (vivo 2026-12-24, mesa 32, mano 1514 — la
+                    # otra cara del defecto de la 1428): el
+                    # rival quebró, recargó en el juego real y
+                    # la sesión nunca se enteró — su stack
+                    # quedó en 0 y cada acción suya se aceptó
+                    # reponiendo lo justo (all-in ficticio tras
+                    # otro). Cuando el único rival vivo figura
+                    # all-in con 0, ``legal_limits`` apaga
+                    # ``can_raise`` del que sube
+                    # (``max_matchable_to`` None: nadie puede
+                    # igualar) y su resubida REAL muere
+                    # SUBIDA_ILEGAL en ``raise_to`` — ``force``
+                    # salta solo el tope pot-limit, no esa
+                    # puerta — y la mesa se congela. La subida
+                    # misma es la evidencia del desync: el
+                    # juego real no ofrece resubir contra un
+                    # campo all-in, así que alguien vivo tenía
+                    # fichas detrás. Se repone el stack del
+                    # rival vivo — el de mayor apuesta de calle,
+                    # el agresor vigente — hasta que pueda
+                    # igualar el total (total − su apuesta de
+                    # calle: lo justo que la subida prueba),
+                    # se marca resync y se recalculan los
+                    # límites; la subida sigue por la vía
+                    # normal. Sin rival vivo que curar, no se
+                    # toca nada y el rechazo dice su causa.
+                    candidatos = [
+                        s for s in session.snapshot()["seats"]
+                        if s["seat"] != seat and not s["folded"]
+                        and s["stack"] is not None]
+                    if candidatos:
+                        rival = max(
+                            candidatos,
+                            key=lambda s: (
+                                _money(s["street_bet"]),
+                                -s["seat"]))
+                        resync = True
+                        session.resync_stack(
+                            rival["seat"],
+                            _money(total
+                                   - _money(rival["street_bet"])))
+                        feed.note("resync_rival_recargado", {
+                            "seat": seat, "action": action,
+                            "rival": rival["seat"],
+                            "stack_antes": rival["stack"],
+                            "total": total})
+                        limits = session.legal_limits(seat)
                 if total > stack_total:
                     raise FeedError(
                         "MONTO_EXCEDE_STACK",

@@ -1903,6 +1903,19 @@ def _drain_pending_advice():
     while lst:
         table_id, screen, advice, firma = lst.pop(0)
         try:
+            # Ráfaga residual del candado (2026-12-24, mano
+            # 1514 de mesa 32): en una tormenta de eventos del
+            # mismo spot (reaplicaciones del resync), cada
+            # evento dejaba su consejo pendiente y el drenaje
+            # lo intentaba contra un spot YA decidido — la
+            # puerta lo frenaba, pero cada freno era una línea
+            # «un turno, una decisión» (4× en ~5 s en la 1514).
+            # Si el spot ya tiene su decisión, el pendiente se
+            # descarta aquí, en silencio: la puerta de
+            # _cc_send_advice queda como guarda de último
+            # recurso, no como el freno de cada reintento.
+            if _spot_ya_decidido(table_id, screen, advice):
+                continue
             _cc_send_advice(table_id, screen, advice, firma=firma)
         except Exception:
             pass
@@ -2072,6 +2085,48 @@ def _limpiar_turnos_mesa(table_id):
         for k in [k for k in _TURNOS_ENVIADOS
                   if k[0] == int(table_id)]:
             _TURNOS_ENVIADOS.pop(k, None)
+
+
+def _spot_ya_decidido(table_id, screen, advice):
+    """True si el SPOT de este consejo ya recibió su decisión
+    en esta pantalla — la misma clave de turno y el mismo
+    registro que la puerta de ``_cc_send_advice`` consulta.
+
+    La maquinaria de reintento (el empuje y el drenaje de
+    pendientes) juzgaba «ya entregado» por la FIRMA, que es
+    la huella fina del estado (largo del log, bote, stack) y
+    PARPADEA cuando la unión re-fusiona el estado sin que el
+    spot cambie; el candado juzga por el SPOT (lo que el
+    héroe enfrenta: mano, calle, asiento, por igualar,
+    apuesta vigente, boards). Con la firma parpadeada, el
+    empuje reintentaba cada 2 s contra un spot ya decidido y
+    cada intento moría en la puerta con su línea «un turno,
+    una decisión» — la ráfaga residual del 2026-12-24 (mesa
+    32: 8× en la 1470, 9× y 10× en la 1471, 10× en la 1476,
+    4× en la 1514). Esta consulta pone a los reintentos en
+    la misma noción de turno que el candado: spot decidido
+    = no se intenta. Si la clave no se puede calcular (sin
+    foto, sin fila del asiento), devuelve False y el consejo
+    sigue su camino de siempre: la puerta decide."""
+    if table_id is None or screen is None \
+            or not isinstance(advice, dict) \
+            or advice.get("seat") is None:
+        return False
+    foto = _foto_viva_envio(table_id) \
+        or _foto_envio_vigente(table_id)
+    if not foto:
+        return False
+    hand_ref = None
+    try:
+        if _FEED is not None:
+            hand_ref = (_FEED.status(int(table_id))
+                        or {}).get("hand_id")
+    except Exception:
+        hand_ref = None
+    clave = _clave_turno(advice, foto, hand_ref=hand_ref)
+    if clave is None:
+        return False
+    return _turno_ya_enviado(table_id, screen, clave)
 
 
 def _destrabe_turno_atorado(table_id, screen, consejo,
@@ -3019,6 +3074,18 @@ def _empuje_consejos_pendientes():
                     motivo_respaldo = (
                         (consejo or {}).get("note")
                         or "sin consejo")
+                # Ráfaga residual (2026-12-24): si el spot de
+                # este turno ya tiene su decisión, ni siquiera
+                # se construye el respaldo — construirlo en
+                # cada ciclo dejaba su línea RESPALDO y la
+                # puerta lo frenaba con la de candado, en
+                # ráfaga, sobre un turno ya decidido. La sonda
+                # lleva solo asiento (la calle la pone la foto
+                # en _clave_turno, como en la puerta).
+                if _spot_ya_decidido(
+                        table_id, letra,
+                        {"seat": int(seat), "street": None}):
+                    continue
                 respaldo = _consejo_respaldo(
                     table_id, int(seat), motivo_respaldo)
                 if respaldo is None:
@@ -3035,6 +3102,18 @@ def _empuje_consejos_pendientes():
                 ya = _valor_vigente(_CONSEJOS_ENVIADOS,
                                      (table_id, letra))
             if ya == firma:
+                continue
+            # Ráfaga residual del candado (2026-12-24, mesa
+            # 32, manos 1470/1471/1476): la firma parpadea con
+            # la re-fusión de la unión (largo del log, bote)
+            # sin que el SPOT cambie, y este empuje — cada 2 s
+            # — reintentaba el envío del spot ya decidido
+            # hasta que el héroe actuaba: 8–10 intentos por
+            # spot, cada uno frenado por la puerta con su
+            # línea «un turno, una decisión». El spot manda,
+            # como en el candado: si ya tiene su decisión, el
+            # trabajo del empuje en este turno ya está hecho.
+            if _spot_ya_decidido(table_id, letra, consejo):
                 continue
             # La foto del empuje ES el estado vigente: se anota
             # antes de enviar para que la validación de la firma
