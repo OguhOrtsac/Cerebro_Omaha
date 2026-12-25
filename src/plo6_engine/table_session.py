@@ -832,6 +832,18 @@ class TableSession:
                 "se miden sobre el bote)."
             )
         if not limits["can_raise"]:
+            if limits["max_matchable_to"] is None:
+                # La causa no es el stack del que sube (mano
+                # 1514, 2026-12-24: el BB tenía 257 y el
+                # mensaje viejo lo culpaba a él): es que
+                # ningún rival vivo puede igualar — todos
+                # figuran all-in o foldeados en la sesión.
+                raise TableSessionError(
+                    f"El asiento {seat} no puede subir: ningún rival vivo "
+                    f"puede igualar — todos figuran all-in o foldeados "
+                    f"en la sesión (apuesta vigente "
+                    f"{self.current_bet:.2f}); solo puede igualar o foldear."
+                )
             raise TableSessionError(
                 f"El asiento {seat} no puede subir: su stack no supera la "
                 f"apuesta vigente ({self.current_bet:.2f}); solo puede igualar o foldear."
