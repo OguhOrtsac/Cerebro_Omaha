@@ -232,6 +232,16 @@ class _THandContext:
     raises_after_action: list[int] = field(
         default_factory=lambda: [0] * TOTAL_SEATS
     )
+    # Conteo del apostador (espejo de table.py): acciones agresivas
+    # por asiento en la mano y último agresor de la calle. Sin esto
+    # el DecisionState de torneo nunca trae
+    # ``bettor_aggressive_actions`` y la lectura de rango del
+    # cerebro (α/β y familia) no puede disparar en torneos
+    # (medición 2026-12-24: 0 aplicaciones en 2,256 decisiones).
+    aggressive_hand: list[int] = field(
+        default_factory=lambda: [0] * TOTAL_SEATS
+    )
+    last_aggressor: int | None = None
     # A-007 — memoria de reapertura por asiento (en fichas del
     # nivel): apuesta vigente al terminar su última acción de la
     # calle (``bet_when_acted``) y subida mínima vigente en ese
@@ -500,6 +510,7 @@ class Tournament:
             ctx.acted = [False] * TOTAL_SEATS
             ctx.current_bet = 0
             ctx.last_raise_chips = None
+            ctx.last_aggressor = None
             ctx.raises_street = 0
             ctx.last_kinds = [None] * TOTAL_SEATS
             ctx.raises_after_action = [0] * TOTAL_SEATS
@@ -686,6 +697,8 @@ class Tournament:
             ctx.last_raise_chips = increment
         ctx.raises_street += 1
         ctx.raises_hand += 1
+        ctx.aggressive_hand[seat] += 1
+        ctx.last_aggressor = seat
         ctx.last_kinds[seat] = "raise"
         ctx.raises_after_action[seat] = ctx.raises_street
         self._log.append((street_index, seat, kind))
@@ -707,6 +720,25 @@ class Tournament:
             if not ctx.folded[s] and not ctx.acted[s] and self.stacks[s] > 0
         )
         start = ctx.start_stacks[seat]
+        # Conteo del apostador (espejo de table.py): si el héroe
+        # enfrenta una apuesta, el apostador es el último agresor
+        # de la calle y su conteo de acciones agresivas en la mano
+        # viaja en el estado. Si el apostador es un COMPAÑERO de
+        # equipo conocido del héroe, NO se plomea: contra el socio
+        # la equity ya es exacta y condicionarla sobre un rival
+        # aleatorio sería un error.
+        bettor_actions: int | None = None
+        if (
+            ctx.current_bet - ctx.street_contrib[seat] > 0
+            and ctx.last_aggressor is not None
+            and ctx.last_aggressor != seat
+        ):
+            partner_seats: set[int] = set()
+            seat_team = getattr(self.seats[seat], "team_seats", None)
+            if seat_team is not None and seat in seat_team:
+                partner_seats = {s for s in seat_team if s != seat}
+            if ctx.last_aggressor not in partner_seats:
+                bettor_actions = ctx.aggressive_hand[ctx.last_aggressor]
         return DecisionState(
             hand=ctx.holes[seat],
             boards=list(ctx.board),
@@ -734,6 +766,7 @@ class Tournament:
             total_invested_pct=(
                 ctx.hand_contrib[seat] / start if start > 0 else 0.0
             ),
+            bettor_aggressive_actions=bettor_actions,
         )
 
     def _tournament_context(

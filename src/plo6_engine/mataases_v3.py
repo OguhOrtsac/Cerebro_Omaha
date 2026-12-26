@@ -170,10 +170,11 @@ from .mataases_brain import (
     _as_v2,
     decide_mataases_v2,
     get_mata_profile_v2,
+    wants_split as _wants_split_con_politica,
 )
 from .mataases_read import shown_strength_index
 from .mataases_team import TeamSeatPolicy
-from .semillas import mezclar_semilla
+from .semillas import mezclar_semilla, semilla_decision
 
 
 # ---------------------------------------------------------------------------
@@ -1313,9 +1314,9 @@ def decide_mataases_v3(
 class MataasesBrainPolicyV3(MataasesBrainPolicy):
     """Adaptador de mesa del cerebro v3: la v2 + las tres puertas.
 
-    Hereda TODO el adaptador de la v2 (traducción de vista,
-    visibilidad, voto) y sobrescribe solo la decisión: llama a
-    :func:`decide_mataases_v3` con la política v3 y con la
+    Hereda el adaptador de la v2 (traducción de vista y
+    visibilidad) y sobrescribe la decisión y el voto: la decisión
+    llama a :func:`decide_mataases_v3` con la política v3 y con la
     atribución que le alimenta ``shown_store`` (un almacén con la
     interfaz de ``RivalShows`` de la capa de equipo:
     ``active_shown(exclude=...)`` -> asiento -> cartas boca arriba).
@@ -1398,6 +1399,48 @@ class MataasesBrainPolicyV3(MataasesBrainPolicy):
             "e_evaluated": 0,
             "e_folded": 0,
         }
+
+    def wants_split(self, view) -> bool:
+        """Voto de reparto con la política V3 de este adaptador.
+
+        El adaptador v2 vota con la política v2 de su perfil
+        (``MataasesBrainPolicy.wants_split``); este adaptador
+        vota con SU política v3 (el ``wants_split`` de
+        ``mataases_brain`` con ``self._policy_v3``), para que los
+        campos del voto de la política v3
+        (``split_margin_fraction`` y compañía) sean los que
+        mandan. Es el port del override de plo6-engine
+        (``MataasesBrainPolicyV3.wants_split`` de ese repo) con la
+        disciplina de semillas A-186 de paquete2: la MISMA
+        expresión de semilla que el método v2 de este paquete
+        (``semilla_decision`` con dominio
+        «mataases-voto-cerebro»). Sin este override, el voto del
+        adaptador v3 salía de la política v2 y cualquier perilla
+        v3 del voto era una perilla muerta — así anuló en
+        silencio el brazo VCAND de la remedición A-186 en
+        paquete2 (dictamen:
+        ``docs/frente_doble_board_deudas_2026-12-23.md``).
+
+        IDENTIDAD con los presets vigentes: los presets v3 se
+        construyen con :func:`_as_v3` desde los v2 moviendo solo
+        las puertas, así que los campos del voto coinciden campo
+        a campo entre el preset v2 y el v3 del mismo perfil
+        (márgenes incluidos: SEGURO +0.05, EQUILIBRADO 0.0,
+        AGRESIVO −0.05) y el voto es bit a bit el histórico.
+        Probado en ``tests/test_higiene_doble_board_voto.py``.
+        """
+        return _wants_split_con_politica(
+            view,
+            policy=self._policy_v3,
+            seed=semilla_decision(
+                self._seed_base,
+                getattr(view, "hand_no", 0),
+                "voto",
+                view.seat,
+                0,
+                dominio="mataases-voto-cerebro",
+            ),
+        )
 
     def decision_from_state(
         self, state: MataasesDecisionState, *, seed: int | None = None
