@@ -1068,10 +1068,18 @@ def decide_split(
     """Voto del cerebro ante la pregunta «¿repartir o continuar?».
 
     Criterio: se vota REPARTIR (True) cuando la parte igualitaria
-    cierta cubre el valor esperado de continuar más el margen del
-    perfil (``split_margin_fraction`` del bote acumulado)::
+    cierta, MÁS el margen del perfil (``split_margin_fraction``
+    del bote acumulado), cubre el valor esperado de continuar::
 
-        wants_split  <=>  bote/n  >=  EV(continuar) + margen * bote
+        wants_split  <=>  bote/n + margen * bote  >=  EV(continuar)
+
+    El margen se suma a la parte cierta: positivo = más favorable
+    al reparto, la convención que declaran el docstring del campo
+    en :class:`MataasesPolicyV2` y los comentarios de los presets.
+    (La fórmula histórica comparaba ``bote/n >= EV + margen`` —
+    el margen positivo ENDURECÍA el reparto, al revés de lo
+    declarado; signo corregido el 2026-12-23, ver
+    ``docs/higiene_doble_board_2026-12-23.md``.)
 
     Casos estructurales, antes que el Monte Carlo: si el héroe es
     el único que quedó, el bote es suyo de cualquier forma y se
@@ -1129,7 +1137,7 @@ def decide_split(
         v, simulations=sims, seed=seed, max_rounds=pol.split_max_rounds
     )
     ev = float(estimate["continuation_ev"])
-    wants = split_share >= ev + margin_chips
+    wants = split_share + margin_chips >= ev
     verdict = "repartir" if wants else "continuar"
     return {
         "wants_split": wants,
@@ -1141,11 +1149,13 @@ def decide_split(
         "profile": label,
         "reason": (
             f"Voto: {verdict}. Parte igualitaria cierta "
-            f"{split_share:.1f} contra valor esperado de continuar "
-            f"{ev:.1f} (cadena sin recargas, {sims} simulaciones) "
-            f"más margen del perfil {margin_chips:+.1f}: "
-            f"{split_share:.1f} {'>=' if wants else '<'} "
-            f"{ev + margin_chips:.1f}."
+            f"{split_share:.1f} más margen del perfil "
+            f"{margin_chips:+.1f} = {split_share + margin_chips:.1f} "
+            f"contra valor esperado de continuar "
+            f"{ev:.1f} (cadena sin recargas, {sims} simulaciones): "
+            f"{split_share + margin_chips:.1f} "
+            f"{'>=' if wants else '<'} "
+            f"{ev:.1f}."
         ),
     }
 
